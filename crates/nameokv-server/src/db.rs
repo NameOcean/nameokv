@@ -1,0 +1,220 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use crate::glob::glob_match;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Str(Vec<u8>),
+}
+
+impl Value {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Str(_) => "string",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub value: Value,
+    // Private so every TTL change goes through `Store`, which keeps the
+    // expiry index in sync.
+    expires_at: Option<Instant>,
+}
+
+impl Entry {
+    pub fn new(value: Value) -> Self {
+        Entry {
+            value,
+            expires_at: None,
+        }
+    }
+
+    pub fn with_expiry(value: Value, expires_at: Option<Instant>) -> Self {
+        Entry { value, expires_at }
+    }
+
+    pub fn expires_at(&self) -> Option<Instant> {
+        self.expires_at
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
+/// The keyspace. Expired keys are removed lazily on access and by a
+/// background sweeper that walks an index ordered by deadline.
+#[derive(Default)]
+pub struct Store {
+    map: HashMap<Vec<u8>, Entry>,
+    /// Exactly one `(deadline, key)` per key that has a TTL.
+    expiries: BTreeSet<(Instant, Vec<u8>)>,
+}
+
+impl Store {
+    /// Returns the live entry for `key`, deleting it first if it has expired.
+    pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        let now = Instant::now();
+        if self.map.get(key).is_some_and(|e| e.is_expired(now)) {
+            self.remove(key);
+            return None;
+        }
+        self.map.get_mut(key)
+    }
+
+    pub fn contains(&mut self, key: &[u8]) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Inserts or replaces `key`, including its TTL.
+    pub fn set(&mut self, key: Vec<u8>, entry: Entry) {
+        if let Some(old_at) = self.map.get(&key).and_then(Entry::expires_at) {
+            self.expiries.remove(&(old_at, key.clone()));
+        }
+        if let Some(at) = entry.expires_at {
+            self.expiries.insert((at, key.clone()));
+        }
+        self.map.insert(key, entry);
+    }
+
+    /// Sets or clears the TTL of a live key. Returns false if the key does
+    /// not exist.
+    pub fn set_expiry(&mut self, key: &[u8], at: Option<Instant>) -> bool {
+        let Some(entry) = self.get(key) else {
+            return false;
+        };
+        let old_at = std::mem::replace(&mut entry.expires_at, at);
+        if let Some(old_at) = old_at {
+            self.expiries.remove(&(old_at, key.to_vec()));
+        }
+        if let Some(at) = at {
+            self.expiries.insert((at, key.to_vec()));
+        }
+        true
+    }
+
+    /// Removes a key. Returns true if a live key was removed.
+    pub fn remove(&mut self, key: &[u8]) -> bool {
+        let Some(entry) = self.map.remove(key) else {
+            return false;
+        };
+        if let Some(at) = entry.expires_at {
+            self.expiries.remove(&(at, key.to_vec()));
+        }
+        !entry.is_expired(Instant::now())
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn expiring_count(&self) -> usize {
+        self.expiries.len()
+    }
+
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        self.map
+            .iter()
+            .filter(|(k, e)| !e.is_expired(now) && glob_match(pattern, k))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.expiries.clear();
+    }
+
+    /// Removes up to `budget` keys whose deadline has passed.
+    pub fn sweep_expired(&mut self, budget: usize) {
+        let now = Instant::now();
+        for _ in 0..budget {
+            match self.expiries.first() {
+                Some((at, _)) if *at <= now => {}
+                _ => return,
+            }
+            if let Some((_, key)) = self.expiries.pop_first() {
+                self.map.remove(&key);
+            }
+        }
+    }
+}
+
+/// Shared handle to the keyspace.
+#[derive(Clone, Default)]
+pub struct Db {
+    inner: Arc<Mutex<Store>>,
+}
+
+impl Db {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Store> {
+        // Commands don't leave the map half-updated if they panic, so a
+        // poisoned lock is still safe to keep using.
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn s(v: &str) -> Value {
+        Value::Str(v.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn expired_keys_disappear_on_read() {
+        let mut st = Store::default();
+        let past = Instant::now() - Duration::from_millis(1);
+        st.set(b"a".to_vec(), Entry::with_expiry(s("1"), Some(past)));
+        assert!(st.get(b"a").is_none());
+        assert_eq!(st.len(), 0);
+        assert_eq!(st.expiring_count(), 0);
+    }
+
+    #[test]
+    fn sweeper_removes_unread_expired_keys_only() {
+        let mut st = Store::default();
+        let past = Instant::now() - Duration::from_millis(1);
+        let future = Instant::now() + Duration::from_secs(60);
+        for i in 0..10u8 {
+            st.set(vec![i], Entry::with_expiry(s("x"), Some(past)));
+        }
+        st.set(b"later".to_vec(), Entry::with_expiry(s("x"), Some(future)));
+        st.set(b"forever".to_vec(), Entry::new(s("x")));
+        st.sweep_expired(100);
+        assert_eq!(st.len(), 2);
+        assert_eq!(st.expiring_count(), 1);
+    }
+
+    #[test]
+    fn index_stays_exact_when_ttl_changes() {
+        let mut st = Store::default();
+        let future = Instant::now() + Duration::from_secs(60);
+        for _ in 0..100 {
+            st.set(b"k".to_vec(), Entry::with_expiry(s("v"), Some(future)));
+        }
+        assert_eq!(st.expiring_count(), 1);
+        st.set_expiry(b"k", None);
+        assert_eq!(st.expiring_count(), 0);
+        st.set_expiry(b"k", Some(future));
+        st.remove(b"k");
+        assert_eq!(st.expiring_count(), 0);
+    }
+}

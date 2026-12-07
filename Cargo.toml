@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "BSD-3-Clause"
+authors = ["NameOcean"]
+repository = "https://github.com/nameocean/nameokv"
+keywords = ["key-value", "cache", "database", "resp", "nameocean"]
+categories = ["database-implementations"]
+
+[workspace.dependencies]
+nameokv-protocol = { path = "crates/nameokv-protocol", version = "0.1.0" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
