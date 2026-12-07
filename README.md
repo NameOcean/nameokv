@@ -28,16 +28,22 @@ Options: `--bind <addr>` (default `127.0.0.1`), `--port <port>` (default `6379`)
 | Group | Commands |
 |---|---|
 | Strings | `GET` `SET` (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL) `MGET` `MSET` `APPEND` `STRLEN` `INCR` `DECR` `INCRBY` `DECRBY` |
-| Keys | `DEL` `EXISTS` `TYPE` `KEYS` `EXPIRE` `PEXPIRE` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
+| Hashes | `HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` |
+| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
+| Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
+| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `EXPIRE` `PEXPIRE` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Connection | `PING` `ECHO` `SELECT 0` `QUIT` `HELLO 2` `CLIENT` (stub) |
-| Server | `INFO` `COMMAND` (stub) `CONFIG` (stub) |
+| Server | `INFO` `COMMAND` (stub) `CONFIG GET` (read-only defaults) |
 
-Pipelining and inline commands are supported.
+Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 
 ## Roadmap
 
 - [x] RESP2 parser/encoder, TCP server, string commands, TTLs
-- [ ] Hashes, lists, sets, sorted sets
+- [x] Hashes, lists, sets, sorted sets
+- [ ] Blocking list commands (`BLPOP`, `BRPOP`, `BLMOVE`), `ZRANGEBYLEX`, `SCAN` family
+- [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
 - [ ] Pub/Sub
 - [ ] RDB snapshots and AOF persistence
 - [ ] RESP3

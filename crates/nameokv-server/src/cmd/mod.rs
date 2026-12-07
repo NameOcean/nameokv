@@ -1,0 +1,331 @@
+//! Command dispatch and helpers shared by the per-type command modules.
+
+/// Shorthand: return early with the error frame.
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(frame) => return frame,
+        }
+    };
+}
+mod hash;
+mod keys;
+mod list;
+mod server;
+mod set;
+mod string;
+mod zset;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+
+use nameokv_protocol::Frame;
+
+use crate::db::{Db, Entry, Store, Value};
+
+/// What the connection should do after a command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Reply(Frame),
+    /// Nothing to send (e.g. an empty inline line).
+    Silent,
+    /// Send the reply, then close the connection.
+    Close(Frame),
+}
+
+type Args = [Vec<u8>];
+
+const ANY: usize = usize::MAX;
+
+pub fn execute(frame: Frame, db: &Db) -> Outcome {
+    let args = match into_args(frame) {
+        Ok(args) => args,
+        Err(reply) => return Outcome::Reply(reply),
+    };
+    let Some(name) = args.first() else {
+        return Outcome::Silent;
+    };
+    let name = name.to_ascii_uppercase();
+    if name == b"QUIT" {
+        return Outcome::Close(Frame::ok());
+    }
+
+    let mut store = db.lock();
+    let s = &mut *store;
+    let a = &args[..];
+    #[rustfmt::skip]
+    let reply = match name.as_slice() {
+        // connection / server
+        b"PING" => arity(a, 1, 2, server::ping),
+        b"ECHO" => arity(a, 2, 2, |a| Frame::bulk(a[1].clone())),
+        b"SELECT" => arity(a, 2, 2, server::select),
+        b"HELLO" => server::hello(a),
+        b"CLIENT" => arity(a, 2, ANY, server::client),
+        b"COMMAND" => server::command(a),
+        b"CONFIG" => arity(a, 2, ANY, server::config),
+        b"INFO" => server::info(s),
+        b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.len() as i64)),
+        b"FLUSHDB" | b"FLUSHALL" => { s.clear(); Frame::ok() }
+
+        // strings
+        b"GET" => arity(a, 2, 2, |a| string::get(s, a)),
+        b"SET" => arity(a, 3, ANY, |a| string::set(s, a)),
+        b"MGET" => arity(a, 2, ANY, |a| string::mget(s, a)),
+        b"MSET" => arity(a, 3, ANY, |a| string::mset(s, a)),
+        b"APPEND" => arity(a, 3, 3, |a| string::append(s, a)),
+        b"STRLEN" => arity(a, 2, 2, |a| string::strlen(s, a)),
+        b"INCR" => arity(a, 2, 2, |a| string::incr_by(s, &a[1], 1)),
+        b"DECR" => arity(a, 2, 2, |a| string::incr_by(s, &a[1], -1)),
+        b"INCRBY" => arity(a, 3, 3, |a| string::incrby(s, a, false)),
+        b"DECRBY" => arity(a, 3, 3, |a| string::incrby(s, a, true)),
+
+        // keys
+        b"DEL" | b"UNLINK" => arity(a, 2, ANY, |a| keys::del(s, a)),
+        b"EXISTS" => arity(a, 2, ANY, |a| keys::exists(s, a)),
+        b"TYPE" => arity(a, 2, 2, |a| keys::type_of(s, a)),
+        b"KEYS" => arity(a, 2, 2, |a| keys::keys(s, a)),
+        b"EXPIRE" => arity(a, 3, 3, |a| keys::expire(s, a, 1000)),
+        b"PEXPIRE" => arity(a, 3, 3, |a| keys::expire(s, a, 1)),
+        b"TTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1000)),
+        b"PTTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1)),
+        b"PERSIST" => arity(a, 2, 2, |a| keys::persist(s, a)),
+
+        // hashes
+        b"HSET" => arity(a, 4, ANY, |a| hash::hset(s, a, false)),
+        b"HMSET" => arity(a, 4, ANY, |a| hash::hset(s, a, true)),
+        b"HSETNX" => arity(a, 4, 4, |a| hash::hsetnx(s, a)),
+        b"HGET" => arity(a, 3, 3, |a| hash::hget(s, a)),
+        b"HMGET" => arity(a, 3, ANY, |a| hash::hmget(s, a)),
+        b"HDEL" => arity(a, 3, ANY, |a| hash::hdel(s, a)),
+        b"HEXISTS" => arity(a, 3, 3, |a| hash::hexists(s, a)),
+        b"HLEN" => arity(a, 2, 2, |a| hash::hlen(s, a)),
+        b"HSTRLEN" => arity(a, 3, 3, |a| hash::hstrlen(s, a)),
+        b"HKEYS" => arity(a, 2, 2, |a| hash::hgetall(s, a, true, false)),
+        b"HVALS" => arity(a, 2, 2, |a| hash::hgetall(s, a, false, true)),
+        b"HGETALL" => arity(a, 2, 2, |a| hash::hgetall(s, a, true, true)),
+        b"HINCRBY" => arity(a, 4, 4, |a| hash::hincrby(s, a)),
+        b"HINCRBYFLOAT" => arity(a, 4, 4, |a| hash::hincrbyfloat(s, a)),
+
+        // lists
+        b"LPUSH" => arity(a, 3, ANY, |a| list::push(s, a, true, false)),
+        b"RPUSH" => arity(a, 3, ANY, |a| list::push(s, a, false, false)),
+        b"LPUSHX" => arity(a, 3, ANY, |a| list::push(s, a, true, true)),
+        b"RPUSHX" => arity(a, 3, ANY, |a| list::push(s, a, false, true)),
+        b"LPOP" => arity(a, 2, 3, |a| list::pop(s, a, true)),
+        b"RPOP" => arity(a, 2, 3, |a| list::pop(s, a, false)),
+        b"LLEN" => arity(a, 2, 2, |a| list::llen(s, a)),
+        b"LINDEX" => arity(a, 3, 3, |a| list::lindex(s, a)),
+        b"LSET" => arity(a, 4, 4, |a| list::lset(s, a)),
+        b"LRANGE" => arity(a, 4, 4, |a| list::lrange(s, a)),
+        b"LTRIM" => arity(a, 4, 4, |a| list::ltrim(s, a)),
+        b"LREM" => arity(a, 4, 4, |a| list::lrem(s, a)),
+        b"LINSERT" => arity(a, 5, 5, |a| list::linsert(s, a)),
+        b"LPOS" => arity(a, 3, ANY, |a| list::lpos(s, a)),
+        b"LMOVE" => arity(a, 5, 5, |a| list::lmove(s, a)),
+        b"RPOPLPUSH" => arity(a, 3, 3, |a| list::rpoplpush(s, a)),
+
+        // sets
+        b"SADD" => arity(a, 3, ANY, |a| set::sadd(s, a)),
+        b"SREM" => arity(a, 3, ANY, |a| set::srem(s, a)),
+        b"SMEMBERS" => arity(a, 2, 2, |a| set::smembers(s, a)),
+        b"SISMEMBER" => arity(a, 3, 3, |a| set::sismember(s, a)),
+        b"SMISMEMBER" => arity(a, 3, ANY, |a| set::smismember(s, a)),
+        b"SCARD" => arity(a, 2, 2, |a| set::scard(s, a)),
+        b"SPOP" => arity(a, 2, 3, |a| set::spop(s, a)),
+        b"SRANDMEMBER" => arity(a, 2, 3, |a| set::srandmember(s, a)),
+        b"SMOVE" => arity(a, 4, 4, |a| set::smove(s, a)),
+        b"SINTER" => arity(a, 2, ANY, |a| set::combine(s, &a[1..], set::Op::Inter, None)),
+        b"SUNION" => arity(a, 2, ANY, |a| set::combine(s, &a[1..], set::Op::Union, None)),
+        b"SDIFF" => arity(a, 2, ANY, |a| set::combine(s, &a[1..], set::Op::Diff, None)),
+        b"SINTERSTORE" => arity(a, 3, ANY, |a| set::combine(s, &a[2..], set::Op::Inter, Some(&a[1]))),
+        b"SUNIONSTORE" => arity(a, 3, ANY, |a| set::combine(s, &a[2..], set::Op::Union, Some(&a[1]))),
+        b"SDIFFSTORE" => arity(a, 3, ANY, |a| set::combine(s, &a[2..], set::Op::Diff, Some(&a[1]))),
+
+        // sorted sets
+        b"ZADD" => arity(a, 4, ANY, |a| zset::zadd(s, a)),
+        b"ZINCRBY" => arity(a, 4, 4, |a| zset::zincrby(s, a)),
+        b"ZSCORE" => arity(a, 3, 3, |a| zset::zscore(s, a)),
+        b"ZMSCORE" => arity(a, 3, ANY, |a| zset::zmscore(s, a)),
+        b"ZREM" => arity(a, 3, ANY, |a| zset::zrem(s, a)),
+        b"ZCARD" => arity(a, 2, 2, |a| zset::zcard(s, a)),
+        b"ZCOUNT" => arity(a, 4, 4, |a| zset::zcount(s, a)),
+        b"ZRANK" => arity(a, 3, 4, |a| zset::zrank(s, a, false)),
+        b"ZREVRANK" => arity(a, 3, 4, |a| zset::zrank(s, a, true)),
+        b"ZRANGE" => arity(a, 4, ANY, |a| zset::zrange(s, a)),
+        b"ZREVRANGE" => arity(a, 4, 5, |a| zset::zrange_legacy(s, a, false, true)),
+        b"ZRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, true, false)),
+        b"ZREVRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, true, true)),
+        b"ZPOPMIN" => arity(a, 2, 3, |a| zset::zpop(s, a, false)),
+        b"ZPOPMAX" => arity(a, 2, 3, |a| zset::zpop(s, a, true)),
+
+        _ => unknown_command(a),
+    };
+    Outcome::Reply(reply)
+}
+
+fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
+    let bad = || Frame::error("ERR Protocol error: expected an array of bulk strings");
+    let Frame::Array(items) = frame else {
+        return Err(bad());
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Frame::Bulk(b) => Ok(b),
+            Frame::Simple(s) => Ok(s.into_bytes()),
+            Frame::Integer(n) => Ok(n.to_string().into_bytes()),
+            _ => Err(bad()),
+        })
+        .collect()
+}
+
+/// Checks the argument count (including the command name) before running `f`.
+fn arity(args: &Args, min: usize, max: usize, f: impl FnOnce(&Args) -> Frame) -> Frame {
+    if args.len() < min || args.len() > max {
+        wrong_args(&args[0])
+    } else {
+        f(args)
+    }
+}
+
+fn unknown_command(args: &Args) -> Frame {
+    let rest: String = args[1..]
+        .iter()
+        .map(|a| format!("'{}' ", String::from_utf8_lossy(a)))
+        .collect();
+    Frame::error(format!(
+        "ERR unknown command '{}', with args beginning with: {rest}",
+        String::from_utf8_lossy(&args[0])
+    ))
+}
+
+// ---- error replies ----------------------------------------------------------
+
+fn wrong_args(name: &[u8]) -> Frame {
+    Frame::error(format!(
+        "ERR wrong number of arguments for '{}' command",
+        String::from_utf8_lossy(name).to_lowercase()
+    ))
+}
+
+fn syntax_error() -> Frame {
+    Frame::error("ERR syntax error")
+}
+
+fn not_integer() -> Frame {
+    Frame::error("ERR value is not an integer or out of range")
+}
+
+fn not_float() -> Frame {
+    Frame::error("ERR value is not a valid float")
+}
+
+fn wrong_type() -> Frame {
+    Frame::error("WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+
+fn not_positive() -> Frame {
+    Frame::error("ERR value is out of range, must be positive")
+}
+
+// ---- argument parsing -------------------------------------------------------
+
+fn parse_i64(bytes: &[u8]) -> Option<i64> {
+    // Reject forms like "+1", " 1" or "01" that Rust's parser would accept
+    // but RESP servers treat as non-integers.
+    let s = std::str::from_utf8(bytes).ok()?;
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || s == "-0"
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parses a float, accepting `inf`/`+inf`/`-inf` and rejecting NaN.
+fn parse_f64(bytes: &[u8]) -> Option<f64> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let lower = s.to_ascii_lowercase();
+    let v = match lower.as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => f64::INFINITY,
+        "-inf" | "-infinity" => f64::NEG_INFINITY,
+        _ if lower.contains("inf") || lower.contains("nan") => return None,
+        _ => s.parse().ok()?,
+    };
+    (!v.is_nan()).then_some(v)
+}
+
+/// Formats a float the way clients expect: shortest round-trip form,
+/// `inf`/`-inf` for infinities.
+fn fmt_f64(v: f64) -> Vec<u8> {
+    if v == f64::INFINITY {
+        b"inf".to_vec()
+    } else if v == f64::NEG_INFINITY {
+        b"-inf".to_vec()
+    } else {
+        format!("{v}").into_bytes()
+    }
+}
+
+/// Resolves Redis-style inclusive `start..=stop` indexes (negative counts
+/// from the end) against a length. `None` means an empty range.
+fn index_range(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+    let len = len as i64;
+    let start = if start < 0 {
+        (start + len).max(0)
+    } else {
+        start
+    };
+    let stop = if stop < 0 {
+        stop + len
+    } else {
+        stop.min(len - 1)
+    };
+    (start <= stop && start < len).then_some((start as usize, stop as usize))
+}
+
+/// A random number in `0..n` (`n > 0`). Not cryptographic; good enough for
+/// SPOP/SRANDMEMBER.
+fn random_below(n: usize) -> usize {
+    (RandomState::new().hash_one(0u8) % n as u64) as usize
+}
+
+// ---- typed key access -------------------------------------------------------
+
+type Pick<T> = fn(&mut Value) -> Option<&mut T>;
+
+/// The value at `key` as type `T`: `Ok(None)` if missing, `WRONGTYPE` if it
+/// holds another type.
+fn lookup<'a, T>(s: &'a mut Store, key: &[u8], pick: Pick<T>) -> Result<Option<&'a mut T>, Frame> {
+    match s.get(key) {
+        None => Ok(None),
+        Some(entry) => pick(&mut entry.value).map(Some).ok_or_else(wrong_type),
+    }
+}
+
+/// Like [`lookup`], but creates an empty value when the key is missing.
+/// Callers must validate their arguments first so a failed command never
+/// leaves an empty collection behind.
+fn lookup_or_create<'a, T>(
+    s: &'a mut Store,
+    key: &[u8],
+    pick: Pick<T>,
+    make: fn() -> Value,
+) -> Result<&'a mut T, Frame> {
+    if !s.contains(key) {
+        s.set(key.to_vec(), Entry::new(make()));
+    }
+    let entry = s.get(key).expect("key was just ensured");
+    pick(&mut entry.value).ok_or_else(wrong_type)
+}
+
+fn bulk_array<I: IntoIterator<Item = Vec<u8>>>(items: I) -> Frame {
+    Frame::Array(items.into_iter().map(Frame::Bulk).collect())
+}

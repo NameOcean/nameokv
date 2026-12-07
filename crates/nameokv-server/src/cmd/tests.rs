@@ -1,0 +1,481 @@
+//! Command-level tests (no sockets).
+
+use super::*;
+
+fn run(db: &Db, parts: &[&str]) -> Frame {
+    let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+    match execute(frame, db) {
+        Outcome::Reply(f) | Outcome::Close(f) => f,
+        Outcome::Silent => panic!("no reply"),
+    }
+}
+
+fn bulk(s: &str) -> Frame {
+    Frame::bulk(s.as_bytes())
+}
+
+#[test]
+fn set_and_get() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["SET", "k", "v"]), Frame::ok());
+    assert_eq!(run(&db, &["get", "k"]), bulk("v"));
+    assert_eq!(run(&db, &["GET", "missing"]), Frame::Null);
+}
+
+#[test]
+fn set_options() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["SET", "k", "1", "XX"]), Frame::Null);
+    assert_eq!(run(&db, &["SET", "k", "1", "NX"]), Frame::ok());
+    assert_eq!(run(&db, &["SET", "k", "2", "NX"]), Frame::Null);
+    assert_eq!(run(&db, &["SET", "k", "3", "GET"]), bulk("1"));
+    assert_eq!(run(&db, &["SET", "k", "4", "EX", "100"]), Frame::ok());
+    assert_eq!(run(&db, &["TTL", "k"]), Frame::Integer(100));
+    assert_eq!(run(&db, &["SET", "k", "5", "KEEPTTL"]), Frame::ok());
+    assert_eq!(run(&db, &["TTL", "k"]), Frame::Integer(100));
+    assert_eq!(run(&db, &["SET", "k", "6"]), Frame::ok());
+    assert_eq!(run(&db, &["TTL", "k"]), Frame::Integer(-1));
+    assert_eq!(run(&db, &["SET", "k", "v", "NX", "XX"]), syntax_error());
+    assert!(run(&db, &["SET", "k", "v", "EX", "0"]).is_error());
+    assert_eq!(run(&db, &["SET", "k", "v", "EX"]), syntax_error());
+    assert_eq!(run(&db, &["SET", "k", "v", "BOGUS"]), syntax_error());
+}
+
+#[test]
+fn counters() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["INCR", "n"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["INCRBY", "n", "41"]), Frame::Integer(42));
+    assert_eq!(run(&db, &["DECRBY", "n", "2"]), Frame::Integer(40));
+    assert_eq!(run(&db, &["DECR", "n"]), Frame::Integer(39));
+    run(&db, &["SET", "s", "abc"]);
+    assert_eq!(run(&db, &["INCR", "s"]), not_integer());
+    run(&db, &["SET", "max", &i64::MAX.to_string()]);
+    assert!(run(&db, &["INCR", "max"]).is_error());
+}
+
+#[test]
+fn keys_and_expiry() {
+    let db = Db::new();
+    run(&db, &["MSET", "user:1", "a", "user:2", "b", "other", "c"]);
+    assert_eq!(run(&db, &["DBSIZE"]), Frame::Integer(3));
+    assert_eq!(
+        run(&db, &["MGET", "user:1", "nope", "other"]),
+        Frame::Array(vec![bulk("a"), Frame::Null, bulk("c")])
+    );
+    let Frame::Array(mut keys) = run(&db, &["KEYS", "user:*"]) else {
+        panic!()
+    };
+    keys.sort_by_key(|f| f.to_bytes());
+    assert_eq!(keys, vec![bulk("user:1"), bulk("user:2")]);
+    assert_eq!(
+        run(&db, &["EXISTS", "user:1", "user:1", "x"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["EXPIRE", "other", "10"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["PERSIST", "other"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["TTL", "other"]), Frame::Integer(-1));
+    assert_eq!(run(&db, &["EXPIRE", "other", "0"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["TTL", "other"]), Frame::Integer(-2));
+    assert_eq!(
+        run(&db, &["DEL", "user:1", "user:2", "x"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["TYPE", "user:1"]), Frame::Simple("none".into()));
+}
+
+#[test]
+fn strings_misc() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["APPEND", "a", "foo"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["APPEND", "a", "bar"]), Frame::Integer(6));
+    assert_eq!(run(&db, &["STRLEN", "a"]), Frame::Integer(6));
+    assert_eq!(run(&db, &["TYPE", "a"]), Frame::Simple("string".into()));
+}
+
+#[test]
+fn errors_and_connection() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["PING"]), Frame::Simple("PONG".into()));
+    assert_eq!(run(&db, &["PING", "hi"]), bulk("hi"));
+    assert_eq!(run(&db, &["GET"]), wrong_args(b"GET"));
+    assert!(run(&db, &["NOPE"]).is_error());
+    assert_eq!(
+        execute(Frame::Array(vec![bulk("QUIT")]), &db),
+        Outcome::Close(Frame::ok())
+    );
+    assert_eq!(execute(Frame::Array(vec![]), &db), Outcome::Silent);
+}
+
+#[test]
+fn integer_parsing_is_strict() {
+    assert_eq!(parse_i64(b"42"), Some(42));
+    assert_eq!(parse_i64(b"-7"), Some(-7));
+    assert_eq!(parse_i64(b"0"), Some(0));
+    for bad in ["", "+1", " 1", "01", "-0", "1.5", "abc", "-"] {
+        assert_eq!(parse_i64(bad.as_bytes()), None, "{bad:?}");
+    }
+}
+
+trait IsError {
+    fn is_error(&self) -> bool;
+}
+impl IsError for Frame {
+    fn is_error(&self) -> bool {
+        matches!(self, Frame::Error(_))
+    }
+}
+
+fn ints(v: &[i64]) -> Frame {
+    Frame::Array(v.iter().map(|n| Frame::Integer(*n)).collect())
+}
+
+fn bulks(v: &[&str]) -> Frame {
+    Frame::Array(v.iter().map(|s| bulk(s)).collect())
+}
+
+/// Sorts an array reply so unordered types (hash/set) compare stably.
+fn sorted(f: Frame) -> Frame {
+    let Frame::Array(mut items) = f else {
+        panic!("not an array: {f:?}")
+    };
+    items.sort_by_key(|f| f.to_bytes());
+    Frame::Array(items)
+}
+
+#[test]
+fn wrong_type_is_reported() {
+    let db = Db::new();
+    run(&db, &["SET", "s", "x"]);
+    run(&db, &["LPUSH", "l", "x"]);
+    for cmd in [
+        vec!["HGET", "s", "f"],
+        vec!["LPUSH", "s", "a"],
+        vec!["SADD", "l", "a"],
+        vec!["ZADD", "s", "1", "a"],
+        vec!["GET", "l"],
+        vec!["INCR", "l"],
+        vec!["SET", "l", "v", "GET"],
+    ] {
+        assert_eq!(run(&db, &cmd), wrong_type(), "{cmd:?}");
+    }
+    // MGET reads non-strings as nil; SET overwrites any type.
+    assert_eq!(
+        run(&db, &["MGET", "l", "s"]),
+        Frame::Array(vec![Frame::Null, bulk("x")])
+    );
+    assert_eq!(run(&db, &["SET", "l", "now-a-string"]), Frame::ok());
+    assert_eq!(run(&db, &["TYPE", "l"]), Frame::Simple("string".into()));
+}
+
+#[test]
+fn hashes() {
+    let db = Db::new();
+    assert_eq!(
+        run(&db, &["HSET", "h", "a", "1", "b", "2"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(
+        run(&db, &["HSET", "h", "a", "10", "c", "3"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(run(&db, &["HSET", "h", "a"]), wrong_args(b"HSET"));
+    assert_eq!(run(&db, &["HGET", "h", "a"]), bulk("10"));
+    assert_eq!(run(&db, &["HGET", "h", "zz"]), Frame::Null);
+    assert_eq!(
+        run(&db, &["HMGET", "h", "a", "zz", "c"]),
+        Frame::Array(vec![bulk("10"), Frame::Null, bulk("3")])
+    );
+    assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["HEXISTS", "h", "b"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["HSTRLEN", "h", "a"]), Frame::Integer(2));
+    assert_eq!(run(&db, &["HSETNX", "h", "a", "x"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["HSETNX", "h", "d", "4"]), Frame::Integer(1));
+    assert_eq!(
+        sorted(run(&db, &["HKEYS", "h"])),
+        bulks(&["a", "b", "c", "d"])
+    );
+    assert_eq!(
+        sorted(run(&db, &["HVALS", "h"])),
+        bulks(&["2", "3", "4", "10"])
+    );
+    assert_eq!(
+        sorted(run(&db, &["HGETALL", "h"])).to_bytes().len(),
+        bulks(&["a", "10", "b", "2", "c", "3", "d", "4"])
+            .to_bytes()
+            .len()
+    );
+    assert_eq!(run(&db, &["HINCRBY", "h", "a", "5"]), Frame::Integer(15));
+    assert_eq!(run(&db, &["HINCRBY", "h", "new", "-3"]), Frame::Integer(-3));
+    assert_eq!(run(&db, &["HINCRBYFLOAT", "h", "f", "1.5"]), bulk("1.5"));
+    assert_eq!(run(&db, &["HINCRBYFLOAT", "h", "f", "0.25"]), bulk("1.75"));
+    assert_eq!(run(&db, &["HMSET", "h", "x", "y"]), Frame::ok());
+    assert_eq!(
+        run(&db, &["HDEL", "h", "a", "b", "nope"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["TYPE", "h"]), Frame::Simple("hash".into()));
+
+    // Deleting the last field deletes the key.
+    run(&db, &["HSET", "one", "f", "v"]);
+    assert_eq!(run(&db, &["HDEL", "one", "f"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["EXISTS", "one"]), Frame::Integer(0));
+}
+
+#[test]
+fn lists() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["RPUSH", "l", "a", "b", "c"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["LPUSH", "l", "z"]), Frame::Integer(4));
+    assert_eq!(
+        run(&db, &["LRANGE", "l", "0", "-1"]),
+        bulks(&["z", "a", "b", "c"])
+    );
+    assert_eq!(run(&db, &["LRANGE", "l", "-2", "100"]), bulks(&["b", "c"]));
+    assert_eq!(run(&db, &["LRANGE", "l", "5", "10"]), bulks(&[]));
+    assert_eq!(run(&db, &["LINDEX", "l", "-1"]), bulk("c"));
+    assert_eq!(run(&db, &["LINDEX", "l", "9"]), Frame::Null);
+    assert_eq!(run(&db, &["LSET", "l", "0", "first"]), Frame::ok());
+    assert!(run(&db, &["LSET", "l", "9", "x"]).is_error());
+    assert_eq!(
+        run(&db, &["LINSERT", "l", "AFTER", "a", "a2"]),
+        Frame::Integer(5)
+    );
+    assert_eq!(
+        run(&db, &["LINSERT", "l", "BEFORE", "nope", "x"]),
+        Frame::Integer(-1)
+    );
+    assert_eq!(
+        run(&db, &["LRANGE", "l", "0", "-1"]),
+        bulks(&["first", "a", "a2", "b", "c"])
+    );
+    assert_eq!(run(&db, &["LPOP", "l"]), bulk("first"));
+    assert_eq!(run(&db, &["RPOP", "l", "2"]), bulks(&["c", "b"]));
+    assert_eq!(run(&db, &["LLEN", "l"]), Frame::Integer(2));
+    assert_eq!(run(&db, &["LPUSHX", "missing", "x"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["EXISTS", "missing"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["LPOP", "missing"]), Frame::Null);
+    assert_eq!(run(&db, &["LPOP", "missing", "2"]), Frame::NullArray);
+
+    run(&db, &["RPUSH", "r", "x", "y", "x", "z", "x"]);
+    assert_eq!(run(&db, &["LREM", "r", "-2", "x"]), Frame::Integer(2));
+    assert_eq!(
+        run(&db, &["LRANGE", "r", "0", "-1"]),
+        bulks(&["x", "y", "z"])
+    );
+    assert_eq!(run(&db, &["LTRIM", "r", "1", "-1"]), Frame::ok());
+    assert_eq!(run(&db, &["LRANGE", "r", "0", "-1"]), bulks(&["y", "z"]));
+    assert_eq!(run(&db, &["LTRIM", "r", "5", "10"]), Frame::ok());
+    assert_eq!(run(&db, &["EXISTS", "r"]), Frame::Integer(0));
+
+    run(&db, &["RPUSH", "p", "a", "b", "a", "c", "a"]);
+    assert_eq!(run(&db, &["LPOS", "p", "a"]), Frame::Integer(0));
+    assert_eq!(
+        run(&db, &["LPOS", "p", "a", "RANK", "2"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(
+        run(&db, &["LPOS", "p", "a", "RANK", "-1"]),
+        Frame::Integer(4)
+    );
+    assert_eq!(
+        run(&db, &["LPOS", "p", "a", "COUNT", "0"]),
+        ints(&[0, 2, 4])
+    );
+    assert_eq!(run(&db, &["LPOS", "p", "nope"]), Frame::Null);
+
+    // LMOVE between lists, and rotating a list onto itself.
+    run(&db, &["RPUSH", "src", "1", "2"]);
+    assert_eq!(
+        run(&db, &["LMOVE", "src", "dst", "LEFT", "RIGHT"]),
+        bulk("1")
+    );
+    assert_eq!(run(&db, &["RPOPLPUSH", "src", "dst"]), bulk("2"));
+    assert_eq!(run(&db, &["EXISTS", "src"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["LRANGE", "dst", "0", "-1"]), bulks(&["2", "1"]));
+    assert_eq!(run(&db, &["RPOPLPUSH", "dst", "dst"]), bulk("1"));
+    assert_eq!(run(&db, &["LRANGE", "dst", "0", "-1"]), bulks(&["1", "2"]));
+}
+
+#[test]
+fn sets() {
+    let db = Db::new();
+    assert_eq!(
+        run(&db, &["SADD", "a", "1", "2", "3", "3"]),
+        Frame::Integer(3)
+    );
+    assert_eq!(run(&db, &["SADD", "b", "2", "3", "4"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["SCARD", "a"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["SISMEMBER", "a", "2"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["SMISMEMBER", "a", "1", "9"]), ints(&[1, 0]));
+    assert_eq!(
+        sorted(run(&db, &["SMEMBERS", "a"])),
+        bulks(&["1", "2", "3"])
+    );
+    assert_eq!(sorted(run(&db, &["SINTER", "a", "b"])), bulks(&["2", "3"]));
+    assert_eq!(
+        sorted(run(&db, &["SUNION", "a", "b"])),
+        bulks(&["1", "2", "3", "4"])
+    );
+    assert_eq!(sorted(run(&db, &["SDIFF", "a", "b"])), bulks(&["1"]));
+    assert_eq!(run(&db, &["SINTER", "a", "missing"]), bulks(&[]));
+    assert_eq!(run(&db, &["SUNIONSTORE", "u", "a", "b"]), Frame::Integer(4));
+    assert_eq!(run(&db, &["SCARD", "u"]), Frame::Integer(4));
+    assert_eq!(
+        run(&db, &["SINTERSTORE", "u", "a", "missing"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(run(&db, &["EXISTS", "u"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["SMOVE", "a", "c", "1"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["SMOVE", "a", "c", "1"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["SREM", "a", "2", "9"]), Frame::Integer(1));
+
+    let Frame::Bulk(m) = run(&db, &["SRANDMEMBER", "b"]) else {
+        panic!()
+    };
+    assert!(["2", "3", "4"].contains(&std::str::from_utf8(&m).unwrap()));
+    let Frame::Array(three) = run(&db, &["SRANDMEMBER", "b", "-3"]) else {
+        panic!()
+    };
+    assert_eq!(three.len(), 3);
+    assert_eq!(
+        sorted(run(&db, &["SRANDMEMBER", "b", "10"])),
+        bulks(&["2", "3", "4"])
+    );
+    let Frame::Array(popped) = run(&db, &["SPOP", "b", "10"]) else {
+        panic!()
+    };
+    assert_eq!(popped.len(), 3);
+    assert_eq!(run(&db, &["EXISTS", "b"]), Frame::Integer(0));
+}
+
+#[test]
+fn sorted_sets() {
+    let db = Db::new();
+    assert_eq!(
+        run(&db, &["ZADD", "z", "1", "a", "2", "b", "3", "c"]),
+        Frame::Integer(3)
+    );
+    assert_eq!(
+        run(&db, &["ZADD", "z", "CH", "5", "a", "4", "d"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(
+        run(&db, &["ZADD", "z", "NX", "100", "a"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(
+        run(&db, &["ZADD", "z", "XX", "GT", "CH", "1", "a"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(
+        run(&db, &["ZADD", "z", "XX", "GT", "CH", "6", "a"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(run(&db, &["ZADD", "z", "INCR", "0.5", "a"]), bulk("6.5"));
+    assert_eq!(
+        run(&db, &["ZADD", "z", "NX", "INCR", "1", "a"]),
+        Frame::Null
+    );
+    assert!(run(&db, &["ZADD", "z", "NX", "XX", "1", "a"]).is_error());
+    assert_eq!(run(&db, &["ZADD", "z", "x", "a"]), not_float());
+    assert_eq!(
+        run(&db, &["ZADD", "nope", "XX", "1", "a"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(run(&db, &["EXISTS", "nope"]), Frame::Integer(0));
+
+    // z = b:2 c:3 d:4 a:6.5
+    assert_eq!(run(&db, &["ZCARD", "z"]), Frame::Integer(4));
+    assert_eq!(run(&db, &["ZSCORE", "z", "c"]), bulk("3"));
+    assert_eq!(
+        run(&db, &["ZMSCORE", "z", "c", "zz"]),
+        Frame::Array(vec![bulk("3"), Frame::Null])
+    );
+    assert_eq!(run(&db, &["ZINCRBY", "z", "-1", "c"]), bulk("2"));
+    // z = b:2 c:2 d:4 a:6.5
+    assert_eq!(
+        run(&db, &["ZRANGE", "z", "0", "-1"]),
+        bulks(&["b", "c", "d", "a"])
+    );
+    assert_eq!(
+        run(&db, &["ZRANGE", "z", "0", "1", "WITHSCORES"]),
+        bulks(&["b", "2", "c", "2"])
+    );
+    assert_eq!(run(&db, &["ZREVRANGE", "z", "0", "1"]), bulks(&["a", "d"]));
+    assert_eq!(run(&db, &["ZRANGE", "z", "0", "0", "REV"]), bulks(&["a"]));
+    assert_eq!(
+        run(&db, &["ZRANGEBYSCORE", "z", "(2", "+inf"]),
+        bulks(&["d", "a"])
+    );
+    assert_eq!(
+        run(
+            &db,
+            &["ZRANGEBYSCORE", "z", "-inf", "+inf", "LIMIT", "1", "2"]
+        ),
+        bulks(&["c", "d"])
+    );
+    assert_eq!(
+        run(&db, &["ZREVRANGEBYSCORE", "z", "4", "2"]),
+        bulks(&["d", "c", "b"])
+    );
+    assert_eq!(
+        run(
+            &db,
+            &["ZRANGE", "z", "5", "(2", "BYSCORE", "REV", "WITHSCORES"]
+        ),
+        bulks(&["d", "4"])
+    );
+    assert!(run(&db, &["ZRANGE", "z", "0", "1", "LIMIT", "0", "1"]).is_error());
+    assert_eq!(
+        run(&db, &["ZRANGEBYSCORE", "z", "abc", "1"]),
+        bad_bound_frame()
+    );
+    assert_eq!(run(&db, &["ZCOUNT", "z", "2", "4"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["ZRANK", "z", "d"]), Frame::Integer(2));
+    assert_eq!(run(&db, &["ZREVRANK", "z", "d"]), Frame::Integer(1));
+    assert_eq!(
+        run(&db, &["ZRANK", "z", "a", "WITHSCORE"]),
+        Frame::Array(vec![Frame::Integer(3), bulk("6.5")])
+    );
+    assert_eq!(run(&db, &["ZRANK", "z", "zz"]), Frame::Null);
+    assert_eq!(run(&db, &["ZPOPMIN", "z"]), bulks(&["b", "2"]));
+    assert_eq!(
+        run(&db, &["ZPOPMAX", "z", "2"]),
+        bulks(&["a", "6.5", "d", "4"])
+    );
+    assert_eq!(run(&db, &["ZREM", "z", "c", "nope"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["EXISTS", "z"]), Frame::Integer(0));
+
+    run(&db, &["ZADD", "inf", "-inf", "lo", "+inf", "hi"]);
+    assert_eq!(
+        run(&db, &["ZRANGE", "inf", "0", "-1", "WITHSCORES"]),
+        bulks(&["lo", "-inf", "hi", "inf"])
+    );
+}
+
+fn bad_bound_frame() -> Frame {
+    Frame::error("ERR min or max is not a float")
+}
+
+#[test]
+fn float_parsing() {
+    assert_eq!(parse_f64(b"1.5"), Some(1.5));
+    assert_eq!(parse_f64(b"-inf"), Some(f64::NEG_INFINITY));
+    assert_eq!(parse_f64(b"+inf"), Some(f64::INFINITY));
+    for bad in ["", "nan", "NaN", "abc", " 1", "1 "] {
+        assert_eq!(parse_f64(bad.as_bytes()), None, "{bad:?}");
+    }
+    assert_eq!(fmt_f64(3.0), b"3");
+    assert_eq!(fmt_f64(0.1 + 0.2), b"0.30000000000000004");
+}
+
+#[test]
+fn index_ranges() {
+    assert_eq!(index_range(0, -1, 3), Some((0, 2)));
+    assert_eq!(index_range(-100, 100, 3), Some((0, 2)));
+    assert_eq!(index_range(2, 1, 3), None);
+    assert_eq!(index_range(3, 5, 3), None);
+    assert_eq!(index_range(0, -1, 0), None);
+    assert_eq!(index_range(-1, -1, 3), Some((2, 2)));
+}

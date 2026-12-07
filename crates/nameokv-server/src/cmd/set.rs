@@ -1,0 +1,190 @@
+use std::collections::HashSet;
+
+use nameokv_protocol::Frame;
+
+use super::{
+    Args, bulk_array, lookup, lookup_or_create, not_integer, not_positive, parse_i64, random_below,
+};
+use crate::db::{Entry, Store, Value};
+
+fn new_set() -> Value {
+    Value::Set(HashSet::new())
+}
+
+pub(super) fn sadd(s: &mut Store, a: &Args) -> Frame {
+    let set = tri!(lookup_or_create(s, &a[1], Value::as_set_mut, new_set));
+    let added = a[2..].iter().filter(|m| set.insert((*m).clone())).count();
+    Frame::Integer(added as i64)
+}
+
+pub(super) fn srem(s: &mut Store, a: &Args) -> Frame {
+    let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
+        return Frame::Integer(0);
+    };
+    let removed = a[2..].iter().filter(|m| set.remove(*m)).count();
+    s.remove_if_empty(&a[1]);
+    Frame::Integer(removed as i64)
+}
+
+pub(super) fn smembers(s: &mut Store, a: &Args) -> Frame {
+    match tri!(lookup(s, &a[1], Value::as_set_mut)) {
+        Some(set) => bulk_array(set.iter().cloned()),
+        None => Frame::Array(vec![]),
+    }
+}
+
+pub(super) fn sismember(s: &mut Store, a: &Args) -> Frame {
+    let found = tri!(lookup(s, &a[1], Value::as_set_mut)).is_some_and(|set| set.contains(&a[2]));
+    Frame::Integer(found as i64)
+}
+
+pub(super) fn smismember(s: &mut Store, a: &Args) -> Frame {
+    let set = tri!(lookup(s, &a[1], Value::as_set_mut));
+    Frame::Array(
+        a[2..]
+            .iter()
+            .map(|m| Frame::Integer(set.as_ref().is_some_and(|set| set.contains(m)) as i64))
+            .collect(),
+    )
+}
+
+pub(super) fn scard(s: &mut Store, a: &Args) -> Frame {
+    let len = tri!(lookup(s, &a[1], Value::as_set_mut)).map_or(0, |set| set.len());
+    Frame::Integer(len as i64)
+}
+
+fn parse_count(a: &Args) -> Result<Option<i64>, Frame> {
+    match a.get(2) {
+        None => Ok(None),
+        Some(raw) => parse_i64(raw).map(Some).ok_or_else(not_integer),
+    }
+}
+
+fn random_member(set: &HashSet<Vec<u8>>) -> Option<Vec<u8>> {
+    if set.is_empty() {
+        return None;
+    }
+    set.iter().nth(random_below(set.len())).cloned()
+}
+
+/// `SPOP key [count]`.
+pub(super) fn spop(s: &mut Store, a: &Args) -> Frame {
+    let count = tri!(parse_count(a));
+    if count.is_some_and(|n| n < 0) {
+        return not_positive();
+    }
+    let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
+        return if count.is_some() {
+            Frame::Array(vec![])
+        } else {
+            Frame::Null
+        };
+    };
+    let reply = match count {
+        None => match random_member(set) {
+            Some(m) => {
+                set.remove(&m);
+                Frame::Bulk(m)
+            }
+            None => Frame::Null,
+        },
+        Some(n) => {
+            let mut popped = Vec::new();
+            for _ in 0..n {
+                let Some(m) = random_member(set) else { break };
+                set.remove(&m);
+                popped.push(m);
+            }
+            bulk_array(popped)
+        }
+    };
+    s.remove_if_empty(&a[1]);
+    reply
+}
+
+/// `SRANDMEMBER key [count]`: negative count may repeat members.
+pub(super) fn srandmember(s: &mut Store, a: &Args) -> Frame {
+    let count = tri!(parse_count(a));
+    let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
+        return if count.is_some() {
+            Frame::Array(vec![])
+        } else {
+            Frame::Null
+        };
+    };
+    match count {
+        None => random_member(set).map_or(Frame::Null, Frame::Bulk),
+        Some(n) if n < 0 => bulk_array((0..n.unsigned_abs()).filter_map(|_| random_member(set))),
+        Some(n) => {
+            let n = n as usize;
+            if n >= set.len() {
+                return bulk_array(set.iter().cloned());
+            }
+            let mut picked: HashSet<Vec<u8>> = HashSet::with_capacity(n);
+            while picked.len() < n {
+                if let Some(m) = random_member(set) {
+                    picked.insert(m);
+                }
+            }
+            bulk_array(picked)
+        }
+    }
+}
+
+pub(super) fn smove(s: &mut Store, a: &Args) -> Frame {
+    let (src, dst, member) = (&a[1], &a[2], &a[3]);
+    tri!(lookup(s, dst, Value::as_set_mut));
+    let Some(source) = tri!(lookup(s, src, Value::as_set_mut)) else {
+        return Frame::Integer(0);
+    };
+    if !source.remove(member) {
+        return Frame::Integer(0);
+    }
+    s.remove_if_empty(src);
+    let target = tri!(lookup_or_create(s, dst, Value::as_set_mut, new_set));
+    target.insert(member.clone());
+    Frame::Integer(1)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Op {
+    Inter,
+    Union,
+    Diff,
+}
+
+/// `SINTER`/`SUNION`/`SDIFF`, and their `STORE` forms when `dest` is given.
+pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>) -> Frame {
+    // Missing keys count as empty sets; any non-set key is an error.
+    let mut sets = Vec::with_capacity(keys.len());
+    for key in keys {
+        sets.push(
+            tri!(lookup(s, key, Value::as_set_mut))
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    let mut iter = sets.into_iter();
+    let first = iter.next().unwrap_or_default();
+    let result: HashSet<Vec<u8>> = iter.fold(first, |mut acc, other| {
+        match op {
+            Op::Inter => acc.retain(|m| other.contains(m)),
+            Op::Union => acc.extend(other),
+            Op::Diff => acc.retain(|m| !other.contains(m)),
+        }
+        acc
+    });
+
+    match dest {
+        None => bulk_array(result),
+        Some(dest) => {
+            let len = result.len();
+            if len == 0 {
+                s.remove(dest);
+            } else {
+                s.set(dest.clone(), Entry::new(Value::Set(result)));
+            }
+            Frame::Integer(len as i64)
+        }
+    }
+}

@@ -4,6 +4,7 @@ pub mod cmd;
 pub mod db;
 pub mod glob;
 pub mod server;
+pub mod zset;
 
 pub use db::Db;
 pub use server::serve;
