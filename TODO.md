@@ -1,0 +1,95 @@
+# NameoKV — road to MVP
+
+**MVP goal:** a single-node server that can replace the reference server for
+the everyday workloads people run on it — caches, session stores, job queues
+(Sidekiq, BullMQ, Celery, RQ), distributed locks and rate limiters — with
+existing client libraries and no code changes.
+
+Items are in implementation order. Each one ships with unit tests, a TCP
+test, persistence round-trips where relevant, and an interop check against
+the reference server.
+
+## Done
+
+- [x] RESP2 protocol, pipelining, inline commands
+- [x] Strings, hashes, lists, sets, sorted sets, TTLs
+- [x] Pub/Sub (channels and patterns, slow-subscriber limit)
+- [x] RDB snapshots (reads v1–13, writes v11)
+- [x] AOF persistence (multi-part layout, group commit, rewrite)
+
+## MVP
+
+1. [ ] **Multiple databases**: `SELECT 0..15`, `MOVE`, `SWAPDB`, `FLUSHDB`
+   versus `FLUSHALL`, `--databases`. Every database is saved to and loaded
+   from RDB and AOF (`SELECT` in the log). `INFO keyspace` lists each one.
+   Celery, Django and Sidekiq setups often use database numbers.
+2. [ ] **Transactions**: `MULTI` / `EXEC` / `DISCARD` / `WATCH` / `UNWATCH`.
+   Queued commands run atomically. `EXEC` aborts after a queuing error or
+   when a watched key changed. Transactions are logged to the AOF as
+   `MULTI … EXEC`. Every lock and queue library relies on these.
+3. [ ] **Iteration**: `SCAN` (`MATCH` / `COUNT` / `TYPE`), `HSCAN`, `SSCAN`,
+   `ZSCAN`, `RANDOMKEY`, `TOUCH`, `OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ`.
+   A cursor must return every key that exists for the whole scan, even
+   while the keyspace changes.
+4. [ ] **Blocking commands**: `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`,
+   `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`. Waiting clients are served first come,
+   first served, and the AOF logs the non-blocking command that actually ran.
+   Timeouts, disconnects and `MULTI` are handled. Job queues depend on these.
+5. [ ] **Authentication and safety**: `requirepass`, `AUTH [user] pass`,
+   `HELLO … AUTH`, and protected mode (refuse remote clients when no
+   password is set). Also `maxclients` and the idle client `timeout`.
+6. [ ] **Memory limits**: `maxmemory` with the eviction policies
+   `noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-lfu`,
+   `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl`.
+   Memory usage is tracked approximately. `OOM` errors are returned under
+   `noeviction`. `INFO memory` and `MEMORY USAGE` report it. Required for
+   the cache use case.
+7. [ ] **Lua scripting**: `EVAL`, `EVALSHA`, `EVAL_RO`, `SCRIPT
+   LOAD|EXISTS|FLUSH|KILL`, `redis.call`/`pcall`, `redis.sha1hex`, `cjson`
+   and the error replies. Scripts run atomically and are logged to the AOF
+   as their effects. Redlock, rate limiters, BullMQ and Sidekiq need it.
+8. [ ] **Client and introspection commands**: `CLIENT SETNAME|GETNAME|LIST|
+   KILL|INFO|SETINFO|NO-EVICT|NO-TOUCH|PAUSE|UNPAUSE`, `COMMAND
+   COUNT|INFO|DOCS|LIST`, `TIME`, `INFO` sections (server, clients, memory,
+   persistence, stats, replication stub, keyspace, commandstats),
+   `SLOWLOG`, `CONFIG SET|RESETSTAT` for runtime-safe settings.
+9. [ ] **Remaining common commands**:
+   - Sorted sets: `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`,
+     `ZREMRANGEBYLEX`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZUNION`,
+     `ZINTER`, `ZDIFF`, `ZRANGESTORE`, `ZRANDMEMBER`, `ZMPOP`
+   - Hashes, lists and sets: `HRANDFIELD`, `HGETDEL`, `HGETEX`, `LMPOP`,
+     `SINTERCARD`
+   - Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`
+   - HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE`
+   - Keys: `DUMP`, `RESTORE`, `OBJECT`, `WAIT` (returns 0)
+10. [ ] **Configuration file**: read a `nameokv.conf` with the reference
+    server's directive syntax (a documented subset), so existing config
+    files work. Command-line flags override it.
+11. [ ] **Sorted-set performance**: O(log n) rank and index lookups with an
+    order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
+    `ZREMRANGEBYRANK`.
+12. [ ] **Compatibility testing**: a CI matrix running real client test
+    suites or smoke tests (redis-py, ioredis, node-redis, go-redis, Jedis),
+    plus Celery, Sidekiq and BullMQ end-to-end jobs. Also fuzzing of the RESP
+    parser, RDB loader and AOF loader (cargo-fuzz), and a 24-hour soak test
+    with memory-leak checks.
+13. [ ] **Packaging and release**: static Linux binaries (x86_64 and
+    aarch64) and macOS builds via GitHub Releases, a Docker image, a systemd
+    unit, `cargo install`, version and commit in `INFO server`, and a
+    changelog.
+14. [ ] **Documentation**: a compatibility table (every command: supported,
+    partial or missing), migration guide (moving an existing RDB or AOF
+    across), configuration reference, benchmarks page.
+
+## After MVP
+
+- RESP3 (`HELLO 3`, push messages, client-side caching / `CLIENT TRACKING`)
+- TLS
+- Keyspace notifications
+- Streams (`XADD`, `XREAD`, consumer groups)
+- Full ACL users and permissions
+- Replication (`REPLICAOF`, PSYNC-compatible)
+- Thread-per-core sharded keyspace
+- Hash field TTLs (`HEXPIRE`, `HSETEX EX`)
+- Sharded pub/sub
+- Cluster mode
