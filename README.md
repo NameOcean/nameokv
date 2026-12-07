@@ -67,6 +67,14 @@ Verified against Redis 8.6: an AOF written by Redis (with an RDB or AOF-format b
 
 Tested by killing the server with `kill -9` while 50 clients write: every acknowledged write survives, with `always` and with `everysec`. Rewrites under load lose nothing either.
 
+## Iteration (SCAN)
+
+`SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` give the reference server's guarantee: every element that exists for the whole scan is returned, however much the data changes in between. The cursor is a position in hash space, not in a table, so it stays valid when the keyspace grows, shrinks or rehashes.
+
+- `SCAN` uses a small index of the keyspace (about 40 bytes per key), so each call does work in proportion to `COUNT`, not to the number of keys.
+- `HSCAN`, `SSCAN` and `ZSCAN` return collections of up to 128 elements in one call, like the reference server's compact encodings. Larger collections take about 32 calls, and each call walks the whole collection, so very large collections cost more per call than in the reference server.
+- `OBJECT ENCODING` reports the encoding the reference server would use at its default limits; `OBJECT IDLETIME` is always 0 until access times are tracked.
+
 ## Transactions
 
 `MULTI` / `EXEC` / `DISCARD` / `WATCH` / `UNWATCH` behave like the reference server; replies were diffed line by line against Redis 8.6:
@@ -91,11 +99,11 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Group | Commands |
 |---|---|
 | Strings | `GET` `SET` (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL) `MGET` `MSET` `MSETNX` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `APPEND` `STRLEN` `SETRANGE` `GETRANGE` `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
-| Hashes | `HSET` `HMSET` `HSETNX` `HSETEX` (no field TTLs) `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` |
+| Hashes | `HSET` `HMSET` `HSETNX` `HSETEX` (no field TTLs) `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HSCAN` (NOVALUES) |
 | Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
-| Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
-| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
+| Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
+| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` `ZSCAN` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Connection | `PING` `ECHO` `SELECT` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
@@ -108,7 +116,8 @@ Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`
 
 - [x] RESP2 parser/encoder, TCP server, string commands, TTLs
 - [x] Hashes, lists, sets, sorted sets
-- [ ] Blocking list commands (`BLPOP`, `BRPOP`, `BLMOVE`), `ZRANGEBYLEX`, `SCAN` family
+- [x] `SCAN` family
+- [ ] Blocking list commands (`BLPOP`, `BRPOP`, `BLMOVE`), `ZRANGEBYLEX`
 - [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
 - [x] Pub/Sub
 - [x] RDB snapshots (Redis/Valkey compatible)

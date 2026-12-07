@@ -4,7 +4,7 @@ use nameokv_protocol::Frame;
 
 use super::{Args, bulk_array, not_integer, parse_i64, syntax_error};
 use crate::clock::{deadline_in, instant_from_unix, instant_to_unix_ms, unix_now};
-use crate::db::{Keyspace, Store};
+use crate::db::{Keyspace, Store, Value};
 
 pub(super) fn del(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(a[1..].iter().filter(|k| s.remove(k)).count() as i64)
@@ -176,4 +176,110 @@ pub(super) fn swapdb(ks: &mut Keyspace, a: &Args) -> Frame {
     };
     ks.swap(first, second);
     Frame::ok()
+}
+
+/// The encoding the reference server would report for `value` with its
+/// default size limits (`*-max-listpack-*`, `set-max-intset-entries`).
+fn encoding(value: &Value) -> &'static str {
+    // Defaults of Redis 8: hash-max-listpack-entries 512, set- and
+    // zset-max-listpack-entries 128, *-max-listpack-value 64.
+    fn small<'a>(len: usize, max: usize, mut items: impl Iterator<Item = &'a [u8]>) -> bool {
+        len <= max && items.all(|v| v.len() <= 64)
+    }
+    match value {
+        Value::Str(v) => {
+            if v.len() <= 20
+                && parse_i64(v).is_some_and(|n| n.to_string().as_bytes() == v.as_slice())
+            {
+                "int"
+            } else if v.len() <= 44 {
+                "embstr"
+            } else {
+                "raw"
+            }
+        }
+        Value::List(l) => {
+            // One listpack node holds up to 8 KB.
+            let bytes: usize = l.iter().map(|v| v.len() + 11).sum();
+            if bytes <= 8192 {
+                "listpack"
+            } else {
+                "quicklist"
+            }
+        }
+        Value::Set(set) => {
+            if set.len() <= 512 && set.iter().all(|m| parse_i64(m).is_some()) {
+                "intset"
+            } else if small(set.len(), 128, set.iter().map(|m| m.as_slice())) {
+                "listpack"
+            } else {
+                "hashtable"
+            }
+        }
+        Value::Hash(h) => {
+            let items = h.iter().flat_map(|(f, v)| [f.as_slice(), v.as_slice()]);
+            if small(h.len(), 512, items) {
+                "listpack"
+            } else {
+                "hashtable"
+            }
+        }
+        Value::ZSet(z) => {
+            if small(z.len(), 128, z.iter().map(|(m, _)| m)) {
+                "listpack"
+            } else {
+                "skiplist"
+            }
+        }
+    }
+}
+
+/// `OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP`.
+pub(super) fn object(s: &mut Store, a: &Args) -> Frame {
+    let sub = a[1].to_ascii_uppercase();
+    if sub == b"HELP" {
+        return bulk_array(
+            [
+                "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "ENCODING <key>",
+                "    Return the kind of internal representation used in order to store the value",
+                "    associated with a <key>.",
+                "FREQ <key>",
+                "    Return the access frequency index of the <key>. The returned integer is",
+                "    proportional to the logarithm of the recent access frequency of the key.",
+                "IDLETIME <key>",
+                "    Return the idle time of the <key>, that is the approximated number of",
+                "    seconds elapsed since the last access to the key.",
+                "REFCOUNT <key>",
+                "    Return the number of references of the value associated with the specified",
+                "    <key>.",
+                "HELP",
+                "    Print this help.",
+            ]
+            .iter()
+            .map(|l| l.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+        );
+    }
+    let known = [&b"ENCODING"[..], b"REFCOUNT", b"IDLETIME", b"FREQ"];
+    if !known.contains(&sub.as_slice()) || a.len() != 3 {
+        return Frame::error(format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try OBJECT HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
+    }
+    let Some(entry) = s.get(&a[2]) else {
+        return Frame::Null;
+    };
+    match sub.as_slice() {
+        b"ENCODING" => Frame::bulk(encoding(&entry.value)),
+        b"REFCOUNT" => Frame::Integer(1),
+        // Access times are not tracked yet (they arrive with maxmemory).
+        b"IDLETIME" => Frame::Integer(0),
+        _ => Frame::error(
+            "ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
+             Please note that when switching between policies at runtime LRU and LFU data \
+             will take some time to adjust.",
+        ),
+    }
 }

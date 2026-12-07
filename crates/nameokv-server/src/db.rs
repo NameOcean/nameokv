@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::glob::glob_match;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
+use crate::scan::{self, ScanIndex};
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -110,9 +111,11 @@ impl Entry {
 /// background sweeper that walks an index ordered by deadline.
 #[derive(Default, Clone)]
 pub struct Store {
-    map: HashMap<Vec<u8>, Entry>,
+    map: HashMap<Arc<[u8]>, Entry>,
     /// Exactly one `(deadline, key)` per key that has a TTL.
     expiries: BTreeSet<(Instant, Vec<u8>)>,
+    /// Every key of `map` (sharing its bytes), for SCAN and RANDOMKEY.
+    index: ScanIndex,
 }
 
 impl std::fmt::Debug for Store {
@@ -141,13 +144,31 @@ impl Store {
 
     /// Inserts or replaces `key`, including its TTL.
     pub fn set(&mut self, key: Vec<u8>, entry: Entry) {
-        if let Some(old_at) = self.map.get(&key).and_then(Entry::expires_at) {
-            self.expiries.remove(&(old_at, key.clone()));
-        }
         if let Some(at) = entry.expires_at {
             self.expiries.insert((at, key.clone()));
         }
-        self.map.insert(key, entry);
+        match self.map.get_mut(&key[..]) {
+            Some(old) => {
+                if let Some(old_at) = old.expires_at {
+                    if Some(old_at) != entry.expires_at {
+                        self.expiries.remove(&(old_at, key));
+                    }
+                }
+                *old = entry;
+            }
+            None => {
+                let key: Arc<[u8]> = Arc::from(key);
+                self.index.insert(scan::hash(&key), Arc::clone(&key));
+                self.map.insert(key, entry);
+            }
+        }
+    }
+
+    /// Drops `key` from the map and the scan index (not from `expiries`).
+    fn unlink(&mut self, key: &[u8]) -> Option<Entry> {
+        let entry = self.map.remove(key)?;
+        self.index.remove(scan::hash(key), key);
+        Some(entry)
     }
 
     /// Sets or clears the TTL of a live key. Returns false if the key does
@@ -168,7 +189,7 @@ impl Store {
 
     /// Removes a key. Returns true if a live key was removed.
     pub fn remove(&mut self, key: &[u8]) -> bool {
-        let Some(entry) = self.map.remove(key) else {
+        let Some(entry) = self.unlink(key) else {
             return false;
         };
         if let Some(at) = entry.expires_at {
@@ -180,7 +201,7 @@ impl Store {
     /// Removes and returns the live entry for `key`, TTL included.
     pub fn take(&mut self, key: &[u8]) -> Option<Entry> {
         self.get(key)?;
-        let entry = self.map.remove(key)?;
+        let entry = self.unlink(key)?;
         if let Some(at) = entry.expires_at {
             self.expiries.remove(&(at, key.to_vec()));
         }
@@ -199,8 +220,8 @@ impl Store {
     }
 
     /// Every key with its entry, including expired keys not yet swept.
-    pub fn entries(&self) -> impl Iterator<Item = (&Vec<u8>, &Entry)> {
-        self.map.iter()
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry)> {
+        self.map.iter().map(|(k, e)| (&**k, e))
     }
 
     pub fn len(&self) -> usize {
@@ -220,13 +241,50 @@ impl Store {
         self.map
             .iter()
             .filter(|(k, e)| !e.is_expired(now) && glob_match(pattern, k))
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k.to_vec())
             .collect()
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
         self.expiries.clear();
+        self.index.clear();
+    }
+
+    /// One SCAN step from `cursor`: live keys from about `count` keys'
+    /// worth of the index, and the next cursor. Expired keys found on the
+    /// way are deleted.
+    pub fn scan(&mut self, cursor: u64, count: usize) -> (Vec<Vec<u8>>, u64) {
+        let mut found = Vec::new();
+        let next = self
+            .index
+            .scan(cursor, count, |k| found.push(Arc::clone(k)));
+        let now = Instant::now();
+        let mut live = Vec::with_capacity(found.len());
+        for key in found {
+            if self.map.get(&key).is_some_and(|e| e.is_expired(now)) {
+                self.remove(&key);
+            } else {
+                live.push(key.to_vec());
+            }
+        }
+        (live, next)
+    }
+
+    /// A random live key, if there is one.
+    pub fn random_key(&mut self) -> Option<Vec<u8>> {
+        for _ in 0..100 {
+            let key = Arc::clone(self.index.random(scan::random_u64())?);
+            if self.get(&key).is_some() {
+                return Some(key.to_vec());
+            }
+        }
+        // Mostly expired keys: fall back to a full walk.
+        let now = Instant::now();
+        self.map
+            .iter()
+            .find(|(_, e)| !e.is_expired(now))
+            .map(|(k, _)| k.to_vec())
     }
 
     /// Removes up to `budget` keys whose deadline has passed.
@@ -238,7 +296,7 @@ impl Store {
                 _ => return,
             }
             if let Some((_, key)) = self.expiries.pop_first() {
-                self.map.remove(&key);
+                self.unlink(&key);
             }
         }
     }

@@ -9,6 +9,7 @@ pub mod glob;
 pub mod persist;
 pub mod pubsub;
 pub mod rdb;
+pub mod scan;
 pub mod server;
 pub mod tx;
 pub mod zset;

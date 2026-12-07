@@ -15,6 +15,7 @@ mod list;
 mod multi;
 mod persistence;
 mod pubsub;
+mod scan;
 mod server;
 mod set;
 mod string;
@@ -253,6 +254,13 @@ fn dispatch(
         b"TTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1000)),
         b"PTTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1)),
         b"PERSIST" => arity(a, 2, 2, |a| keys::persist(s, a)),
+        b"SCAN" => arity(a, 2, ANY, |a| scan::scan(s, a)),
+        b"RANDOMKEY" => arity(a, 1, 1, |_| scan::randomkey(s)),
+        b"TOUCH" => arity(a, 2, ANY, |a| keys::exists(s, a)),
+        b"OBJECT" => arity(a, 2, ANY, |a| keys::object(s, a)),
+        b"HSCAN" => arity(a, 3, ANY, |a| scan::hscan(s, a)),
+        b"SSCAN" => arity(a, 3, ANY, |a| scan::sscan(s, a)),
+        b"ZSCAN" => arity(a, 3, ANY, |a| scan::zscan(s, a)),
         b"RENAME" => arity(a, 3, 3, |a| keys::rename(s, a, false)),
         b"RENAMENX" => arity(a, 3, 3, |a| keys::rename(s, a, true)),
         b"COPY" => arity(a, 3, ANY, |a| keys::copy(s, a)),

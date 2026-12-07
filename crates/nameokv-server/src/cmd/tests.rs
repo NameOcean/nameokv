@@ -965,3 +965,172 @@ fn transactions() {
     disconnect(&db, &mut c);
     assert!(db.lock().watch_version(2, b"a").is_none());
 }
+
+/// Runs a SCAN-style command to completion; returns every item and the
+/// number of calls it took.
+fn scan_all(db: &Db, prefix: &[&str], extra: &[&str]) -> (Vec<Vec<u8>>, usize) {
+    let mut cursor = "0".to_string();
+    let mut items = Vec::new();
+    let mut calls = 0;
+    loop {
+        let mut args: Vec<&str> = prefix.to_vec();
+        args.push(&cursor);
+        args.extend_from_slice(extra);
+        let Frame::Array(reply) = run(db, &args) else {
+            panic!("bad reply")
+        };
+        calls += 1;
+        let [Frame::Bulk(next), Frame::Array(batch)] = &reply[..] else {
+            panic!("bad reply {reply:?}")
+        };
+        items.extend(batch.iter().map(|f| match f {
+            Frame::Bulk(b) => b.clone(),
+            other => panic!("{other:?}"),
+        }));
+        cursor = String::from_utf8(next.clone()).unwrap();
+        if cursor == "0" {
+            return (items, calls);
+        }
+    }
+}
+
+#[test]
+fn scan_family() {
+    let db = Db::new();
+    for i in 0..1000 {
+        run(&db, &["SET", &format!("user:{i}"), "x"]);
+    }
+    for i in 0..50 {
+        run(&db, &["RPUSH", &format!("queue:{i}"), "x"]);
+    }
+    let (keys, calls) = scan_all(&db, &["SCAN"], &[]);
+    assert_eq!(keys.len(), 1050);
+    assert!(calls > 50, "COUNT 10 should take many calls, took {calls}");
+    let (keys, _) = scan_all(&db, &["SCAN"], &["MATCH", "queue:*", "COUNT", "100"]);
+    assert_eq!(keys.len(), 50);
+    let (keys, _) = scan_all(&db, &["SCAN"], &["TYPE", "list"]);
+    assert_eq!(keys.len(), 50);
+    let (keys, calls) = scan_all(&db, &["SCAN"], &["COUNT", "100000"]);
+    assert_eq!((keys.len(), calls), (1050, 1));
+
+    assert_eq!(
+        run(&db, &["SCAN", "abc"]),
+        Frame::error("ERR invalid cursor")
+    );
+    assert_eq!(
+        run(&db, &["SCAN", "-1"]),
+        Frame::error("ERR invalid cursor")
+    );
+    assert_eq!(run(&db, &["SCAN", "0", "COUNT", "0"]), syntax_error());
+    assert_eq!(run(&db, &["SCAN", "0", "COUNT", "x"]), not_integer());
+    assert_eq!(run(&db, &["SCAN", "0", "MATCH"]), syntax_error());
+    assert_eq!(run(&db, &["SCAN", "0", "NOVALUES"]), syntax_error());
+
+    // Expired keys are not returned.
+    run(&db, &["SET", "user:gone", "x", "PX", "1"]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let (keys, _) = scan_all(&db, &["SCAN"], &["MATCH", "user:gone"]);
+    assert!(keys.is_empty());
+
+    // Collections: small ones in one call, big ones in many.
+    run(&db, &["HSET", "h", "a", "1", "b", "2"]);
+    let (items, calls) = scan_all(&db, &["HSCAN", "h"], &[]);
+    assert_eq!(calls, 1);
+    let mut pairs: Vec<_> = items
+        .chunks(2)
+        .map(|p| (p[0].clone(), p[1].clone()))
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), b"2".to_vec())
+        ]
+    );
+    let (items, _) = scan_all(&db, &["HSCAN", "h"], &["NOVALUES"]);
+    assert_eq!(items.len(), 2);
+    for i in 0..5000 {
+        run(&db, &["SADD", "bigset", &i.to_string()]);
+        run(&db, &["ZADD", "bigz", &i.to_string(), &format!("m{i}")]);
+    }
+    let (members, calls) = scan_all(&db, &["SSCAN", "bigset"], &[]);
+    assert_eq!(members.len(), 5000);
+    assert_eq!(
+        members
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        5000
+    );
+    assert!(calls > 1);
+    let (items, _) = scan_all(&db, &["ZSCAN", "bigz"], &["MATCH", "m1?"]);
+    assert_eq!(items.len(), 20, "m10..m19 with scores");
+    assert_eq!(scan_all(&db, &["SSCAN", "nokey"], &[]).0.len(), 0);
+    assert_eq!(run(&db, &["SSCAN", "h", "0"]), wrong_type());
+
+    // RANDOMKEY and TOUCH.
+    let Frame::Bulk(k) = run(&db, &["RANDOMKEY"]) else {
+        panic!()
+    };
+    assert_eq!(
+        run(&db, &["EXISTS", &String::from_utf8(k).unwrap()]),
+        Frame::Integer(1)
+    );
+    assert_eq!(
+        run(&db, &["TOUCH", "h", "nokey", "bigset"]),
+        Frame::Integer(2)
+    );
+    run(&db, &["FLUSHALL"]);
+    assert_eq!(run(&db, &["RANDOMKEY"]), Frame::Null);
+}
+
+#[test]
+fn object_encodings() {
+    let db = Db::new();
+    let enc = |key: &str| run(&db, &["OBJECT", "ENCODING", key]);
+    run(&db, &["SET", "i", "12345"]);
+    run(&db, &["SET", "e", "short string"]);
+    run(&db, &["SET", "r", &"x".repeat(45)]);
+    run(&db, &["SET", "lead0", "0123"]);
+    run(&db, &["RPUSH", "l", "a", "b"]);
+    run(&db, &["SADD", "is", "1", "2"]);
+    run(&db, &["SADD", "ls", "a", "b"]);
+    run(&db, &["HSET", "h", "f", "v"]);
+    run(&db, &["ZADD", "z", "1", "m"]);
+    for (key, want) in [
+        ("i", "int"),
+        ("e", "embstr"),
+        ("r", "raw"),
+        ("lead0", "embstr"),
+        ("l", "listpack"),
+        ("is", "intset"),
+        ("ls", "listpack"),
+        ("h", "listpack"),
+        ("z", "listpack"),
+    ] {
+        assert_eq!(enc(key), bulk(want), "{key}");
+    }
+    for i in 0..600 {
+        run(&db, &["SADD", "ls", &format!("m{i}")]);
+        run(&db, &["HSET", "h", &format!("f{i}"), "v"]);
+        run(&db, &["ZADD", "z", "1", &format!("m{i}")]);
+        run(&db, &["RPUSH", "l", &"x".repeat(100)]);
+    }
+    assert_eq!(enc("ls"), bulk("hashtable"));
+    assert_eq!(enc("h"), bulk("hashtable"));
+    assert_eq!(enc("z"), bulk("skiplist"));
+    assert_eq!(enc("l"), bulk("quicklist"));
+    assert_eq!(enc("nokey"), Frame::Null);
+    assert_eq!(run(&db, &["OBJECT", "REFCOUNT", "i"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["OBJECT", "IDLETIME", "i"]), Frame::Integer(0));
+    assert!(matches!(
+        run(&db, &["OBJECT", "FREQ", "i"]),
+        Frame::Error(_)
+    ));
+    assert!(matches!(
+        run(&db, &["OBJECT", "BOGUS", "i"]),
+        Frame::Error(_)
+    ));
+    assert!(matches!(run(&db, &["OBJECT", "HELP"]), Frame::Array(_)));
+}

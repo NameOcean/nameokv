@@ -108,7 +108,7 @@ pub fn write<W: Write>(ks: &Keyspace, out: W) -> io::Result<()> {
     w.inner.write_all(&crc.to_le_bytes())
 }
 
-fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&Vec<u8>, &Entry)>) -> io::Result<()> {
+fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&[u8], &Entry)>) -> io::Result<()> {
     for (key, entry) in live {
         if let Some(at) = entry.expires_at() {
             w.byte(OP_EXPIRETIME_MS)?;

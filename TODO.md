@@ -27,7 +27,7 @@ the reference server.
    Queued commands run atomically. `EXEC` aborts after a queuing error or
    when a watched key changed. Transactions are logged to the AOF as
    `MULTI … EXEC`. Every lock and queue library relies on these.
-3. [ ] **Iteration**: `SCAN` (`MATCH` / `COUNT` / `TYPE`), `HSCAN`, `SSCAN`,
+3. [x] **Iteration**: `SCAN` (`MATCH` / `COUNT` / `TYPE`), `HSCAN`, `SSCAN`,
    `ZSCAN`, `RANDOMKEY`, `TOUCH`, `OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ`.
    A cursor must return every key that exists for the whole scan, even
    while the keyspace changes.
@@ -65,9 +65,12 @@ the reference server.
 10. [ ] **Configuration file**: read a `nameokv.conf` with the reference
     server's directive syntax (a documented subset), so existing config
     files work. Command-line flags override it.
-11. [ ] **Sorted-set performance**: O(log n) rank and index lookups with an
-    order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
-    `ZREMRANGEBYRANK`.
+11. [ ] **Data-structure performance**: O(log n) rank and index lookups with
+    an order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
+    `ZREMRANGEBYRANK`. Cursor indexes for large hashes, sets and sorted sets,
+    so `HSCAN`/`SSCAN`/`ZSCAN` don't walk the whole collection each call.
+    Incremental rehashing of the keyspace and scan index, to avoid pauses
+    when they double at millions of keys.
 12. [ ] **Compatibility testing**: a CI matrix running real client test
     suites or smoke tests (redis-py, ioredis, node-redis, go-redis, Jedis),
     plus Celery, Sidekiq and BullMQ end-to-end jobs. Also fuzzing of the RESP
