@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::block::Waiter;
 use crate::config::Config;
 use crate::glob::glob_match;
 use crate::persist::Persistence;
@@ -313,6 +314,14 @@ pub struct Keyspace {
     /// Keys someone has `WATCH`ed, by (database, key). The version goes up
     /// whenever the key may have been modified.
     watches: HashMap<(usize, Vec<u8>), Watched>,
+    /// Blocked clients by id, and the queue of ids waiting on each key
+    /// (oldest first).
+    waiters: HashMap<u64, Waiter>,
+    blocked_on: HashMap<(usize, Vec<u8>), VecDeque<u64>>,
+    next_waiter: u64,
+    /// Keys with waiters that were written to since the last time blocked
+    /// clients were served.
+    ready: VecDeque<(usize, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -326,7 +335,7 @@ impl Clone for Keyspace {
     fn clone(&self) -> Self {
         Keyspace {
             dbs: self.dbs.clone(),
-            watches: HashMap::new(),
+            ..Keyspace::new(0)
         }
     }
 }
@@ -360,6 +369,66 @@ impl Keyspace {
         Keyspace {
             dbs: vec![Store::default(); databases.clamp(1, MAX_DATABASES)],
             watches: HashMap::new(),
+            waiters: HashMap::new(),
+            blocked_on: HashMap::new(),
+            next_waiter: 0,
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// Registers a blocked client; returns its id.
+    pub fn add_waiter(&mut self, waiter: Waiter) -> u64 {
+        self.next_waiter += 1;
+        let id = self.next_waiter;
+        for key in &waiter.keys {
+            self.blocked_on
+                .entry((waiter.db, key.clone()))
+                .or_default()
+                .push_back(id);
+        }
+        self.waiters.insert(id, waiter);
+        id
+    }
+
+    /// Unregisters a blocked client. Returns it if it was still waiting.
+    pub fn remove_waiter(&mut self, id: u64) -> Option<Waiter> {
+        let waiter = self.waiters.remove(&id)?;
+        for key in &waiter.keys {
+            let slot = (waiter.db, key.clone());
+            if let Some(queue) = self.blocked_on.get_mut(&slot) {
+                queue.retain(|&w| w != id);
+                if queue.is_empty() {
+                    self.blocked_on.remove(&slot);
+                }
+            }
+        }
+        Some(waiter)
+    }
+
+    pub fn waiter(&self, id: u64) -> Option<&Waiter> {
+        self.waiters.get(&id)
+    }
+
+    /// Ids waiting on `key`, oldest first.
+    pub fn waiting_on(&self, db: usize, key: &[u8]) -> Vec<u64> {
+        self.blocked_on
+            .get(&(db, key.to_vec()))
+            .map(|q| q.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn blocked_count(&self) -> usize {
+        self.waiters.len()
+    }
+
+    /// The next key that may let blocked clients proceed.
+    pub fn take_ready(&mut self) -> Option<(usize, Vec<u8>)> {
+        self.ready.pop_front()
+    }
+
+    fn mark_ready(&mut self, db: usize, key: &[u8]) {
+        if !self.blocked_on.is_empty() && self.blocked_on.contains_key(&(db, key.to_vec())) {
+            self.ready.push_back((db, key.to_vec()));
         }
     }
 
@@ -389,8 +458,10 @@ impl Keyspace {
         self.watches.get(&(db, key.to_vec())).map(|w| w.version)
     }
 
-    /// Records that `key` in `db` may have changed.
+    /// Records that `key` in `db` may have changed: for `WATCH`, and so
+    /// clients blocked on it get another chance.
     pub fn touch(&mut self, db: usize, key: &[u8]) {
+        self.mark_ready(db, key);
         if self.watches.is_empty() {
             return;
         }
@@ -407,6 +478,13 @@ impl Keyspace {
                 w.version += 1;
             }
         }
+        let blocked: Vec<_> = self
+            .blocked_on
+            .keys()
+            .filter(|(d, _)| db.is_none_or(|db| db == *d))
+            .cloned()
+            .collect();
+        self.ready.extend(blocked);
     }
 
     pub fn databases(&self) -> usize {

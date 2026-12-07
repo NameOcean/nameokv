@@ -154,6 +154,8 @@ pub struct Client {
     pub db: usize,
     /// `MULTI` / `WATCH` state.
     pub tx: crate::tx::Tx,
+    /// Id of the blocking command this client is waiting in, if any.
+    pub waiter: Option<u64>,
     hub: Arc<Hub>,
     me: Subscriber,
     channels: HashSet<Vec<u8>>,
@@ -196,6 +198,7 @@ impl Client {
             id,
             db: 0,
             tx: crate::tx::Tx::default(),
+            waiter: None,
             hub,
             me: Subscriber {
                 tx,

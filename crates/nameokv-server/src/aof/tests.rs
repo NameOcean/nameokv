@@ -342,3 +342,55 @@ fn exec_is_logged_as_a_unit() {
         .collect();
     assert_eq!(names, ["SELECT", "MULTI", "SET", "EXEC"]);
 }
+
+/// A served blocking pop is logged as the plain pop that ran, in the
+/// waiter's database, and never as the blocking command.
+#[test]
+fn served_waiters_log_the_plain_pop() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("blocklog");
+    let db = Db::with_config(Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    });
+    crate::persist::load_on_startup(&db).unwrap();
+    let frame =
+        |parts: &[&str]| Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+    let (mut waiter, _i1) = Client::new(db.hub().clone());
+    let (mut pusher, _i2) = Client::new(db.hub().clone());
+    cmd::execute(frame(&["SELECT", "3"]), &db, &mut waiter);
+    let Outcome::Block(mut wait) = cmd::execute(frame(&["BLPOP", "q", "0"]), &db, &mut waiter)
+    else {
+        panic!("should block");
+    };
+    cmd::execute(frame(&["SELECT", "3"]), &db, &mut pusher);
+    cmd::execute(frame(&["RPUSH", "q", "a", "b"]), &db, &mut pusher);
+    assert_eq!(
+        wait.rx.try_recv().unwrap(),
+        Frame::Array(vec![Frame::bulk(b"q"), Frame::bulk(b"a")])
+    );
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    assert!(!text.contains("BLPOP"), "{text:?}");
+    assert!(
+        text.ends_with("*2\r\n$4\r\nLPOP\r\n$1\r\nq\r\n"),
+        "{text:?}"
+    );
+    drop(db);
+    let (mut ks, _) = load(&tmp.0.join("appendonlydir"), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ks.db(3).get(b"q").map(|e| e.value.type_name()),
+        Some("list")
+    );
+    assert_eq!(ks.len(), 1);
+}

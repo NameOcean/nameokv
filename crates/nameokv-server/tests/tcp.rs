@@ -102,3 +102,136 @@ async fn pubsub_over_tcp() {
     }
     panic!("subscription survived disconnect");
 }
+
+mod blocking {
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    async fn server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Db::new()));
+        addr
+    }
+
+    async fn connect(addr: SocketAddr) -> TcpStream {
+        TcpStream::connect(addr).await.unwrap()
+    }
+
+    /// Sends a command that blocks, and gives the server time to register it.
+    async fn block(conn: &mut TcpStream, send: &[u8]) {
+        conn.write_all(send).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    async fn expect(conn: &mut TcpStream, expect: &[u8]) {
+        let mut got = vec![0u8; expect.len()];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut got))
+            .await
+            .expect("timed out waiting for a reply")
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(expect)
+        );
+    }
+
+    #[tokio::test]
+    async fn first_come_first_served_and_pipelining_resumes() {
+        let addr = server().await;
+        let (mut c1, mut c2, mut c3) = (
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        );
+        block(&mut c1, b"BLPOP q 0\r\nPING\r\n").await;
+        block(&mut c2, b"BLPOP q 0\r\n").await;
+        roundtrip(&mut c3, b"RPUSH q a b c\r\n", b":3\r\n").await;
+        expect(&mut c1, b"*2\r\n$1\r\nq\r\n$1\r\na\r\n+PONG\r\n").await;
+        expect(&mut c2, b"*2\r\n$1\r\nq\r\n$1\r\nb\r\n").await;
+        roundtrip(&mut c3, b"LRANGE q 0 -1\r\n", b"*1\r\n$1\r\nc\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn timeouts_reply_null() {
+        let addr = server().await;
+        let mut c = connect(addr).await;
+        let start = Instant::now();
+        roundtrip(&mut c, b"BLPOP q 0.1\r\nPING\r\n", b"*-1\r\n+PONG\r\n").await;
+        roundtrip(&mut c, b"BLMOVE a b LEFT LEFT 0.05\r\n", b"$-1\r\n").await;
+        assert!(start.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn disconnected_waiters_are_skipped() {
+        let addr = server().await;
+        let mut gone = connect(addr).await;
+        block(&mut gone, b"BLPOP q 0\r\n").await;
+        drop(gone);
+        let mut c2 = connect(addr).await;
+        block(&mut c2, b"BRPOP q 0\r\n").await;
+        let mut c3 = connect(addr).await;
+        roundtrip(&mut c3, b"RPUSH q x\r\n", b":1\r\n").await;
+        expect(&mut c2, b"*2\r\n$1\r\nq\r\n$1\r\nx\r\n").await;
+        roundtrip(&mut c3, b"EXISTS q\r\n", b":0\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn moves_chain_through_waiters() {
+        let addr = server().await;
+        let (mut c1, mut c2, mut c3) = (
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        );
+        block(&mut c1, b"BLMOVE a b LEFT LEFT 0\r\n").await;
+        block(&mut c2, b"BRPOPLPUSH b c 0\r\n").await;
+        roundtrip(&mut c3, b"RPUSH a x\r\n", b":1\r\n").await;
+        expect(&mut c1, b"$1\r\nx\r\n").await;
+        expect(&mut c2, b"$1\r\nx\r\n").await;
+        roundtrip(&mut c3, b"LRANGE c 0 -1\r\n", b"*1\r\n$1\r\nx\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn sorted_set_and_transaction_wakeups() {
+        let addr = server().await;
+        let (mut c1, mut c2, mut c3) = (
+            connect(addr).await,
+            connect(addr).await,
+            connect(addr).await,
+        );
+        block(&mut c1, b"BZPOPMIN z 0\r\n").await;
+        block(&mut c2, b"BZMPOP 0 1 z MAX COUNT 2\r\n").await;
+        // Both waiters are served after the whole transaction ran.
+        roundtrip(
+            &mut c3,
+            b"MULTI\r\nZADD z 1 a 2 b 3 c\r\nZCARD z\r\nEXEC\r\n",
+            b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:3\r\n:3\r\n",
+        )
+        .await;
+        expect(&mut c1, b"*3\r\n$1\r\nz\r\n$1\r\na\r\n$1\r\n1\r\n").await;
+        expect(
+            &mut c2,
+            b"*2\r\n$1\r\nz\r\n*2\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn waiters_wait_in_their_own_database() {
+        let addr = server().await;
+        let (mut c1, mut c2) = (connect(addr).await, connect(addr).await);
+        roundtrip(&mut c1, b"SELECT 2\r\n", b"+OK\r\n").await;
+        block(&mut c1, b"BLPOP q 0\r\n").await;
+        roundtrip(
+            &mut c2,
+            b"RPUSH q db0\r\nSELECT 2\r\nRPUSH q db2\r\n",
+            b":1\r\n+OK\r\n:1\r\n",
+        )
+        .await;
+        expect(&mut c1, b"*2\r\n$1\r\nq\r\n$3\r\ndb2\r\n").await;
+        roundtrip(&mut c2, b"SELECT 0\r\nLLEN q\r\n", b"+OK\r\n:1\r\n").await;
+    }
+}

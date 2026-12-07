@@ -31,8 +31,8 @@ the reference server.
    `ZSCAN`, `RANDOMKEY`, `TOUCH`, `OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ`.
    A cursor must return every key that exists for the whole scan, even
    while the keyspace changes.
-4. [ ] **Blocking commands**: `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`,
-   `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`. Waiting clients are served first come,
+4. [x] **Blocking commands**: `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`,
+   `BLMPOP`, `BZPOPMIN`, `BZPOPMAX` (plus `BZMPOP`, `LMPOP`, `ZMPOP`). Waiting clients are served first come,
    first served, and the AOF logs the non-blocking command that actually ran.
    Timeouts, disconnects and `MULTI` are handled. Job queues depend on these.
 5. [ ] **Authentication and safety**: `requirepass`, `AUTH [user] pass`,
@@ -56,9 +56,8 @@ the reference server.
 9. [ ] **Remaining common commands**:
    - Sorted sets: `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`,
      `ZREMRANGEBYLEX`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZUNION`,
-     `ZINTER`, `ZDIFF`, `ZRANGESTORE`, `ZRANDMEMBER`, `ZMPOP`
-   - Hashes, lists and sets: `HRANDFIELD`, `HGETDEL`, `HGETEX`, `LMPOP`,
-     `SINTERCARD`
+     `ZINTER`, `ZDIFF`, `ZRANGESTORE`, `ZRANDMEMBER`
+   - Hashes, lists and sets: `HRANDFIELD`, `HGETDEL`, `HGETEX`, `SINTERCARD`
    - Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`
    - HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE`
    - Keys: `DUMP`, `RESTORE`, `OBJECT`, `WAIT` (returns 0)

@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use nameokv_protocol::{Frame, parse};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
+use crate::block::Wait;
 use crate::cmd::{self, Outcome};
 use crate::config::Fsync;
 use crate::db::Db;
@@ -159,29 +160,35 @@ async fn serve_client(
                 if read? == 0 {
                     return Ok(());
                 }
-                let close = run_commands(&mut input, &mut output, db, client);
-                // Writes must reach the AOF before they are acknowledged. If
-                // the log can't be written, the replies are still sent: the
-                // writes were applied, and further writes are refused (MISCONF)
-                // until the log works again.
-                if let Some(aof) = db.persistence().aof() {
-                    if aof.fsync_policy() == Fsync::Always {
-                        // Waits for a disk flush; keep it off the reactor.
-                        let aof = Arc::clone(aof);
-                        let _ = tokio::task::spawn_blocking(move || aof.flush()).await;
-                    } else {
-                        let _ = aof.flush();
+                let mut after = run_commands(&mut input, &mut output, db, client);
+                loop {
+                    // Writes must reach the AOF before they are acknowledged.
+                    // If the log can't be written, the replies are still
+                    // sent: the writes were applied, and further writes are
+                    // refused (MISCONF) until the log works again.
+                    flush_aof(db).await;
+                    if !output.is_empty() {
+                        if !write_unless_killed(&mut writer, &output, &kill).await? {
+                            log_slow_subscriber(client.id);
+                            return Ok(());
+                        }
+                        output.clear();
                     }
-                }
-                if !output.is_empty() {
-                    if !write_unless_killed(&mut writer, &output, &kill).await? {
-                        log_slow_subscriber(client.id);
-                        return Ok(());
+                    match after {
+                        After::Continue => break,
+                        After::Close => return Ok(()),
+                        After::Block(wait) => {
+                            let Some(reply) =
+                                wait_for(wait, &mut reader, &mut input, db, client, &kill).await?
+                            else {
+                                return Ok(());
+                            };
+                            reply.write_to(&mut output);
+                            // Carry on with whatever was pipelined behind
+                            // the blocking command.
+                            after = run_commands(&mut input, &mut output, db, client);
+                        }
                     }
-                    output.clear();
-                }
-                if close {
-                    return Ok(());
                 }
             }
             Event::Message(msg) => {
@@ -208,11 +215,77 @@ async fn serve_client(
     }
 }
 
+/// Makes the AOF writes so far durable (per the fsync policy) before their
+/// replies go out.
+async fn flush_aof(db: &Db) {
+    if let Some(aof) = db.persistence().aof() {
+        if aof.fsync_policy() == Fsync::Always {
+            // Waits for a disk flush; keep it off the reactor.
+            let aof = Arc::clone(aof);
+            let _ = tokio::task::spawn_blocking(move || aof.flush()).await;
+        } else {
+            let _ = aof.flush();
+        }
+    }
+}
+
+/// Waits until a blocked client is served, times out, disconnects or is
+/// killed. Returns the reply to send, or `None` if the connection is gone.
+/// Data the client sends meanwhile is kept for after the reply.
+async fn wait_for(
+    mut wait: Wait,
+    reader: &mut OwnedReadHalf,
+    input: &mut Vec<u8>,
+    db: &Db,
+    client: &mut Client,
+    kill: &Notify,
+) -> io::Result<Option<Frame>> {
+    let deadline = async {
+        match wait.deadline {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(deadline);
+    loop {
+        input.reserve(READ_CHUNK);
+        tokio::select! {
+            served = &mut wait.rx => {
+                client.waiter = None;
+                // A dropped sender means the waiter was discarded unserved.
+                return Ok(Some(served.unwrap_or(wait.timeout_reply)));
+            }
+            () = &mut deadline => {
+                if cmd::cancel(db, client, wait.id) {
+                    return Ok(Some(wait.timeout_reply));
+                }
+                // Served just as the timeout fired: the reply is waiting.
+                return Ok(Some(wait.rx.try_recv().unwrap_or(wait.timeout_reply)));
+            }
+            read = reader.read_buf(input) => {
+                if read? == 0 {
+                    return Ok(None); // `disconnect` cancels the wait
+                }
+            }
+            () = kill.notified() => return Ok(None),
+        }
+    }
+}
+
+/// What to do after running the buffered commands.
+enum After {
+    Continue,
+    Close,
+    /// The last command run blocked; the rest of the input waits.
+    Block(Wait),
+}
+
 /// Runs every complete command in `input` (pipelining), appending replies to
-/// `output`. Returns true if the connection should be closed afterwards.
-fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut Client) -> bool {
+/// `output`, until the input runs out, a command closes the connection or a
+/// command blocks.
+fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut Client) -> After {
     let mut consumed = 0;
-    let mut close = false;
+    let mut after = After::Continue;
     while consumed < input.len() {
         match parse(&input[consumed..]) {
             Ok(Some((frame, used))) => {
@@ -227,7 +300,11 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
                     Outcome::Silent => {}
                     Outcome::Close(reply) => {
                         reply.write_to(output);
-                        close = true;
+                        after = After::Close;
+                        break;
+                    }
+                    Outcome::Block(wait) => {
+                        after = After::Block(wait);
                         break;
                     }
                 }
@@ -235,11 +312,11 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
             Ok(None) => break,
             Err(err) => {
                 Frame::error(format!("ERR Protocol error: {err}")).write_to(output);
-                close = true;
+                after = After::Close;
                 break;
             }
         }
     }
     input.drain(..consumed);
-    close
+    after
 }

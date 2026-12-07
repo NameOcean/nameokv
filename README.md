@@ -86,6 +86,16 @@ Tested by killing the server with `kill -9` while 50 clients write: every acknow
 
 Any successful write command on a watched key counts as a change, even one that left the value as it was. Clients just retry.
 
+## Blocking commands
+
+`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX` and `BZMPOP` wait until one of their keys has something to pop, or until the timeout (in seconds, fractions allowed, `0` = forever). Replies and errors were diffed against Redis 8.6:
+
+- Waiting clients are served first come, first served, right after the write that fed their key (after the whole transaction, for `EXEC`), before any other client runs. A single `RPUSH` of several elements can serve several waiters.
+- A served pop is the plain command that ran (`LPOP`, `LMOVE`, `ZPOPMIN`, ...): that is what the AOF records, and what `WATCH` sees. A blocking command itself is never logged.
+- Inside `MULTI`, and after the timeout, they reply with a null instead of blocking. A client that disconnects while waiting is simply dropped from the queue.
+- Commands pipelined behind a blocked command run once it returns.
+- `INFO` reports `blocked_clients`.
+
 ## Pub/Sub
 
 Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed), and cleanup when a client disconnects.
@@ -100,9 +110,9 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 |---|---|
 | Strings | `GET` `SET` (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL) `MGET` `MSET` `MSETNX` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `APPEND` `STRLEN` `SETRANGE` `GETRANGE` `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
 | Hashes | `HSET` `HMSET` `HSETNX` `HSETEX` (no field TTLs) `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HSCAN` (NOVALUES) |
-| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
+| Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` `BLMPOP` |
 | Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SSCAN` |
-| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` `ZSCAN` |
+| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` `ZSCAN` `ZMPOP` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Connection | `PING` `ECHO` `SELECT` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
@@ -117,7 +127,8 @@ Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`
 - [x] RESP2 parser/encoder, TCP server, string commands, TTLs
 - [x] Hashes, lists, sets, sorted sets
 - [x] `SCAN` family
-- [ ] Blocking list commands (`BLPOP`, `BRPOP`, `BLMOVE`), `ZRANGEBYLEX`
+- [x] Blocking commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BZPOPMIN`, ...)
+- [ ] `ZRANGEBYLEX` and the other remaining common commands
 - [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
 - [x] Pub/Sub
 - [x] RDB snapshots (Redis/Valkey compatible)

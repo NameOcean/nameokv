@@ -119,6 +119,9 @@ pub(super) fn info(ks: &Keyspace, p: &Persistence) -> Frame {
          redis_version:7.2.4\r\n\
          redis_mode:standalone\r\n\
          \r\n\
+         # Clients\r\n\
+         blocked_clients:{}\r\n\
+         \r\n\
          # Persistence\r\n\
          loading:0\r\n\
          rdb_changes_since_last_save:{}\r\n\
@@ -133,6 +136,7 @@ pub(super) fn info(ks: &Keyspace, p: &Persistence) -> Frame {
          aof_current_size:{}\r\n\
          \r\n\
          # Keyspace\r\n",
+        ks.blocked_count(),
         p.dirty.load(Ordering::Relaxed),
         p.bgsave_in_progress.load(Ordering::Relaxed) as u8,
         p.last_save.load(Ordering::Relaxed),

@@ -14,6 +14,7 @@ fn run_as(db: &Db, client: &mut Client, parts: &[&str]) -> Frame {
         Outcome::Reply(f) | Outcome::Close(f) => f,
         Outcome::Replies(fs) => Frame::Array(fs),
         Outcome::Silent => panic!("no reply"),
+        Outcome::Block(_) => panic!("blocked"),
     }
 }
 
@@ -1133,4 +1134,121 @@ fn object_encodings() {
         Frame::Error(_)
     ));
     assert!(matches!(run(&db, &["OBJECT", "HELP"]), Frame::Array(_)));
+}
+
+fn arr(items: &[&str]) -> Frame {
+    Frame::Array(items.iter().map(|s| bulk(s)).collect())
+}
+
+#[test]
+fn blocking_pops_return_at_once_when_data_is_there() {
+    let db = Db::new();
+    run(&db, &["RPUSH", "b", "1", "2", "3"]);
+    assert_eq!(run(&db, &["BLPOP", "a", "b", "0"]), arr(&["b", "1"]));
+    assert_eq!(run(&db, &["BRPOP", "b", "0"]), arr(&["b", "3"]));
+    assert_eq!(run(&db, &["BRPOPLPUSH", "b", "c", "0"]), bulk("2"));
+    assert_eq!(
+        run(&db, &["BLMOVE", "c", "d", "LEFT", "RIGHT", "1.5"]),
+        bulk("2")
+    );
+    run(&db, &["RPUSH", "l", "x", "y", "z"]);
+    assert_eq!(
+        run(&db, &["LMPOP", "2", "none", "l", "RIGHT", "COUNT", "2"]),
+        Frame::Array(vec![bulk("l"), arr(&["z", "y"])])
+    );
+    assert_eq!(run(&db, &["LMPOP", "1", "none", "LEFT"]), Frame::NullArray);
+    run(&db, &["ZADD", "z", "1", "a", "2", "b", "3", "c"]);
+    assert_eq!(run(&db, &["BZPOPMIN", "z", "0"]), arr(&["z", "a", "1"]));
+    assert_eq!(run(&db, &["BZPOPMAX", "z", "0"]), arr(&["z", "c", "3"]));
+    assert_eq!(
+        run(&db, &["ZMPOP", "1", "z", "MIN", "COUNT", "5"]),
+        Frame::Array(vec![bulk("z"), Frame::Array(vec![arr(&["b", "2"])])])
+    );
+    assert_eq!(run(&db, &["ZMPOP", "1", "z", "MAX"]), Frame::NullArray);
+    run(&db, &["SET", "s", "v"]);
+    assert_eq!(run(&db, &["BLPOP", "s", "0"]), wrong_type());
+}
+
+#[test]
+fn blocking_argument_errors() {
+    let db = Db::new();
+    let err = |s: &str| Frame::error(s);
+    assert_eq!(
+        run(&db, &["BLPOP", "q", "-1"]),
+        err("ERR timeout is negative")
+    );
+    assert_eq!(
+        run(&db, &["BLPOP", "q", "soon"]),
+        err("ERR timeout is not a float or out of range")
+    );
+    assert_eq!(
+        run(&db, &["BLMPOP", "0", "0", "q", "LEFT"]),
+        err("ERR numkeys should be greater than 0")
+    );
+    assert_eq!(
+        run(&db, &["LMPOP", "1", "q", "LEFT", "COUNT", "0"]),
+        err("ERR count should be greater than 0")
+    );
+    assert_eq!(run(&db, &["LMPOP", "1", "q", "UP"]), syntax_error());
+    assert_eq!(run(&db, &["ZMPOP", "2", "q", "MIN"]), syntax_error());
+    assert_eq!(
+        run(&db, &["BLMOVE", "a", "b", "UP", "LEFT", "0"]),
+        syntax_error()
+    );
+    assert_eq!(run(&db, &["BLPOP", "q"]), wrong_args(b"BLPOP"));
+}
+
+#[test]
+fn waiters_are_served_first_come_first_served() {
+    let db = Db::new();
+    let block = |client: &mut Client, parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| bulk(p)).collect());
+        match execute(frame, &db, client) {
+            Outcome::Block(wait) => wait,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (mut c1, _i1) = Client::new(db.hub().clone());
+    let (mut c2, _i2) = Client::new(db.hub().clone());
+    let (mut c3, _i3) = Client::new(db.hub().clone());
+    let mut w1 = block(&mut c1, &["BLPOP", "q", "0"]);
+    let mut w2 = block(&mut c2, &["BRPOP", "other", "q", "0"]);
+    let mut w3 = block(&mut c3, &["BLPOP", "q", "0"]);
+    assert_eq!(db.lock().blocked_count(), 3);
+    // Waiter 2 leaves before anything arrives.
+    assert!(cancel(&db, &mut c2, w2.id));
+    assert_eq!(run(&db, &["RPUSH", "q", "a", "b", "c"]), Frame::Integer(3));
+    assert_eq!(w1.rx.try_recv().unwrap(), arr(&["q", "a"]));
+    assert!(w2.rx.try_recv().is_err());
+    assert_eq!(w3.rx.try_recv().unwrap(), arr(&["q", "b"]));
+    assert_eq!(run(&db, &["LRANGE", "q", "0", "-1"]), arr(&["c"]));
+    assert_eq!(db.lock().blocked_count(), 0);
+}
+
+#[test]
+fn wrong_type_keys_keep_waiters_waiting() {
+    let db = Db::new();
+    let (mut c, _i) = Client::new(db.hub().clone());
+    let frame = Frame::Array(["BLPOP", "k", "0"].iter().map(|p| bulk(p)).collect());
+    let Outcome::Block(mut w) = execute(frame, &db, &mut c) else {
+        panic!("should block");
+    };
+    run(&db, &["SET", "k", "string"]);
+    assert!(w.rx.try_recv().is_err());
+    run(&db, &["DEL", "k"]);
+    run(&db, &["LPUSH", "k", "v"]);
+    assert_eq!(w.rx.try_recv().unwrap(), arr(&["k", "v"]));
+}
+
+#[test]
+fn blocking_pops_in_a_transaction_never_block() {
+    let db = Db::new();
+    let (mut c, _i) = Client::new(db.hub().clone());
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["BLPOP", "q", "0"]);
+    run_as(&db, &mut c, &["BLMOVE", "q", "r", "LEFT", "LEFT", "0"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::NullArray, Frame::Null])
+    );
 }

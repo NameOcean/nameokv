@@ -5,7 +5,7 @@ use std::time::Instant;
 use nameokv_protocol::Frame;
 
 use super::{
-    Args, is_write, normalize_relative_expiry, run_locked, table, unknown_command, wrong_args,
+    Args, may_write, normalize_relative_expiry, run_locked, table, unknown_command, wrong_args,
 };
 use crate::db::{Db, Keyspace};
 use crate::pubsub::Client;
@@ -75,7 +75,7 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     let p = db.persistence();
     let writes = queued
         .iter()
-        .any(|args| is_write(&args[0].to_ascii_uppercase()));
+        .any(|args| may_write(&args[0].to_ascii_uppercase()));
     let aof = if writes { p.aof() } else { None };
     if aof.is_some_and(|aof| aof.is_write_failing()) {
         return Frame::error(
@@ -102,6 +102,7 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     if let Some(aof) = aof {
         aof.feed(client.db, &[b"EXEC".to_vec()]);
     }
+    super::blocking::serve_ready(&mut ks, db);
     Frame::Array(replies)
 }
 

@@ -9,6 +9,7 @@ macro_rules! tri {
         }
     };
 }
+mod blocking;
 mod hash;
 mod keys;
 mod list;
@@ -43,6 +44,8 @@ pub enum Outcome {
     Silent,
     /// Send the reply, then close the connection.
     Close(Frame),
+    /// A blocking command found nothing: wait for the reply on `Wait`.
+    Block(crate::block::Wait),
 }
 
 type Args = [Vec<u8>];
@@ -105,22 +108,40 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     }
 
     let p = db.persistence();
-    if p.aof().is_some_and(|aof| aof.is_write_failing()) && is_write(&name) {
+    if p.aof().is_some_and(|aof| aof.is_write_failing()) && may_write(&name) {
         return Outcome::Reply(Frame::error(
             "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
         ));
     }
     let mut ks = db.lock();
-    Outcome::Reply(run_locked(&name, a, &mut ks, db, client))
+    let outcome = if blocking::BLOCKING.contains(&name.as_slice()) {
+        blocking::start(&name, a, &mut ks, db, client)
+    } else {
+        Outcome::Reply(run_locked(&name, a, &mut ks, db, client))
+    };
+    blocking::serve_ready(&mut ks, db);
+    outcome
 }
 
 /// Cleans up after a connection closes.
 pub fn disconnect(db: &Db, client: &mut Client) {
     multi::clear(db, client);
+    if let Some(id) = client.waiter {
+        blocking::cancel(db, client, id);
+    }
 }
 
+pub use blocking::cancel;
+
+/// Commands logged and counted as writes themselves.
 fn is_write(name: &[u8]) -> bool {
     WRITE_COMMANDS.contains(&name)
+}
+
+/// Commands that may change data: the writes, plus the pops, which write
+/// by running a plain write command.
+fn may_write(name: &[u8]) -> bool {
+    is_write(name) || blocking::POPS.contains(&name)
 }
 
 /// Runs a command against the keyspace (whose lock the caller holds), then
@@ -145,6 +166,13 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(ks, p))),
         b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(ks, p, a))),
         b"BGREWRITEAOF" => Some(arity(a, 1, 1, |_| persistence::bgrewriteaof(ks, p))),
+        // Pops that may block run without blocking here (in EXEC).
+        b"BLPOP" | b"BRPOP" => Some(arity(a, 3, ANY, |a| blocking::run_nonblocking(name, a, ks, db, client))),
+        b"BZPOPMIN" | b"BZPOPMAX" => Some(arity(a, 3, ANY, |a| blocking::run_nonblocking(name, a, ks, db, client))),
+        b"BLMOVE" => Some(arity(a, 6, 6, |a| blocking::run_nonblocking(name, a, ks, db, client))),
+        b"BRPOPLPUSH" => Some(arity(a, 4, 4, |a| blocking::run_nonblocking(name, a, ks, db, client))),
+        b"BLMPOP" | b"BZMPOP" => Some(arity(a, 5, ANY, |a| blocking::run_nonblocking(name, a, ks, db, client))),
+        b"LMPOP" | b"ZMPOP" => Some(arity(a, 4, ANY, |a| blocking::run_nonblocking(name, a, ks, db, client))),
         _ => None,
     };
     let reply = match keyspace_reply {
