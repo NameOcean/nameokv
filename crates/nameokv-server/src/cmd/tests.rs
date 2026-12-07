@@ -2,12 +2,25 @@
 
 use super::*;
 
+/// Runs one command on a throwaway connection.
 fn run(db: &Db, parts: &[&str]) -> Frame {
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    run_as(db, &mut client, parts)
+}
+
+fn run_as(db: &Db, client: &mut Client, parts: &[&str]) -> Frame {
     let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
-    match execute(frame, db) {
+    match execute(frame, db, client) {
         Outcome::Reply(f) | Outcome::Close(f) => f,
+        Outcome::Replies(fs) => Frame::Array(fs),
         Outcome::Silent => panic!("no reply"),
     }
+}
+
+/// `execute` on a throwaway connection, returning the raw outcome.
+fn exec(db: &Db, frame: Frame) -> Outcome {
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    execute(frame, db, &mut client)
 }
 
 fn bulk(s: &str) -> Frame {
@@ -101,10 +114,10 @@ fn errors_and_connection() {
     assert_eq!(run(&db, &["GET"]), wrong_args(b"GET"));
     assert!(run(&db, &["NOPE"]).is_error());
     assert_eq!(
-        execute(Frame::Array(vec![bulk("QUIT")]), &db),
+        exec(&db, Frame::Array(vec![bulk("QUIT")])),
         Outcome::Close(Frame::ok())
     );
-    assert_eq!(execute(Frame::Array(vec![]), &db), Outcome::Silent);
+    assert_eq!(exec(&db, Frame::Array(vec![])), Outcome::Silent);
 }
 
 #[test]
@@ -478,4 +491,86 @@ fn index_ranges() {
     assert_eq!(index_range(3, 5, 3), None);
     assert_eq!(index_range(0, -1, 0), None);
     assert_eq!(index_range(-1, -1, 3), Some((2, 2)));
+}
+
+#[test]
+fn pubsub_commands() {
+    let db = Db::new();
+    let (mut sub, mut inbox) = Client::new(db.hub().clone());
+    let conf = |kind: &str, target: Frame, n: i64| {
+        Frame::Array(vec![bulk(kind), target, Frame::Integer(n)])
+    };
+
+    assert_eq!(
+        run_as(&db, &mut sub, &["SUBSCRIBE", "a", "b"]),
+        Frame::Array(vec![
+            conf("subscribe", bulk("a"), 1),
+            conf("subscribe", bulk("b"), 2)
+        ])
+    );
+    assert_eq!(
+        run_as(&db, &mut sub, &["PSUBSCRIBE", "news.*"]),
+        Frame::Array(vec![conf("psubscribe", bulk("news.*"), 3)])
+    );
+
+    // Subscriber mode: only pub/sub commands, PING, QUIT and RESET.
+    assert!(
+        matches!(run_as(&db, &mut sub, &["GET", "k"]), Frame::Error(e) if e.contains("only (P|S)SUBSCRIBE"))
+    );
+    assert_eq!(
+        run_as(&db, &mut sub, &["PING"]),
+        Frame::Array(vec![bulk("pong"), bulk("")])
+    );
+
+    assert_eq!(run(&db, &["PUBLISH", "a", "hello"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["PUBLISH", "news.tr", "x"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["PUBLISH", "nobody", "x"]), Frame::Integer(0));
+    assert_eq!(
+        inbox.try_recv().unwrap().as_slice(),
+        b"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$5\r\nhello\r\n"
+    );
+    assert!(
+        inbox
+            .try_recv()
+            .unwrap()
+            .starts_with(b"*4\r\n$8\r\npmessage")
+    );
+
+    let Frame::Array(chans) = run(&db, &["PUBSUB", "CHANNELS"]) else {
+        panic!()
+    };
+    assert_eq!(chans.len(), 2);
+    assert_eq!(
+        run(&db, &["PUBSUB", "NUMSUB", "a", "zz"]),
+        Frame::Array(vec![
+            bulk("a"),
+            Frame::Integer(1),
+            bulk("zz"),
+            Frame::Integer(0)
+        ])
+    );
+    assert_eq!(run(&db, &["PUBSUB", "NUMPAT"]), Frame::Integer(1));
+
+    assert_eq!(
+        run_as(&db, &mut sub, &["UNSUBSCRIBE", "a"]),
+        Frame::Array(vec![conf("unsubscribe", bulk("a"), 2)])
+    );
+    let Frame::Array(rest) = run_as(&db, &mut sub, &["UNSUBSCRIBE"]) else {
+        panic!()
+    };
+    assert_eq!(rest, vec![conf("unsubscribe", bulk("b"), 1)]);
+    assert_eq!(
+        run_as(&db, &mut sub, &["UNSUBSCRIBE"]),
+        conf("unsubscribe", Frame::Null, 1)
+    );
+    assert_eq!(
+        run_as(&db, &mut sub, &["RESET"]),
+        Frame::Simple("RESET".into())
+    );
+    assert!(!sub.in_subscriber_mode());
+    assert_eq!(
+        run_as(&db, &mut sub, &["PING"]),
+        Frame::Simple("PONG".into())
+    );
+    assert_eq!(run(&db, &["PUBLISH", "news.tr", "x"]), Frame::Integer(0));
 }

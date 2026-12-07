@@ -5,6 +5,7 @@ use std::time::Instant;
 use crate::config::Config;
 use crate::glob::glob_match;
 use crate::persist::Persistence;
+use crate::pubsub::Hub;
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -229,6 +230,7 @@ impl Store {
 pub struct Db {
     inner: Arc<Mutex<Store>>,
     persistence: Arc<Persistence>,
+    hub: Arc<Hub>,
 }
 
 impl Default for Db {
@@ -247,7 +249,12 @@ impl Db {
         Db {
             inner: Arc::default(),
             persistence: Arc::new(Persistence::new(config)),
+            hub: Arc::default(),
         }
+    }
+
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
     }
 
     pub fn persistence(&self) -> &Arc<Persistence> {

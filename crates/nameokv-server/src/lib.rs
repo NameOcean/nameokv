@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod glob;
 pub mod persist;
+pub mod pubsub;
 pub mod rdb;
 pub mod server;
 pub mod zset;

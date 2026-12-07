@@ -47,10 +47,10 @@ pub(super) fn hello(a: &Args) -> Frame {
     )
 }
 
-pub(super) fn client(a: &Args) -> Frame {
+pub(super) fn client(a: &Args, id: u64) -> Frame {
     match a[1].to_ascii_uppercase().as_slice() {
         b"GETNAME" => Frame::Null,
-        b"ID" => Frame::Integer(0),
+        b"ID" => Frame::Integer(id as i64),
         _ => Frame::ok(),
     }
 }

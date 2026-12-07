@@ -60,3 +60,45 @@ async fn quit_closes_connection() {
     conn.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
 }
+
+#[tokio::test]
+async fn pubsub_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, Db::new()));
+    let mut sub = TcpStream::connect(addr).await.unwrap();
+    let mut publisher = TcpStream::connect(addr).await.unwrap();
+
+    roundtrip(
+        &mut sub,
+        b"SUBSCRIBE news\r\n",
+        b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n",
+    )
+    .await;
+    roundtrip(&mut publisher, b"PUBLISH news hello\r\n", b":1\r\n").await;
+
+    // The subscriber gets the message without sending anything.
+    let expect = b"*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n";
+    let mut got = vec![0u8; expect.len()];
+    tokio::time::timeout(std::time::Duration::from_secs(2), sub.read_exact(&mut got))
+        .await
+        .expect("message delivered")
+        .unwrap();
+    assert_eq!(got, expect);
+
+    // Disconnecting unsubscribes.
+    drop(sub);
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        publisher
+            .write_all(b"PUBLISH news again\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0u8; 4];
+        publisher.read_exact(&mut reply).await.unwrap();
+        if &reply == b":0\r\n" {
+            return;
+        }
+    }
+    panic!("subscription survived disconnect");
+}

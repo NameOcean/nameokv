@@ -1,14 +1,18 @@
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nameokv_protocol::{Frame, parse};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 use crate::cmd::{self, Outcome};
 use crate::db::Db;
 use crate::persist;
+use crate::pubsub::{Client, Push, QUEUE_LIMIT_BYTES};
 
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -72,53 +76,127 @@ fn spawn_autosaver(db: Db) {
     });
 }
 
-async fn handle_connection(mut socket: TcpStream, db: Db) -> io::Result<()> {
+/// What woke a connection up.
+enum Event {
+    Read(io::Result<usize>),
+    Message(Push),
+    /// This connection's subscriber queue overflowed.
+    Killed,
+}
+
+/// Writes `buf`, giving up if the connection is killed meanwhile (a peer
+/// that stops reading would otherwise block the write forever).
+async fn write_unless_killed(
+    writer: &mut OwnedWriteHalf,
+    buf: &[u8],
+    kill: &Notify,
+) -> io::Result<bool> {
+    tokio::select! {
+        result = writer.write_all(buf) => result.map(|()| true),
+        () = kill.notified() => Ok(false),
+    }
+}
+
+fn log_slow_subscriber(id: u64) {
+    eprintln!(
+        "closing subscriber {id}: more than {} MB of undelivered messages",
+        QUEUE_LIMIT_BYTES / (1024 * 1024)
+    );
+}
+
+/// Upper bound on pushed messages batched into one socket write.
+const PUSH_BATCH_BYTES: usize = 64 * 1024;
+
+async fn handle_connection(socket: TcpStream, db: Db) -> io::Result<()> {
+    let (mut client, mut inbox) = Client::new(Arc::clone(db.hub()));
+    let kill = Arc::clone(&inbox.kill);
+    let (mut reader, mut writer) = socket.into_split();
     let mut input: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let mut output: Vec<u8> = Vec::with_capacity(READ_CHUNK);
 
     loop {
-        let start = input.len();
-        input.resize(start + READ_CHUNK, 0);
-        let n = socket.read(&mut input[start..]).await?;
-        input.truncate(start + n);
-        if n == 0 {
-            return Ok(());
-        }
+        input.reserve(READ_CHUNK);
+        // Both branches are cancel-safe: `read_buf` only appends what it
+        // actually read, and `recv` loses nothing when not chosen.
+        let event = tokio::select! {
+            read = reader.read_buf(&mut input) => Event::Read(read),
+            Some(msg) = inbox.recv() => Event::Message(msg),
+            () = kill.notified() => Event::Killed,
+        };
 
-        // Answer every complete command in the buffer (pipelining), then
-        // flush all replies with one write.
-        let mut consumed = 0;
-        let mut close = false;
-        while consumed < input.len() {
-            match parse(&input[consumed..]) {
-                Ok(Some((frame, used))) => {
-                    consumed += used;
-                    match cmd::execute(frame, &db) {
-                        Outcome::Reply(reply) => reply.write_to(&mut output),
-                        Outcome::Silent => {}
-                        Outcome::Close(reply) => {
-                            reply.write_to(&mut output);
-                            close = true;
-                            break;
-                        }
-                    }
+        match event {
+            Event::Read(read) => {
+                if read? == 0 {
+                    return Ok(());
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    Frame::error(format!("ERR Protocol error: {err}")).write_to(&mut output);
-                    close = true;
-                    break;
+                let close = run_commands(&mut input, &mut output, &db, &mut client);
+                if !output.is_empty() {
+                    if !write_unless_killed(&mut writer, &output, &kill).await? {
+                        log_slow_subscriber(client.id);
+                        return Ok(());
+                    }
+                    output.clear();
+                }
+                if close {
+                    return Ok(());
                 }
             }
-        }
-        input.drain(..consumed);
-
-        if !output.is_empty() {
-            socket.write_all(&output).await?;
-            output.clear();
-        }
-        if close {
-            return Ok(());
+            Event::Message(msg) => {
+                output.extend_from_slice(&msg);
+                while output.len() < PUSH_BATCH_BYTES {
+                    match inbox.try_recv() {
+                        Some(msg) => output.extend_from_slice(&msg),
+                        None => break,
+                    }
+                }
+                if inbox.overflowed.load(Ordering::Acquire)
+                    || !write_unless_killed(&mut writer, &output, &kill).await?
+                {
+                    log_slow_subscriber(client.id);
+                    return Ok(());
+                }
+                output.clear();
+            }
+            Event::Killed => {
+                log_slow_subscriber(client.id);
+                return Ok(());
+            }
         }
     }
+}
+
+/// Runs every complete command in `input` (pipelining), appending replies to
+/// `output`. Returns true if the connection should be closed afterwards.
+fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut Client) -> bool {
+    let mut consumed = 0;
+    let mut close = false;
+    while consumed < input.len() {
+        match parse(&input[consumed..]) {
+            Ok(Some((frame, used))) => {
+                consumed += used;
+                match cmd::execute(frame, db, client) {
+                    Outcome::Reply(reply) => reply.write_to(output),
+                    Outcome::Replies(replies) => {
+                        for reply in replies {
+                            reply.write_to(output);
+                        }
+                    }
+                    Outcome::Silent => {}
+                    Outcome::Close(reply) => {
+                        reply.write_to(output);
+                        close = true;
+                        break;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                Frame::error(format!("ERR Protocol error: {err}")).write_to(output);
+                close = true;
+                break;
+            }
+        }
+    }
+    input.drain(..consumed);
+    close
 }

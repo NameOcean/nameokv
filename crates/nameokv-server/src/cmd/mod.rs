@@ -13,6 +13,7 @@ mod hash;
 mod keys;
 mod list;
 mod persistence;
+mod pubsub;
 mod server;
 mod set;
 mod string;
@@ -27,11 +28,14 @@ use std::hash::BuildHasher;
 use nameokv_protocol::Frame;
 
 use crate::db::{Db, Entry, Store, Value};
+use crate::pubsub::Client;
 
 /// What the connection should do after a command.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Reply(Frame),
+    /// Several replies to one command (e.g. one per channel for SUBSCRIBE).
+    Replies(Vec<Frame>),
     /// Nothing to send (e.g. an empty inline line).
     Silent,
     /// Send the reply, then close the connection.
@@ -42,7 +46,7 @@ type Args = [Vec<u8>];
 
 const ANY: usize = usize::MAX;
 
-pub fn execute(frame: Frame, db: &Db) -> Outcome {
+pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     let args = match into_args(frame) {
         Ok(args) => args,
         Err(reply) => return Outcome::Reply(reply),
@@ -54,11 +58,32 @@ pub fn execute(frame: Frame, db: &Db) -> Outcome {
     if name == b"QUIT" {
         return Outcome::Close(Frame::ok());
     }
+    let a = &args[..];
+
+    // Connection-scoped commands: they don't touch the keyspace.
+    if client.in_subscriber_mode() {
+        if !pubsub::ALLOWED_WHILE_SUBSCRIBED.contains(&name.as_slice()) {
+            return Outcome::Reply(pubsub::not_allowed_while_subscribed(&name));
+        }
+        if name == b"PING" {
+            return Outcome::Reply(arity(a, 1, 2, pubsub::ping_subscribed));
+        }
+    }
+    match name.as_slice() {
+        b"SUBSCRIBE" => return pubsub::subscribe(client, a, false),
+        b"PSUBSCRIBE" => return pubsub::subscribe(client, a, true),
+        b"UNSUBSCRIBE" => return pubsub::unsubscribe(client, a, false),
+        b"PUNSUBSCRIBE" => return pubsub::unsubscribe(client, a, true),
+        b"PUBLISH" => return Outcome::Reply(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
+        b"PUBSUB" => return Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
+        b"RESET" => return Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client))),
+        b"CLIENT" => return Outcome::Reply(arity(a, 2, ANY, |a| server::client(a, client.id))),
+        _ => {}
+    }
 
     let p = db.persistence();
     let mut store = db.lock();
     let s = &mut *store;
-    let a = &args[..];
     #[rustfmt::skip]
     let reply = match name.as_slice() {
         // connection / server
@@ -66,7 +91,6 @@ pub fn execute(frame: Frame, db: &Db) -> Outcome {
         b"ECHO" => arity(a, 2, 2, |a| Frame::bulk(a[1].clone())),
         b"SELECT" => arity(a, 2, 2, server::select),
         b"HELLO" => server::hello(a),
-        b"CLIENT" => arity(a, 2, ANY, server::client),
         b"COMMAND" => server::command(a),
         b"CONFIG" => arity(a, 2, ANY, |a| server::config(a, &p.config)),
         b"INFO" => server::info(s, p),

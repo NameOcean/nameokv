@@ -46,6 +46,14 @@ Verified against Redis 8.6: a dump with every type and encoding round-trips both
 - A snapshot that can't be read stops startup instead of being silently overwritten.
 - Not supported yet: streams, module data, functions, hash field TTLs, and databases other than 0 (those keys are skipped with a warning).
 
+## Pub/Sub
+
+Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed), and cleanup when a client disconnects.
+
+Each message is encoded once and shared by all its subscribers. A subscriber that stops reading is disconnected once more than **32 MB** of messages are waiting for it, the same as the reference server's default pub/sub output limit, so one slow consumer can't exhaust the server's memory.
+
+Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
+
 ## Supported commands (v0.1)
 
 | Group | Commands |
@@ -56,7 +64,8 @@ Verified against Redis 8.6: a dump with every type and encoding round-trips both
 | Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` |
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `EXPIRE` `PEXPIRE` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
-| Connection | `PING` `ECHO` `SELECT 0` `QUIT` `HELLO 2` `CLIENT` (stub) |
+| Connection | `PING` `ECHO` `SELECT 0` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
+| Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `COMMAND` (stub) `CONFIG GET` |
 
@@ -68,7 +77,7 @@ Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`
 - [x] Hashes, lists, sets, sorted sets
 - [ ] Blocking list commands (`BLPOP`, `BRPOP`, `BLMOVE`), `ZRANGEBYLEX`, `SCAN` family
 - [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
-- [ ] Pub/Sub
+- [x] Pub/Sub
 - [x] RDB snapshots (Redis/Valkey compatible)
 - [ ] AOF persistence
 - [ ] RESP3
