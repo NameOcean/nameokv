@@ -122,5 +122,6 @@ pub(super) fn reset(client: &mut Client) -> Frame {
     for pattern in client.subscribed_patterns() {
         client.punsubscribe(&pattern);
     }
+    client.db = 0;
     Frame::Simple("RESET".into())
 }

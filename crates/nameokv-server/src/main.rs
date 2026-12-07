@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use nameokv_server::config::{DEFAULT_SAVE, Fsync, parse_save_points, validate_file_name};
+use nameokv_server::db::MAX_DATABASES;
 use nameokv_server::{Config, Db, VERSION, persist, serve};
 use tokio::net::TcpListener;
 
@@ -10,6 +11,7 @@ Usage: nameokv-server [options]
 
   --bind <addr>         address to listen on (default 127.0.0.1)
   --port <port>         TCP port (default 6379)
+  --databases <n>       number of databases (default 16)
   --dir <path>          directory for the snapshot file (default .)
   --dbfilename <name>   snapshot file name (default dump.rdb)
   --save \"<s> <n> ...\"  snapshot after <s> seconds if at least <n> writes
@@ -31,6 +33,13 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--port" => {
                 let v = value("--port")?;
                 cfg.port = v.parse().map_err(|_| format!("invalid port: {v}"))?;
+            }
+            "--databases" => {
+                let v = value("--databases")?;
+                cfg.databases = match v.parse::<usize>() {
+                    Ok(n) if (1..=MAX_DATABASES).contains(&n) => n,
+                    _ => return Err(format!("--databases must be 1..={MAX_DATABASES}, not {v}")),
+                };
             }
             "--dir" => cfg.dir = PathBuf::from(value("--dir")?),
             "--dbfilename" => cfg.dbfilename = value("--dbfilename")?,
@@ -159,8 +168,8 @@ async fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             eprintln!("shutting down, saving final snapshot...");
-            let store = db.lock();
-            match persist::save(&store, p) {
+            let ks = db.lock();
+            match persist::save(&ks, p) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("final save failed: {err}");

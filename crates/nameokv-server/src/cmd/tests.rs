@@ -742,3 +742,74 @@ fn aof_forms_are_deterministic() {
         Some(args(&["HSET", "h", "x", "2"]))
     );
 }
+
+#[test]
+fn multiple_databases() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    let mut r = |parts: &[&str]| run_as(&db, &mut c, parts);
+    assert_eq!(r(&["SET", "k", "zero"]), Frame::ok());
+    assert_eq!(r(&["SELECT", "3"]), Frame::ok());
+    assert_eq!(r(&["GET", "k"]), Frame::Null);
+    assert_eq!(r(&["SET", "k", "three", "EX", "100"]), Frame::ok());
+    assert_eq!(r(&["DBSIZE"]), Frame::Integer(1));
+    assert_eq!(
+        r(&["SELECT", "16"]),
+        Frame::error("ERR DB index is out of range")
+    );
+    assert_eq!(
+        r(&["SELECT", "-1"]),
+        Frame::error("ERR DB index is out of range")
+    );
+    assert_eq!(r(&["SELECT", "x"]), not_integer());
+
+    // MOVE keeps the TTL and refuses to overwrite.
+    assert_eq!(r(&["MOVE", "k", "0"]), Frame::Integer(0), "exists in 0");
+    assert_eq!(r(&["MOVE", "k", "4"]), Frame::Integer(1));
+    assert_eq!(
+        r(&["MOVE", "k", "3"]),
+        Frame::error("ERR source and destination objects are the same")
+    );
+    assert_eq!(
+        r(&["MOVE", "k", "99"]),
+        Frame::error("ERR DB index is out of range")
+    );
+    assert_eq!(r(&["EXISTS", "k"]), Frame::Integer(0));
+    r(&["SELECT", "4"]);
+    assert_eq!(r(&["TTL", "k"]), Frame::Integer(100));
+
+    // SWAPDB: database 4's data is now in 0 and vice versa.
+    assert_eq!(r(&["SWAPDB", "0", "4"]), Frame::ok());
+    assert_eq!(r(&["GET", "k"]), bulk("zero"));
+    assert_eq!(
+        r(&["SWAPDB", "x", "1"]),
+        Frame::error("ERR invalid first DB index")
+    );
+    assert_eq!(
+        r(&["SWAPDB", "1", "99"]),
+        Frame::error("ERR DB index is out of range")
+    );
+
+    // FLUSHDB only touches the selected database; FLUSHALL all of them.
+    assert_eq!(r(&["FLUSHDB"]), Frame::ok());
+    assert_eq!(r(&["DBSIZE"]), Frame::Integer(0));
+    r(&["SELECT", "0"]);
+    assert_eq!(r(&["GET", "k"]), bulk("three"));
+    assert_eq!(r(&["FLUSHALL", "ASYNC"]), Frame::ok());
+    assert_eq!(r(&["DBSIZE"]), Frame::Integer(0));
+
+    // RESET goes back to database 0.
+    r(&["SELECT", "7"]);
+    r(&["SET", "in7", "x"]);
+    r(&["RESET"]);
+    assert_eq!(r(&["EXISTS", "in7"]), Frame::Integer(0));
+
+    // Another connection starts in database 0.
+    assert_eq!(run(&db, &["DBSIZE"]), Frame::Integer(0));
+    let info = match run(&db, &["INFO"]) {
+        Frame::Bulk(b) => String::from_utf8(b).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(info.contains("db7:keys=1,expires=0"), "{info}");
+    assert!(!info.contains("db0:"), "empty databases are not listed");
+}

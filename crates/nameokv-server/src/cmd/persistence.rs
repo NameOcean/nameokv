@@ -4,10 +4,10 @@ use std::sync::atomic::Ordering;
 use nameokv_protocol::Frame;
 
 use super::{Args, syntax_error};
-use crate::db::Store;
+use crate::db::Keyspace;
 use crate::persist::{self, Persistence};
 
-pub(super) fn save(s: &Store, p: &Persistence) -> Frame {
+pub(super) fn save(s: &Keyspace, p: &Persistence) -> Frame {
     if p.bgsave_in_progress.load(Ordering::Acquire) {
         return Frame::error("ERR Background save already in progress");
     }
@@ -20,7 +20,7 @@ pub(super) fn save(s: &Store, p: &Persistence) -> Frame {
     }
 }
 
-pub(super) fn bgsave(s: &Store, p: &Arc<Persistence>) -> Frame {
+pub(super) fn bgsave(s: &Keyspace, p: &Arc<Persistence>) -> Frame {
     match persist::bgsave(s, p) {
         Ok(()) => Frame::Simple("Background saving started".into()),
         Err(msg) => Frame::error(format!("ERR {msg}")),
@@ -32,7 +32,7 @@ pub(super) fn lastsave(p: &Persistence) -> Frame {
 }
 
 /// `SHUTDOWN [NOSAVE|SAVE]`: snapshots (if configured or asked) and exits.
-pub(super) fn shutdown(s: &Store, p: &Persistence, a: &Args) -> Frame {
+pub(super) fn shutdown(s: &Keyspace, p: &Persistence, a: &Args) -> Frame {
     let save = match a.get(1).map(|o| o.to_ascii_uppercase()).as_deref() {
         None => !p.config.save_points.is_empty(),
         Some(b"SAVE") => true,
@@ -53,7 +53,7 @@ pub(super) fn shutdown(s: &Store, p: &Persistence, a: &Args) -> Frame {
     std::process::exit(0)
 }
 
-pub(super) fn bgrewriteaof(s: &Store, p: &Persistence) -> Frame {
+pub(super) fn bgrewriteaof(s: &Keyspace, p: &Persistence) -> Frame {
     let Some(aof) = p.aof() else {
         return Frame::error("ERR AOF is disabled; start the server with --appendonly yes");
     };

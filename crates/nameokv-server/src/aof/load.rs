@@ -7,7 +7,8 @@ use nameokv_protocol::{Frame, parse};
 
 use super::{Manifest, manifest_path};
 use crate::cmd::{self, Outcome};
-use crate::db::{Db, Store};
+use crate::config::Config;
+use crate::db::{Db, Keyspace};
 use crate::pubsub::Client;
 use crate::rdb;
 
@@ -21,15 +22,23 @@ pub struct LoadReport {
     pub truncated: Option<(String, u64)>,
 }
 
-/// Loads the AOF in `dir`. Returns `Ok(None)` if there is no manifest.
-pub fn load(dir: &Path, basename: &str) -> Result<Option<(Store, LoadReport)>, String> {
+/// Loads the AOF in `dir` into a keyspace of `databases` databases.
+/// Returns `Ok(None)` if there is no manifest.
+pub fn load(
+    dir: &Path,
+    basename: &str,
+    databases: usize,
+) -> Result<Option<(Keyspace, LoadReport)>, String> {
     let mpath = manifest_path(dir, basename);
     if !mpath.exists() {
         return Ok(None);
     }
     let text = fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;
     let manifest = Manifest::parse(&text)?;
-    let db = Db::new();
+    let db = Db::with_config(Config {
+        databases,
+        ..Config::in_memory()
+    });
     let mut report = LoadReport::default();
 
     if let Some(base) = &manifest.base {
@@ -38,9 +47,16 @@ pub fn load(dir: &Path, basename: &str) -> Result<Option<(Store, LoadReport)>, S
         // A base is an RDB file, or AOF commands optionally preceded by an
         // RDB image (the "RDB preamble").
         let rest = if bytes.starts_with(b"REDIS") {
-            let (store, _, used) =
+            let (mut ks, _, used) =
                 rdb::read_prefix(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            *db.lock() = store;
+            ks.set_databases(databases).map_err(|i| {
+                format!(
+                    "{} has keys in database {i}, but only {databases} databases are \
+                     configured (use --databases)",
+                    path.display()
+                )
+            })?;
+            *db.lock() = ks;
             &bytes[used..]
         } else {
             &bytes[..]
@@ -73,9 +89,9 @@ pub fn load(dir: &Path, basename: &str) -> Result<Option<(Store, LoadReport)>, S
         }
     }
 
-    let store = std::mem::take(&mut *db.lock());
-    report.keys = store.len();
-    Ok(Some((store, report)))
+    let ks = std::mem::take(&mut *db.lock());
+    report.keys = ks.len();
+    Ok(Some((ks, report)))
 }
 
 fn truncate(path: &Path, len: u64) -> Result<(), String> {
@@ -124,6 +140,13 @@ fn replay(
                 if let Outcome::Reply(Frame::Error(e)) = cmd::execute(frame, db, &mut client) {
                     if e.starts_with("ERR unknown command") {
                         return Err(format!("{}: unsupported command: {e}", at(start)));
+                    }
+                    if e.starts_with("ERR DB index") {
+                        return Err(format!(
+                            "{}: {e} (the log uses more databases than configured; \
+                             use --databases)",
+                            at(start)
+                        ));
                     }
                 }
                 report.commands += 1;

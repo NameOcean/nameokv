@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::aof::{self, Aof};
 use crate::clock::unix_now;
 use crate::config::Config;
-use crate::db::{Db, Store};
+use crate::db::{Db, Keyspace};
 use crate::rdb;
 
 /// Persistence bookkeeping shared by all connections.
@@ -74,14 +74,14 @@ impl Persistence {
 
 /// Writes a snapshot synchronously. The caller holds the store lock, so
 /// every client waits until it finishes (that is what SAVE means).
-pub fn save(store: &Store, p: &Persistence) -> io::Result<()> {
+pub fn save(ks: &Keyspace, p: &Persistence) -> io::Result<()> {
     let start = Instant::now();
     let dirty = p.dirty.load(Ordering::Relaxed);
-    rdb::save_to_path(store, &p.config.rdb_path())?;
+    rdb::save_to_path(ks, &p.config.rdb_path())?;
     p.mark_saved(dirty);
     eprintln!(
         "DB saved on disk ({} keys, {} ms)",
-        store.len(),
+        ks.len(),
         start.elapsed().as_millis()
     );
     Ok(())
@@ -89,12 +89,12 @@ pub fn save(store: &Store, p: &Persistence) -> io::Result<()> {
 
 /// Starts a background snapshot. The keyspace is copied while the lock is
 /// held, then written to disk on its own thread so clients keep running.
-pub fn bgsave(store: &Store, p: &Arc<Persistence>) -> Result<(), &'static str> {
+pub fn bgsave(ks: &Keyspace, p: &Arc<Persistence>) -> Result<(), &'static str> {
     if p.bgsave_in_progress.swap(true, Ordering::AcqRel) {
         return Err("Background save already in progress");
     }
     let dirty = p.dirty.load(Ordering::Relaxed);
-    let snapshot = store.clone();
+    let snapshot = ks.clone();
     let worker = Arc::clone(p);
     let spawned = std::thread::Builder::new()
         .name("nameokv-bgsave".into())
@@ -146,7 +146,7 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
     if cfg.appendonly {
         let dir = cfg.aof_dir();
         let start = Instant::now();
-        if let Some((store, r)) = aof::load(&dir, &cfg.appendfilename)? {
+        if let Some((ks, r)) = aof::load(&dir, &cfg.appendfilename, cfg.databases)? {
             report.lines.push(format!(
                 "DB loaded from append only file {}: {} keys ({} commands replayed) in {} ms",
                 dir.display(),
@@ -159,7 +159,7 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
                     "  WARNING: {file} was truncated to {len} bytes (incomplete last command)"
                 ));
             }
-            *db.lock() = store;
+            *db.lock() = ks;
             loaded_from_aof = true;
         }
     }
@@ -168,8 +168,16 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
         let path = cfg.rdb_path();
         if path.exists() {
             let start = Instant::now();
-            let (store, stats) =
+            let (mut ks, stats) =
                 rdb::load_from_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            ks.set_databases(cfg.databases).map_err(|i| {
+                format!(
+                    "{} has keys in database {i}, but only {} databases are configured \
+                     (use --databases)",
+                    path.display(),
+                    cfg.databases
+                )
+            })?;
             report.lines.push(format!(
                 "DB loaded from {} (RDB v{}): {} keys in {} ms",
                 path.display(),
@@ -182,22 +190,16 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
                     .lines
                     .push(format!("  skipped {} already-expired keys", stats.expired));
             }
-            if stats.other_db > 0 {
-                report.lines.push(format!(
-                    "  WARNING: skipped {} keys from databases other than 0 (not supported yet)",
-                    stats.other_db
-                ));
-            }
-            *db.lock() = store;
+            *db.lock() = ks;
         }
     }
 
     if cfg.appendonly {
         let dir = cfg.aof_dir();
-        let store = db.lock();
-        let aof = Aof::open_or_create(&dir, &cfg.appendfilename, cfg.appendfsync, &store)
+        let ks = db.lock();
+        let aof = Aof::open_or_create(&dir, &cfg.appendfilename, cfg.appendfsync, &ks)
             .map_err(|e| format!("could not open the AOF in {}: {e}", dir.display()))?;
-        drop(store);
+        drop(ks);
         if !loaded_from_aof {
             report.lines.push(format!(
                 "Created append only file in {} from the current data",

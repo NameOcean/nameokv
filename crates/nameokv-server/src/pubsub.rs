@@ -150,6 +150,8 @@ impl Hub {
 /// connection's subscriptions from the hub.
 pub struct Client {
     pub id: u64,
+    /// Database selected with `SELECT`.
+    pub db: usize,
     hub: Arc<Hub>,
     me: Subscriber,
     channels: HashSet<Vec<u8>>,
@@ -190,6 +192,7 @@ impl Client {
         let id = hub.next_client_id.fetch_add(1, Ordering::Relaxed) + 1;
         let client = Client {
             id,
+            db: 0,
             hub,
             me: Subscriber {
                 tx,

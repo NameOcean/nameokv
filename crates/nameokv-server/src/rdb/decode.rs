@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::packed::{self, Item};
 use super::*;
 use crate::clock::{instant_from_unix, unix_now};
-use crate::db::{Entry, Store, Value};
+use crate::db::{Entry, Keyspace, MAX_DATABASES, Value};
 use crate::zset::ZSet;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -13,8 +13,8 @@ pub struct LoadStats {
     pub keys: usize,
     /// Keys whose TTL had already passed; they are not loaded.
     pub expired: usize,
-    /// Keys in databases other than 0, which NameoKV does not have yet.
-    pub other_db: usize,
+    /// Highest database number that received a key.
+    pub max_db: usize,
 }
 
 /// A length field: either a length or a special string encoding.
@@ -256,13 +256,13 @@ fn type_name(kind: u8) -> String {
 }
 
 /// Parses a whole RDB file.
-pub fn read(buf: &[u8]) -> Result<(Store, LoadStats), RdbError> {
-    read_prefix(buf).map(|(store, stats, _)| (store, stats))
+pub fn read(buf: &[u8]) -> Result<(Keyspace, LoadStats), RdbError> {
+    read_prefix(buf).map(|(ks, stats, _)| (ks, stats))
 }
 
 /// Parses an RDB image at the start of `buf` and also returns how many
 /// bytes it used (an AOF file may continue with commands after it).
-pub fn read_prefix(buf: &[u8]) -> Result<(Store, LoadStats, usize), RdbError> {
+pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError> {
     let mut r = Reader { buf, pos: 0 };
     if r.take(5)? != b"REDIS" {
         return Err(RdbError::BadMagic);
@@ -275,7 +275,7 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Store, LoadStats, usize), RdbError> {
         return Err(RdbError::UnsupportedVersion(version));
     }
 
-    let mut store = Store::default();
+    let mut ks = Keyspace::default();
     let mut stats = LoadStats {
         version,
         ..LoadStats::default()
@@ -288,7 +288,12 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Store, LoadStats, usize), RdbError> {
         let op = r.u8()?;
         match op {
             OP_EOF => break,
-            OP_SELECTDB => db = r.len()?,
+            OP_SELECTDB => {
+                db = r.len()?;
+                if db >= MAX_DATABASES as u64 {
+                    return Err(RdbError::Corrupt("database number out of range"));
+                }
+            }
             OP_RESIZEDB => {
                 r.len()?;
                 r.len()?;
@@ -320,14 +325,14 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Store, LoadStats, usize), RdbError> {
                 let key = r.string()?;
                 let value = r.value(kind)?;
                 let expires = expire_ms.take().map(Duration::from_millis);
-                if db != 0 {
-                    stats.other_db += 1;
-                } else if expires.is_some_and(|at| at <= now_unix) {
+                if expires.is_some_and(|at| at <= now_unix) {
                     stats.expired += 1;
                 } else if !value.is_empty_collection() {
                     let at = expires.map(instant_from_unix);
-                    store.set(key, Entry::with_expiry(value, at));
+                    ks.db_growing(db as usize)
+                        .set(key, Entry::with_expiry(value, at));
                     stats.keys += 1;
+                    stats.max_db = stats.max_db.max(db as usize);
                 }
             }
         }
@@ -342,5 +347,5 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Store, LoadStats, usize), RdbError> {
             return Err(RdbError::BadChecksum { expected, actual });
         }
     }
-    Ok((store, stats, r.pos))
+    Ok((ks, stats, r.pos))
 }

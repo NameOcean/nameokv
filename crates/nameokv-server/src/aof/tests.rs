@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::db::{Entry, Value};
+use crate::db::{Entry, Keyspace, Store, Value};
 
 struct TempDir(PathBuf);
 
@@ -27,8 +27,8 @@ fn cmd(parts: &[&str]) -> Vec<Vec<u8>> {
     parts.iter().map(|p| p.as_bytes().to_vec()).collect()
 }
 
-fn get(store: &mut Store, key: &str) -> Option<String> {
-    match &store.get(key.as_bytes())?.value {
+fn get(ks: &mut Keyspace, key: &str) -> Option<String> {
+    match &ks.db(0).get(key.as_bytes())?.value {
         Value::Str(v) => Some(String::from_utf8_lossy(v).into_owned()),
         other => Some(format!("{other:?}")),
     }
@@ -43,10 +43,16 @@ fn creates_logs_and_reloads() {
         Entry::new(Value::Str(b"from-rdb".to_vec())),
     );
 
-    let aof = Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::Always, &seed).unwrap();
-    aof.feed(&cmd(&["SET", "a", "1"]));
-    aof.feed(&cmd(&["INCR", "a"]));
-    aof.feed(&cmd(&["RPUSH", "l", "x", "y"]));
+    let aof = Aof::open_or_create(
+        &tmp.0,
+        "appendonly.aof",
+        Fsync::Always,
+        &Keyspace::from(seed),
+    )
+    .unwrap();
+    aof.feed(0, &cmd(&["SET", "a", "1"]));
+    aof.feed(0, &cmd(&["INCR", "a"]));
+    aof.feed(0, &cmd(&["RPUSH", "l", "x", "y"]));
     aof.flush().unwrap();
 
     let manifest = fs::read_to_string(tmp.0.join("appendonly.aof.manifest")).unwrap();
@@ -55,8 +61,8 @@ fn creates_logs_and_reloads() {
         "file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i\n"
     );
 
-    let (mut store, report) = load(&tmp.0, "appendonly.aof").unwrap().unwrap();
-    assert_eq!(report.commands, 3);
+    let (mut store, report) = load(&tmp.0, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(report.commands, 4, "SELECT 0 plus three writes");
     assert_eq!(get(&mut store, "seed").as_deref(), Some("from-rdb"));
     assert_eq!(get(&mut store, "a").as_deref(), Some("2"));
     assert_eq!(store.len(), 3);
@@ -65,9 +71,14 @@ fn creates_logs_and_reloads() {
 #[test]
 fn recovers_from_a_torn_final_write() {
     let tmp = TempDir::new("torn");
-    let aof =
-        Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::Always, &Store::default()).unwrap();
-    aof.feed(&cmd(&["SET", "ok", "1"]));
+    let aof = Aof::open_or_create(
+        &tmp.0,
+        "appendonly.aof",
+        Fsync::Always,
+        &Keyspace::default(),
+    )
+    .unwrap();
+    aof.feed(0, &cmd(&["SET", "ok", "1"]));
     aof.flush().unwrap();
     drop(aof);
 
@@ -77,7 +88,7 @@ fn recovers_from_a_torn_final_write() {
     f.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nlost").unwrap();
     drop(f);
 
-    let (mut store, report) = load(&tmp.0, "appendonly.aof").unwrap().unwrap();
+    let (mut store, report) = load(&tmp.0, "appendonly.aof", 16).unwrap().unwrap();
     assert_eq!(get(&mut store, "ok").as_deref(), Some("1"));
     assert!(report.truncated.is_some());
     assert_eq!(fs::metadata(&incr).unwrap().len(), good_len);
@@ -86,21 +97,21 @@ fn recovers_from_a_torn_final_write() {
 #[test]
 fn rejects_corruption_and_unknown_commands() {
     let tmp = TempDir::new("bad");
-    Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::No, &Store::default()).unwrap();
+    Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::No, &Keyspace::default()).unwrap();
     let incr = tmp.0.join("appendonly.aof.1.incr.aof");
 
     fs::write(&incr, b"*2\r\n$4\r\nXADD\r\n$1\r\ns\r\n").unwrap();
-    let err = load(&tmp.0, "appendonly.aof").unwrap_err();
+    let err = load(&tmp.0, "appendonly.aof", 16).unwrap_err();
     assert!(err.contains("unsupported command"), "{err}");
 
     fs::write(&incr, b"garbage\r\n").unwrap();
-    assert!(load(&tmp.0, "appendonly.aof").is_err());
+    assert!(load(&tmp.0, "appendonly.aof", 16).is_err());
 }
 
 #[test]
 fn accepts_reference_server_extras() {
     let tmp = TempDir::new("extras");
-    Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::No, &Store::default()).unwrap();
+    Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::No, &Keyspace::default()).unwrap();
     let incr = tmp.0.join("appendonly.aof.1.incr.aof");
     let mut body = b"#TS:1700000000\r\n".to_vec();
     for c in [
@@ -113,26 +124,31 @@ fn accepts_reference_server_extras() {
         encode_command(&mut body, &c);
     }
     fs::write(&incr, body).unwrap();
-    let (mut store, _) = load(&tmp.0, "appendonly.aof").unwrap().unwrap();
+    let (mut store, _) = load(&tmp.0, "appendonly.aof", 16).unwrap().unwrap();
     assert_eq!(get(&mut store, "k").as_deref(), Some("v"));
-    assert!(store.get(b"k").unwrap().expires_at().is_some());
+    assert!(store.db(0).get(b"k").unwrap().expires_at().is_some());
 }
 
 #[test]
 fn rewrite_compacts_and_keeps_new_writes() {
     let tmp = TempDir::new("rewrite");
-    let aof =
-        Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::Always, &Store::default()).unwrap();
+    let aof = Aof::open_or_create(
+        &tmp.0,
+        "appendonly.aof",
+        Fsync::Always,
+        &Keyspace::default(),
+    )
+    .unwrap();
     let mut store = Store::default();
     for i in 0..100 {
-        aof.feed(&cmd(&["SET", "counter", &i.to_string()]));
+        aof.feed(0, &cmd(&["SET", "counter", &i.to_string()]));
     }
     aof.flush().unwrap();
     store.set(b"counter".to_vec(), Entry::new(Value::Str(b"99".to_vec())));
 
-    aof.start_rewrite(&store).unwrap();
+    aof.start_rewrite(&Keyspace::from(store.clone())).unwrap();
     // A write that lands while the rewrite runs must survive it.
-    aof.feed(&cmd(&["SET", "during", "rewrite"]));
+    aof.feed(0, &cmd(&["SET", "during", "rewrite"]));
     aof.flush().unwrap();
     while aof.rewrite_in_progress.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(5));
@@ -158,8 +174,87 @@ fn rewrite_compacts_and_keeps_new_writes() {
         ]
     );
 
-    let (mut loaded, report) = load(&tmp.0, "appendonly.aof").unwrap().unwrap();
-    assert_eq!(report.commands, 1);
+    let (mut loaded, report) = load(&tmp.0, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(
+        report.commands, 2,
+        "SELECT 0 plus the write during the rewrite"
+    );
     assert_eq!(get(&mut loaded, "counter").as_deref(), Some("99"));
     assert_eq!(get(&mut loaded, "during").as_deref(), Some("rewrite"));
+}
+
+#[test]
+fn logs_and_replays_database_switches() {
+    let tmp = TempDir::new("dbs");
+    let aof = Aof::open_or_create(
+        &tmp.0,
+        "appendonly.aof",
+        Fsync::Always,
+        &Keyspace::default(),
+    )
+    .unwrap();
+    aof.feed(0, &cmd(&["SET", "k", "zero"]));
+    aof.feed(3, &cmd(&["SET", "k", "three"]));
+    aof.feed(3, &cmd(&["SET", "j", "three"]));
+    aof.feed(0, &cmd(&["DEL", "j"]));
+    aof.flush().unwrap();
+    let incr = fs::read(tmp.0.join("appendonly.aof.1.incr.aof")).unwrap();
+    let selects = incr.windows(6).filter(|w| w == b"SELECT").count();
+    assert_eq!(selects, 3, "one SELECT per switch");
+
+    let (mut ks, _) = load(&tmp.0, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(get(&mut ks, "k").as_deref(), Some("zero"));
+    assert_eq!(ks.db(3).len(), 2);
+    let err = load(&tmp.0, "appendonly.aof", 2).unwrap_err();
+    assert!(err.contains("--databases"), "{err}");
+}
+
+/// Concurrent writers: replaying the log must give exactly the live state,
+/// which only holds if commands are logged in execution order.
+#[test]
+fn log_order_matches_execution_order() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("order");
+    let db = Db::with_config(Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        appendfsync: Fsync::No,
+        ..Config::in_memory()
+    });
+    crate::persist::load_on_startup(&db).unwrap();
+
+    let threads: Vec<_> = (0..8u8)
+        .map(|t| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let (mut client, _inbox) = Client::new(db.hub().clone());
+                for _ in 0..500 {
+                    let frame = Frame::Array(vec![
+                        Frame::bulk("APPEND"),
+                        Frame::bulk("k"),
+                        Frame::bulk(vec![b'a' + t]),
+                    ]);
+                    assert!(matches!(
+                        cmd::execute(frame, &db, &mut client),
+                        Outcome::Reply(Frame::Integer(_))
+                    ));
+                    db.persistence().aof().unwrap().flush().unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let live = get(&mut db.lock(), "k").unwrap();
+    assert_eq!(live.len(), 4000);
+    let (mut replayed, _) = load(&db.persistence().config.aof_dir(), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(get(&mut replayed, "k").unwrap(), live);
 }

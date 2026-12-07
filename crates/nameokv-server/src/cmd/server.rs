@@ -5,9 +5,10 @@ use crate::VERSION;
 use std::sync::atomic::Ordering;
 
 use crate::config::Config;
-use crate::db::Store;
+use crate::db::Keyspace;
 use crate::glob::glob_match;
 use crate::persist::Persistence;
+use crate::pubsub::Client;
 
 pub(super) fn ping(a: &Args) -> Frame {
     match a.get(1) {
@@ -16,9 +17,12 @@ pub(super) fn ping(a: &Args) -> Frame {
     }
 }
 
-pub(super) fn select(a: &Args) -> Frame {
+pub(super) fn select(ks: &Keyspace, client: &mut Client, a: &Args) -> Frame {
     match parse_i64(&a[1]) {
-        Some(0) => Frame::ok(),
+        Some(n) if n >= 0 && (n as usize) < ks.databases() => {
+            client.db = n as usize;
+            Frame::ok()
+        }
         Some(_) => Frame::error("ERR DB index is out of range"),
         None => not_integer(),
     }
@@ -76,7 +80,7 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
                     if cfg.appendonly { "yes" } else { "no" }.into(),
                 ),
                 ("bind", cfg.bind.clone()),
-                ("databases", "1".into()),
+                ("databases", cfg.databases.to_string()),
                 ("dbfilename", cfg.dbfilename.clone()),
                 ("dir", cfg.dir.display().to_string()),
                 ("port", cfg.port.to_string()),
@@ -106,7 +110,7 @@ fn ok_err(ok: bool) -> &'static str {
     if ok { "ok" } else { "err" }
 }
 
-pub(super) fn info(s: &Store, p: &Persistence) -> Frame {
+pub(super) fn info(ks: &Keyspace, p: &Persistence) -> Frame {
     let aof = p.aof();
     let (base, incr) = aof.map_or((0, 0), |a| a.sizes());
     let text = format!(
@@ -128,8 +132,7 @@ pub(super) fn info(s: &Store, p: &Persistence) -> Frame {
          aof_base_size:{}\r\n\
          aof_current_size:{}\r\n\
          \r\n\
-         # Keyspace\r\n\
-         db0:keys={},expires={},avg_ttl=0\r\n",
+         # Keyspace\r\n",
         p.dirty.load(Ordering::Relaxed),
         p.bgsave_in_progress.load(Ordering::Relaxed) as u8,
         p.last_save.load(Ordering::Relaxed),
@@ -140,8 +143,14 @@ pub(super) fn info(s: &Store, p: &Persistence) -> Frame {
         ok_err(!aof.is_some_and(|a| a.is_write_failing())),
         base,
         base + incr,
-        s.len(),
-        s.expiring_count()
     );
+    let mut text = text;
+    for (i, s) in ks.iter().filter(|(_, s)| !s.is_empty()) {
+        text += &format!(
+            "db{i}:keys={},expires={},avg_ttl=0\r\n",
+            s.len(),
+            s.expiring_count()
+        );
+    }
     Frame::bulk(text)
 }

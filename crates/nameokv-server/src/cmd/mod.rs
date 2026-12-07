@@ -88,27 +88,59 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
             "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
         ));
     }
-    let mut store = db.lock();
-    let s = &mut *store;
+    let mut ks = db.lock();
+    let current = client.db;
+
+    // Commands that see every database.
     #[rustfmt::skip]
-    let reply = match name.as_slice() {
+    let keyspace_reply = match name.as_slice() {
+        b"SELECT" => Some(arity(a, 2, 2, |a| server::select(&ks, client, a))),
+        b"MOVE" => Some(arity(a, 3, 3, |a| keys::move_key(&mut ks, current, a))),
+        b"SWAPDB" => Some(arity(a, 3, 3, |a| keys::swapdb(&mut ks, a))),
+        b"FLUSHALL" => Some(arity(a, 1, 2, |_| { ks.clear(); Frame::ok() })),
+        b"INFO" => Some(server::info(&ks, p)),
+        b"SAVE" => Some(arity(a, 1, 1, |_| persistence::save(&ks, p))),
+        b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(&ks, p))),
+        b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(&ks, p, a))),
+        b"BGREWRITEAOF" => Some(arity(a, 1, 1, |_| persistence::bgrewriteaof(&ks, p))),
+        _ => None,
+    };
+    let reply = match keyspace_reply {
+        Some(reply) => reply,
+        None => dispatch(&name, a, ks.db(current), p),
+    };
+    if is_write && !matches!(reply, Frame::Error(_)) {
+        p.record_write();
+        if let Some(aof) = p.aof() {
+            if let Some(entry) = aof_entry(&name, a, &reply) {
+                // Still under the keyspace lock: the log order must be the
+                // execution order.
+                aof.feed(current, &entry);
+            }
+        }
+    }
+    drop(ks);
+    Outcome::Reply(reply)
+}
+
+/// Runs a command that works on a single database.
+fn dispatch(
+    name: &[u8],
+    a: &Args,
+    s: &mut Store,
+    p: &std::sync::Arc<crate::persist::Persistence>,
+) -> Frame {
+    #[rustfmt::skip]
+    let reply = match name {
         // connection / server
         b"PING" => arity(a, 1, 2, server::ping),
         b"ECHO" => arity(a, 2, 2, |a| Frame::bulk(a[1].clone())),
-        b"SELECT" => arity(a, 2, 2, server::select),
         b"HELLO" => server::hello(a),
         b"COMMAND" => server::command(a),
         b"CONFIG" => arity(a, 2, ANY, |a| server::config(a, &p.config)),
-        b"INFO" => server::info(s, p),
         b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.len() as i64)),
-        b"FLUSHDB" | b"FLUSHALL" => { s.clear(); Frame::ok() }
-
-        // persistence
-        b"SAVE" => arity(a, 1, 1, |_| persistence::save(s, p)),
-        b"BGSAVE" => arity(a, 1, 2, |_| persistence::bgsave(s, p)),
+        b"FLUSHDB" => arity(a, 1, 2, |_| { s.clear(); Frame::ok() }),
         b"LASTSAVE" => arity(a, 1, 1, |_| persistence::lastsave(p)),
-        b"SHUTDOWN" => arity(a, 1, 2, |a| persistence::shutdown(s, p, a)),
-        b"BGREWRITEAOF" => arity(a, 1, 1, |_| persistence::bgrewriteaof(s, p)),
 
         // strings
         b"GET" => arity(a, 2, 2, |a| string::get(s, a)),
@@ -223,15 +255,7 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
 
         _ => unknown_command(a),
     };
-    if is_write && !matches!(reply, Frame::Error(_)) {
-        p.record_write();
-        if let Some(aof) = p.aof() {
-            if let Some(entry) = aof_entry(&name, a, &reply) {
-                aof.feed(&entry);
-            }
-        }
-    }
-    Outcome::Reply(reply)
+    reply
 }
 
 /// What to log for a successful write. Most commands are logged as given
@@ -351,7 +375,7 @@ fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 const WRITE_COMMANDS: &[&[u8]] = &[
     b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY", b"INCRBYFLOAT",
     b"GETSET", b"GETDEL", b"GETEX", b"SETNX", b"SETEX", b"PSETEX", b"MSETNX", b"SETRANGE",
-    b"DEL", b"UNLINK", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
+    b"DEL", b"UNLINK", b"MOVE", b"SWAPDB", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
     b"RENAME", b"RENAMENX", b"COPY",
     b"HSET", b"HMSET", b"HSETNX", b"HSETEX", b"HDEL", b"HINCRBY", b"HINCRBYFLOAT",
     b"LPUSH", b"RPUSH", b"LPUSHX", b"RPUSHX", b"LPOP", b"RPOP", b"LSET", b"LTRIM",

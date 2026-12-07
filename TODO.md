@@ -19,7 +19,7 @@ the reference server.
 
 ## MVP
 
-1. [ ] **Multiple databases**: `SELECT 0..15`, `MOVE`, `SWAPDB`, `FLUSHDB`
+1. [x] **Multiple databases**: `SELECT 0..15`, `MOVE`, `SWAPDB`, `FLUSHDB`
    versus `FLUSHALL`, `--databases`. Every database is saved to and loaded
    from RDB and AOF (`SELECT` in the log). `INFO keyspace` lists each one.
    Celery, Django and Sidekiq setups often use database numbers.

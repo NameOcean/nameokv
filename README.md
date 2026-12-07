@@ -27,6 +27,7 @@ Options:
 |---|---|---|
 | `--bind <addr>` | `127.0.0.1` | listen address |
 | `--port <port>` | `6379` | TCP port |
+| `--databases <n>` | `16` | number of databases (`SELECT 0` … `SELECT n-1`) |
 | `--dir <path>` | `.` | where the snapshot lives |
 | `--dbfilename <name>` | `dump.rdb` | snapshot file name |
 | `--save "<sec> <writes> ..."` | `3600 1 300 100 60 10000` | auto-snapshot rules; `""` disables |
@@ -48,7 +49,8 @@ Verified against Redis 8.6: a dump with every type and encoding round-trips both
 - Snapshots are written to a temp file, fsynced and renamed, so a crash never leaves a half-written `dump.rdb`.
 - The `--save` rules trigger `BGSAVE` automatically. On Ctrl-C or SIGTERM, a final snapshot is written if rules are configured.
 - A snapshot that can't be read stops startup instead of being silently overwritten.
-- Not supported yet: streams, module data, functions, hash field TTLs, and databases other than 0 (those keys are skipped with a warning).
+- Every database is saved and loaded. A file with keys in a database beyond `--databases` stops startup instead of losing them.
+- Not supported yet: streams, module data, functions and hash field TTLs.
 
 ## Persistence (AOF)
 
@@ -82,8 +84,8 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
 | Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `RENAME` `RENAMENX` `COPY` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
-| Connection | `PING` `ECHO` `SELECT 0` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
+| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
+| Connection | `PING` `ECHO` `SELECT` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `COMMAND` (stub) `CONFIG GET` |

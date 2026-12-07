@@ -244,10 +244,113 @@ impl Store {
     }
 }
 
+/// Number of databases when not configured otherwise.
+pub const DEFAULT_DATABASES: usize = 16;
+/// Upper bound for `--databases` and for database numbers read from files.
+pub const MAX_DATABASES: usize = 65_536;
+
+/// Every database (`SELECT 0`, `SELECT 1`, ...), behind one lock.
+#[derive(Clone)]
+pub struct Keyspace {
+    dbs: Vec<Store>,
+}
+
+impl Default for Keyspace {
+    fn default() -> Self {
+        Keyspace::new(DEFAULT_DATABASES)
+    }
+}
+
+impl std::fmt::Debug for Keyspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keyspace")
+            .field("databases", &self.dbs.len())
+            .field("keys", &self.len())
+            .finish()
+    }
+}
+
+/// A keyspace whose database 0 is `store`.
+impl From<Store> for Keyspace {
+    fn from(store: Store) -> Self {
+        let mut ks = Keyspace::default();
+        ks.dbs[0] = store;
+        ks
+    }
+}
+
+impl Keyspace {
+    pub fn new(databases: usize) -> Self {
+        Keyspace {
+            dbs: vec![Store::default(); databases.clamp(1, MAX_DATABASES)],
+        }
+    }
+
+    pub fn databases(&self) -> usize {
+        self.dbs.len()
+    }
+
+    /// Database `index`. Panics if it doesn't exist; callers validate
+    /// indexes from clients first.
+    pub fn db(&mut self, index: usize) -> &mut Store {
+        &mut self.dbs[index]
+    }
+
+    /// Database `index`, adding databases if needed (used when loading
+    /// files that may come from a server with more databases).
+    pub fn db_growing(&mut self, index: usize) -> &mut Store {
+        if index >= self.dbs.len() {
+            self.dbs.resize_with(index + 1, Store::default);
+        }
+        &mut self.dbs[index]
+    }
+
+    /// `(index, store)` for every database, empty ones included.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Store)> {
+        self.dbs.iter().enumerate()
+    }
+
+    /// Total keys in all databases (expired keys not yet swept included).
+    pub fn len(&self) -> usize {
+        self.dbs.iter().map(Store::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dbs.iter().all(Store::is_empty)
+    }
+
+    /// Changes the number of databases. Fails with the first non-empty
+    /// database that would be dropped.
+    pub fn set_databases(&mut self, n: usize) -> Result<(), usize> {
+        if let Some(i) = (n..self.dbs.len()).find(|&i| !self.dbs[i].is_empty()) {
+            return Err(i);
+        }
+        self.dbs
+            .resize_with(n.clamp(1, MAX_DATABASES), Store::default);
+        Ok(())
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize) {
+        self.dbs.swap(a, b);
+    }
+
+    pub fn clear(&mut self) {
+        self.dbs.iter_mut().for_each(Store::clear);
+    }
+
+    pub fn sweep_expired(&mut self, budget: usize) {
+        for store in &mut self.dbs {
+            if store.expiring_count() > 0 {
+                store.sweep_expired(budget);
+            }
+        }
+    }
+}
+
 /// Shared handle to the keyspace and its persistence state.
 #[derive(Clone)]
 pub struct Db {
-    inner: Arc<Mutex<Store>>,
+    inner: Arc<Mutex<Keyspace>>,
     persistence: Arc<Persistence>,
     hub: Arc<Hub>,
 }
@@ -266,7 +369,7 @@ impl Db {
 
     pub fn with_config(config: Config) -> Self {
         Db {
-            inner: Arc::default(),
+            inner: Arc::new(Mutex::new(Keyspace::new(config.databases))),
             persistence: Arc::new(Persistence::new(config)),
             hub: Arc::default(),
         }
@@ -280,7 +383,7 @@ impl Db {
         &self.persistence
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, Store> {
+    pub fn lock(&self) -> MutexGuard<'_, Keyspace> {
         // Commands don't leave the map half-updated if they panic, so a
         // poisoned lock is still safe to keep using.
         self.inner

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::clock::{instant_to_unix_ms, unix_now};
-use crate::db::{Store, Value};
+use crate::db::{Entry, Keyspace, Value};
 
 /// Wraps a writer and keeps a running CRC64 of everything written.
 struct Crc<W> {
@@ -64,8 +64,8 @@ fn canonical_int(s: &[u8]) -> Option<i64> {
     (n.to_string().as_bytes() == s).then_some(n)
 }
 
-/// Serializes `store` as an RDB file.
-pub fn write<W: Write>(store: &Store, out: W) -> io::Result<()> {
+/// Serializes every non-empty database of `ks` as an RDB file.
+pub fn write<W: Write>(ks: &Keyspace, out: W) -> io::Result<()> {
     let mut w = Crc { inner: out, crc: 0 };
     w.bytes(format!("REDIS{WRITE_VERSION:04}").as_bytes())?;
 
@@ -83,21 +83,32 @@ pub fn write<W: Write>(store: &Store, out: W) -> io::Result<()> {
     }
 
     let now = Instant::now();
-    let live: Vec<_> = store
-        .entries()
-        .filter(|(_, e)| e.expires_at().is_none_or(|at| at > now))
-        .collect();
-    let expiring = live
-        .iter()
-        .filter(|(_, e)| e.expires_at().is_some())
-        .count();
+    for (index, store) in ks.iter() {
+        let live: Vec<_> = store
+            .entries()
+            .filter(|(_, e)| e.expires_at().is_none_or(|at| at > now))
+            .collect();
+        if live.is_empty() {
+            continue;
+        }
+        let expiring = live
+            .iter()
+            .filter(|(_, e)| e.expires_at().is_some())
+            .count();
+        w.byte(OP_SELECTDB)?;
+        w.len(index as u64)?;
+        w.byte(OP_RESIZEDB)?;
+        w.len(live.len() as u64)?;
+        w.len(expiring as u64)?;
+        write_entries(&mut w, live)?;
+    }
 
-    w.byte(OP_SELECTDB)?;
-    w.len(0)?;
-    w.byte(OP_RESIZEDB)?;
-    w.len(live.len() as u64)?;
-    w.len(expiring as u64)?;
+    w.byte(OP_EOF)?;
+    let crc = w.crc;
+    w.inner.write_all(&crc.to_le_bytes())
+}
 
+fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&Vec<u8>, &Entry)>) -> io::Result<()> {
     for (key, entry) in live {
         if let Some(at) = entry.expires_at() {
             w.byte(OP_EXPIRETIME_MS)?;
@@ -145,8 +156,5 @@ pub fn write<W: Write>(store: &Store, out: W) -> io::Result<()> {
             }
         }
     }
-
-    w.byte(OP_EOF)?;
-    let crc = w.crc;
-    w.inner.write_all(&crc.to_le_bytes())
+    Ok(())
 }

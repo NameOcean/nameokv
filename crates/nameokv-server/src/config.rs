@@ -13,6 +13,8 @@ pub struct SavePoint {
 pub struct Config {
     pub bind: String,
     pub port: u16,
+    /// Number of databases (`SELECT 0` to `SELECT databases-1`).
+    pub databases: usize,
     /// Directory for the RDB file.
     pub dir: PathBuf,
     pub dbfilename: String,
@@ -79,6 +81,7 @@ impl Default for Config {
         Config {
             bind: "127.0.0.1".into(),
             port: 6379,
+            databases: crate::db::DEFAULT_DATABASES,
             dir: PathBuf::from("."),
             dbfilename: "dump.rdb".into(),
             save_points: parse_save_points(DEFAULT_SAVE).expect("valid default"),

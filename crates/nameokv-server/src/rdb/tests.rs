@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::db::{Entry, Store, Value};
+use crate::db::{Entry, Keyspace, Store, Value};
 use crate::zset::ZSet;
 
 fn b(s: &str) -> Vec<u8> {
@@ -78,15 +78,15 @@ fn dump(s: &mut Store) -> Vec<(String, String)> {
 fn roundtrips_every_type() {
     let mut original = sample_store();
     let mut bytes = Vec::new();
-    write(&original, &mut bytes).unwrap();
+    write(&Keyspace::from(original.clone()), &mut bytes).unwrap();
     assert!(bytes.starts_with(b"REDIS0011"));
 
     let (mut loaded, stats) = read(&bytes).unwrap();
     assert_eq!(stats.keys, 9);
-    assert_eq!(dump(&mut loaded), dump(&mut original));
+    assert_eq!(dump(loaded.db(0)), dump(&mut original));
 
     // The TTL survives within a second.
-    let at = loaded.get(b"ttl").unwrap().expires_at().unwrap();
+    let at = loaded.db(0).get(b"ttl").unwrap().expires_at().unwrap();
     let left = at.saturating_duration_since(Instant::now()).as_secs();
     assert!((3598..=3600).contains(&left), "{left}");
 }
@@ -100,7 +100,7 @@ fn skips_expired_keys() {
     );
     s.set(b("kept"), Entry::new(Value::Str(b("y"))));
     let mut bytes = Vec::new();
-    write(&s, &mut bytes).unwrap();
+    write(&Keyspace::from(s), &mut bytes).unwrap();
     let (loaded, stats) = read(&bytes).unwrap();
     assert_eq!(stats.keys, 1);
     assert_eq!(loaded.len(), 1);
@@ -109,7 +109,7 @@ fn skips_expired_keys() {
 #[test]
 fn detects_corruption() {
     let mut bytes = Vec::new();
-    write(&sample_store(), &mut bytes).unwrap();
+    write(&Keyspace::from(sample_store()), &mut bytes).unwrap();
 
     let mut flipped = bytes.clone();
     flipped[20] ^= 0xff;
@@ -152,17 +152,18 @@ fn reads_compact_encodings_and_old_opcodes() {
     lp[0] = lp.len() as u8;
     f.extend([TYPE_HASH_LISTPACK, 1, b'h', lp.len() as u8]);
     f.extend(&lp);
-    // A key in db 1 is counted but not loaded.
+    // A key in database 1.
     f.extend([OP_SELECTDB, 1, TYPE_STRING, 1, b'x', 1, b'y']);
     f.push(OP_EOF);
     let crc = crc64::update(0, &f);
     f.extend(crc.to_le_bytes());
 
     let (mut store, stats) = read(&f).unwrap();
-    assert_eq!(stats.keys, 3);
-    assert_eq!(stats.other_db, 1);
+    assert_eq!(stats.keys, 4);
+    assert_eq!(stats.max_db, 1);
+    assert_eq!(dump(store.db(1)), vec![("x".into(), "str:y".into())]);
     assert_eq!(
-        dump(&mut store),
+        dump(store.db(0)),
         vec![
             ("c".into(), "str:aaaaaa".into()),
             ("h".into(), "hash:[([102], [55])]".into()),
@@ -187,7 +188,7 @@ fn save_is_atomic_and_loadable() {
     let dir = std::env::temp_dir().join(format!("nameokv-rdb-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dump.rdb");
-    save_to_path(&sample_store(), &path).unwrap();
+    save_to_path(&Keyspace::from(sample_store()), &path).unwrap();
     let (store, _) = load_from_path(&path).unwrap();
     assert_eq!(store.len(), 9);
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -197,4 +198,21 @@ fn save_is_atomic_and_loadable() {
         .collect();
     assert!(leftovers.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn roundtrips_several_databases() {
+    let mut ks = Keyspace::default();
+    ks.db(0).set(b("a"), Entry::new(Value::Str(b("zero"))));
+    ks.db(5).set(b("a"), Entry::new(Value::Str(b("five"))));
+    ks.db(15).set(b("z"), Entry::new(Value::Str(b("last"))));
+    let mut bytes = Vec::new();
+    write(&ks, &mut bytes).unwrap();
+    let (mut loaded, stats) = read(&bytes).unwrap();
+    assert_eq!((stats.keys, stats.max_db), (3, 15));
+    assert_eq!(dump(loaded.db(5)), vec![("a".into(), "str:five".into())]);
+    assert_eq!(loaded.db(1).len(), 0);
+    // Too few databases configured for this file:
+    assert_eq!(loaded.set_databases(8), Err(15));
+    assert!(loaded.set_databases(16).is_ok());
 }

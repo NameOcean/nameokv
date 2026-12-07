@@ -23,7 +23,7 @@ pub use load::{LoadReport, load};
 pub use manifest::{FileInfo, Kind, Manifest};
 
 use crate::config::Fsync;
-use crate::db::Store;
+use crate::db::Keyspace;
 use crate::rdb;
 
 /// Rewrite automatically once the incremental log is at least this big...
@@ -41,6 +41,9 @@ struct State {
     /// Total size of the incr files in the manifest.
     incr_size: u64,
     needs_fsync: bool,
+    /// Database the log's current file last selected; `None` at the start
+    /// of a file, so every file begins with an explicit `SELECT`.
+    selected_db: Option<usize>,
 }
 
 /// The file being appended to. Its lock is held across `write()`; lock
@@ -102,7 +105,7 @@ impl Aof {
         dir: &Path,
         basename: &str,
         fsync: Fsync,
-        store: &Store,
+        ks: &Keyspace,
     ) -> io::Result<Arc<Aof>> {
         fs::create_dir_all(dir)?;
         let mpath = manifest_path(dir, basename);
@@ -115,7 +118,7 @@ impl Aof {
                 seq: 1,
                 kind: Kind::Base,
             };
-            rdb::save_to_path(store, &dir.join(&base.name))?;
+            rdb::save_to_path(ks, &dir.join(&base.name))?;
             Manifest {
                 base: Some(base),
                 ..Manifest::default()
@@ -154,6 +157,7 @@ impl Aof {
                 .sum(),
             manifest,
             needs_fsync: false,
+            selected_db: None,
         };
         Ok(Arc::new(Aof {
             dir: dir.to_path_buf(),
@@ -189,9 +193,18 @@ impl Aof {
         self.write_failing.load(Ordering::Acquire)
     }
 
-    /// Queues a command for the log. Call with the keyspace lock held.
-    pub fn feed(&self, args: &[Vec<u8>]) {
-        encode_command(&mut self.lock().buf, args);
+    /// Queues a command run against database `db`. Call with the keyspace
+    /// lock held, so the log order is the execution order.
+    pub fn feed(&self, db: usize, args: &[Vec<u8>]) {
+        let mut st = self.lock();
+        if st.selected_db != Some(db) {
+            encode_command(
+                &mut st.buf,
+                &[b"SELECT".to_vec(), db.to_string().into_bytes()],
+            );
+            st.selected_db = Some(db);
+        }
+        encode_command(&mut st.buf, args);
     }
 
     /// Writes queued commands to the file. With `always`, also waits until
@@ -344,7 +357,7 @@ impl Aof {
     /// switch happen at the same instant) and writes it as the new base on a
     /// separate thread. Until that finishes the manifest still lists the old
     /// base and every incr, so a crash at any point loses nothing.
-    pub fn start_rewrite(self: &Arc<Self>, store: &Store) -> Result<(), String> {
+    pub fn start_rewrite(self: &Arc<Self>, ks: &Keyspace) -> Result<(), String> {
         if self.rewrite_in_progress.swap(true, Ordering::AcqRel) {
             return Err("Background append only file rewriting already in progress".into());
         }
@@ -371,6 +384,7 @@ impl Aof {
             manifest.persist(&manifest_path(&self.dir, &self.basename))?;
             st.manifest = manifest;
             st.needs_fsync = false;
+            st.selected_db = None;
             w.file = file;
             w.file_len = 0;
             w.synced_len = 0;
@@ -385,7 +399,7 @@ impl Aof {
             }
         };
 
-        let snapshot = store.clone();
+        let snapshot = ks.clone();
         let aof = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("nameokv-aof-rewrite".into())
@@ -416,7 +430,7 @@ impl Aof {
 
     fn finish_rewrite(
         &self,
-        snapshot: &Store,
+        snapshot: &Keyspace,
         new_incr: &FileInfo,
         base_seq: u64,
     ) -> io::Result<()> {

@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use crate::db::Store;
+use crate::db::Keyspace;
 
 pub use decode::{LoadStats, read, read_prefix};
 pub use encode::write;
@@ -104,7 +104,7 @@ impl From<io::Error> for RdbError {
 
 /// Writes a snapshot atomically: to a temp file in the same directory,
 /// fsynced, then renamed over `path`.
-pub fn save_to_path(store: &Store, path: &Path) -> io::Result<()> {
+pub fn save_to_path(ks: &Keyspace, path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -116,7 +116,7 @@ pub fn save_to_path(store: &Store, path: &Path) -> io::Result<()> {
     let result = (|| {
         let file = File::create(&tmp)?;
         let mut out = BufWriter::new(file);
-        write(store, &mut out)?;
+        write(ks, &mut out)?;
         out.flush()?;
         out.get_ref().sync_all()?;
         fs::rename(&tmp, path)
@@ -127,7 +127,7 @@ pub fn save_to_path(store: &Store, path: &Path) -> io::Result<()> {
     result
 }
 
-pub fn load_from_path(path: &Path) -> Result<(Store, LoadStats), RdbError> {
+pub fn load_from_path(path: &Path) -> Result<(Keyspace, LoadStats), RdbError> {
     let bytes = fs::read(path)?;
     read(&bytes)
 }

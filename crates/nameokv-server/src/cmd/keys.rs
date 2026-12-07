@@ -4,7 +4,7 @@ use nameokv_protocol::Frame;
 
 use super::{Args, bulk_array, not_integer, parse_i64, syntax_error};
 use crate::clock::{deadline_in, instant_from_unix, instant_to_unix_ms, unix_now};
-use crate::db::Store;
+use crate::db::{Keyspace, Store};
 
 pub(super) fn del(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(a[1..].iter().filter(|k| s.remove(k)).count() as i64)
@@ -136,4 +136,44 @@ pub(super) fn copy(s: &mut Store, a: &Args) -> Frame {
     }
     s.set(dst.clone(), entry);
     Frame::Integer(1)
+}
+
+/// Parses a database number argument.
+fn db_index(ks: &Keyspace, raw: &[u8]) -> Result<usize, Frame> {
+    match parse_i64(raw) {
+        Some(n) if n >= 0 && (n as usize) < ks.databases() => Ok(n as usize),
+        Some(_) => Err(Frame::error("ERR DB index is out of range")),
+        None => Err(not_integer()),
+    }
+}
+
+/// `MOVE key db`: moves a key (with its TTL) from the current database.
+pub(super) fn move_key(ks: &mut Keyspace, current: usize, a: &Args) -> Frame {
+    let target = tri!(db_index(ks, &a[2]));
+    if target == current {
+        return Frame::error("ERR source and destination objects are the same");
+    }
+    let key = &a[1];
+    if !ks.db(current).contains(key) || ks.db(target).contains(key) {
+        return Frame::Integer(0);
+    }
+    let entry = ks.db(current).take(key).expect("checked above");
+    ks.db(target).set(key.clone(), entry);
+    Frame::Integer(1)
+}
+
+/// `SWAPDB a b`: every client of one database now sees the other's data.
+pub(super) fn swapdb(ks: &mut Keyspace, a: &Args) -> Frame {
+    let first = match db_index(ks, &a[1]) {
+        Err(_) if parse_i64(&a[1]).is_none() => return Frame::error("ERR invalid first DB index"),
+        other => tri!(other),
+    };
+    let second = match db_index(ks, &a[2]) {
+        Err(_) if parse_i64(&a[2]).is_none() => {
+            return Frame::error("ERR invalid second DB index");
+        }
+        other => tri!(other),
+    };
+    ks.swap(first, second);
+    Frame::ok()
 }
