@@ -67,6 +67,17 @@ Verified against Redis 8.6: an AOF written by Redis (with an RDB or AOF-format b
 
 Tested by killing the server with `kill -9` while 50 clients write: every acknowledged write survives, with `always` and with `everysec`. Rewrites under load lose nothing either.
 
+## Transactions
+
+`MULTI` / `EXEC` / `DISCARD` / `WATCH` / `UNWATCH` behave like the reference server; replies were diffed line by line against Redis 8.6:
+
+- Queued commands run back to back under one lock, so no other client sees a half-applied transaction. A command that fails at runtime (e.g. `WRONGTYPE`) doesn't stop the others.
+- An unknown command or a wrong argument count while queuing makes `EXEC` fail with `EXECABORT`.
+- `EXEC` returns a null reply if a watched key was written to (or expired) since `WATCH`, in its own database. Watches end with `EXEC`, `DISCARD`, `UNWATCH`, `RESET` or disconnect.
+- With AOF on, a transaction is logged between `MULTI` and `EXEC`; one cut off by a crash is dropped at startup rather than half-replayed.
+
+Any successful write command on a watched key counts as a change, even one that left the value as it was. Clients just retry.
+
 ## Pub/Sub
 
 Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed), and cleanup when a client disconnects.
@@ -85,6 +96,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` |
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
+| Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Connection | `PING` `ECHO` `SELECT` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |

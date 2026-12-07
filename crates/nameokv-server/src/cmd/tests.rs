@@ -813,3 +813,155 @@ fn multiple_databases() {
     assert!(info.contains("db7:keys=1,expires=0"), "{info}");
     assert!(!info.contains("db0:"), "empty databases are not listed");
 }
+
+#[test]
+fn transactions() {
+    let db = Db::new();
+    let (mut c, _i1) = Client::new(db.hub().clone());
+    let (mut other, _i2) = Client::new(db.hub().clone());
+    let queued = Frame::Simple("QUEUED".into());
+
+    // Basic MULTI/EXEC: replies come back together, in order.
+    assert_eq!(run_as(&db, &mut c, &["MULTI"]), Frame::ok());
+    assert_eq!(
+        run_as(&db, &mut c, &["MULTI"]),
+        Frame::error("ERR MULTI calls can not be nested")
+    );
+    assert_eq!(run_as(&db, &mut c, &["SET", "a", "1"]), queued);
+    assert_eq!(run_as(&db, &mut c, &["INCR", "a"]), queued);
+    assert_eq!(run_as(&db, &mut c, &["GET", "a"]), queued);
+    assert_eq!(
+        run(&db, &["GET", "a"]),
+        Frame::Null,
+        "nothing runs before EXEC"
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::ok(), Frame::Integer(2), bulk("2")])
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::error("ERR EXEC without MULTI")
+    );
+
+    // A runtime error (wrong type) doesn't stop the other commands.
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["LPUSH", "a", "x"]);
+    run_as(&db, &mut c, &["INCR", "a"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![wrong_type(), Frame::Integer(3)])
+    );
+
+    // Queuing errors abort the whole transaction.
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "b", "1"]);
+    assert!(matches!(
+        run_as(&db, &mut c, &["NOSUCHCMD"]),
+        Frame::Error(_)
+    ));
+    assert_eq!(run_as(&db, &mut c, &["GET"]), wrong_args(b"GET"));
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::error("EXECABORT Transaction discarded because of previous errors.")
+    );
+    assert_eq!(run(&db, &["EXISTS", "b"]), Frame::Integer(0));
+
+    // DISCARD.
+    assert_eq!(
+        run_as(&db, &mut c, &["DISCARD"]),
+        Frame::error("ERR DISCARD without MULTI")
+    );
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "b", "1"]);
+    assert_eq!(run_as(&db, &mut c, &["DISCARD"]), Frame::ok());
+    assert_eq!(run(&db, &["EXISTS", "b"]), Frame::Integer(0));
+
+    // WATCH: another client's write aborts EXEC (null reply)...
+    assert_eq!(run_as(&db, &mut c, &["WATCH", "w"]), Frame::ok());
+    run_as(&db, &mut other, &["SET", "w", "changed"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["WATCH", "x"]),
+        Frame::error("ERR WATCH inside MULTI is not allowed")
+    );
+    run_as(&db, &mut c, &["SET", "w", "mine"]);
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
+    assert_eq!(run(&db, &["GET", "w"]), bulk("changed"));
+
+    // ...the watch ends with EXEC, so the next transaction runs.
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "w", "mine"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::ok()])
+    );
+
+    // Untouched watched keys don't abort; reads don't count as changes.
+    run_as(&db, &mut c, &["WATCH", "w", "nokey"]);
+    run_as(&db, &mut other, &["GET", "w"]);
+    run_as(&db, &mut other, &["SET", "unrelated", "1"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["INCR", "n"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::Integer(1)])
+    );
+
+    // Creating a watched key that didn't exist aborts; so do DEL, FLUSHALL, MOVE.
+    for change in [
+        &["SET", "nokey", "1"][..],
+        &["DEL", "w"],
+        &["FLUSHALL"],
+        &["MOVE", "w", "1"],
+    ] {
+        run(&db, &["SET", "w", "v"]);
+        run(&db, &["DEL", "nokey"]);
+        run_as(&db, &mut c, &["WATCH", "w", "nokey"]);
+        run_as(&db, &mut other, change);
+        run_as(&db, &mut c, &["MULTI"]);
+        run_as(&db, &mut c, &["PING"]);
+        assert_eq!(
+            run_as(&db, &mut c, &["EXEC"]),
+            Frame::NullArray,
+            "{change:?}"
+        );
+    }
+
+    // UNWATCH, and watches are per database.
+    run_as(&db, &mut c, &["WATCH", "w"]);
+    assert_eq!(run_as(&db, &mut c, &["UNWATCH"]), Frame::ok());
+    run(&db, &["SET", "w", "again"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["PING"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::Simple("PONG".into())])
+    );
+    run_as(&db, &mut c, &["WATCH", "w"]);
+    run_as(&db, &mut other, &["SELECT", "2"]);
+    run_as(&db, &mut other, &["SET", "w", "db2"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SELECT", "2"]);
+    run_as(&db, &mut c, &["GET", "w"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::ok(), bulk("db2")]),
+        "a write in another database doesn't abort; SELECT inside MULTI applies"
+    );
+    assert_eq!(c.db, 2);
+
+    // An expired watched key counts as changed.
+    run_as(&db, &mut c, &["SELECT", "0"]);
+    run(&db, &["SET", "short", "v", "PX", "30"]);
+    run_as(&db, &mut c, &["WATCH", "short"]);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["PING"]);
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
+
+    // Disconnecting releases watches; nothing leaks.
+    run_as(&db, &mut c, &["WATCH", "a", "b", "c"]);
+    disconnect(&db, &mut c);
+    assert!(db.lock().watch_version(2, b"a").is_none());
+}

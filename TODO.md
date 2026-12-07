@@ -23,7 +23,7 @@ the reference server.
    versus `FLUSHALL`, `--databases`. Every database is saved to and loaded
    from RDB and AOF (`SELECT` in the log). `INFO keyspace` lists each one.
    Celery, Django and Sidekiq setups often use database numbers.
-2. [ ] **Transactions**: `MULTI` / `EXEC` / `DISCARD` / `WATCH` / `UNWATCH`.
+2. [x] **Transactions**: `MULTI` / `EXEC` / `DISCARD` / `WATCH` / `UNWATCH`.
    Queued commands run atomically. `EXEC` aborts after a queuing error or
    when a watched key changed. Transactions are logged to the AOF as
    `MULTI … EXEC`. Every lock and queue library relies on these.

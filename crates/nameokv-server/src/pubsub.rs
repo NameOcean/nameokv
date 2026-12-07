@@ -152,6 +152,8 @@ pub struct Client {
     pub id: u64,
     /// Database selected with `SELECT`.
     pub db: usize,
+    /// `MULTI` / `WATCH` state.
+    pub tx: crate::tx::Tx,
     hub: Arc<Hub>,
     me: Subscriber,
     channels: HashSet<Vec<u8>>,
@@ -193,6 +195,7 @@ impl Client {
         let client = Client {
             id,
             db: 0,
+            tx: crate::tx::Tx::default(),
             hub,
             me: Subscriber {
                 tx,

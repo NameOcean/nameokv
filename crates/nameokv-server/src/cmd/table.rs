@@ -1,0 +1,203 @@
+//! Every command the server knows, with its argument count (the command
+//! name included). Used to reject bad commands while a `MULTI` is queuing,
+//! before they run. A test keeps it in step with the dispatcher.
+
+use super::ANY;
+
+#[rustfmt::skip]
+const COMMANDS: &[(&str, usize, usize)] = &[
+    ("APPEND", 3, 3),
+    ("BGREWRITEAOF", 1, 1),
+    ("BGSAVE", 1, 2),
+    ("CLIENT", 2, ANY),
+    ("COMMAND", 1, ANY),
+    ("CONFIG", 2, ANY),
+    ("COPY", 3, ANY),
+    ("DBSIZE", 1, 1),
+    ("DECR", 2, 2),
+    ("DECRBY", 3, 3),
+    ("DEL", 2, ANY),
+    ("DISCARD", 1, 1),
+    ("ECHO", 2, 2),
+    ("EXEC", 1, 1),
+    ("EXISTS", 2, ANY),
+    ("EXPIRE", 3, 3),
+    ("EXPIREAT", 3, 3),
+    ("EXPIRETIME", 2, 2),
+    ("FLUSHALL", 1, 2),
+    ("FLUSHDB", 1, 2),
+    ("GET", 2, 2),
+    ("GETDEL", 2, 2),
+    ("GETEX", 2, 4),
+    ("GETRANGE", 4, 4),
+    ("GETSET", 3, 3),
+    ("HDEL", 3, ANY),
+    ("HELLO", 1, ANY),
+    ("HEXISTS", 3, 3),
+    ("HGET", 3, 3),
+    ("HGETALL", 2, 2),
+    ("HINCRBY", 4, 4),
+    ("HINCRBYFLOAT", 4, 4),
+    ("HKEYS", 2, 2),
+    ("HLEN", 2, 2),
+    ("HMGET", 3, ANY),
+    ("HMSET", 4, ANY),
+    ("HSET", 4, ANY),
+    ("HSETEX", 6, ANY),
+    ("HSETNX", 4, 4),
+    ("HSTRLEN", 3, 3),
+    ("HVALS", 2, 2),
+    ("INCR", 2, 2),
+    ("INCRBY", 3, 3),
+    ("INCRBYFLOAT", 3, 3),
+    ("INFO", 1, ANY),
+    ("KEYS", 2, 2),
+    ("LASTSAVE", 1, 1),
+    ("LINDEX", 3, 3),
+    ("LINSERT", 5, 5),
+    ("LLEN", 2, 2),
+    ("LMOVE", 5, 5),
+    ("LPOP", 2, 3),
+    ("LPOS", 3, ANY),
+    ("LPUSH", 3, ANY),
+    ("LPUSHX", 3, ANY),
+    ("LRANGE", 4, 4),
+    ("LREM", 4, 4),
+    ("LSET", 4, 4),
+    ("LTRIM", 4, 4),
+    ("MGET", 2, ANY),
+    ("MOVE", 3, 3),
+    ("MSET", 3, ANY),
+    ("MSETNX", 3, ANY),
+    ("MULTI", 1, 1),
+    ("PERSIST", 2, 2),
+    ("PEXPIRE", 3, 3),
+    ("PEXPIREAT", 3, 3),
+    ("PEXPIRETIME", 2, 2),
+    ("PING", 1, 2),
+    ("PSETEX", 4, 4),
+    ("PSUBSCRIBE", 2, ANY),
+    ("PTTL", 2, 2),
+    ("PUBLISH", 3, 3),
+    ("PUBSUB", 2, ANY),
+    ("PUNSUBSCRIBE", 1, ANY),
+    ("QUIT", 1, ANY),
+    ("RENAME", 3, 3),
+    ("RENAMENX", 3, 3),
+    ("RESET", 1, 1),
+    ("RPOP", 2, 3),
+    ("RPOPLPUSH", 3, 3),
+    ("RPUSH", 3, ANY),
+    ("RPUSHX", 3, ANY),
+    ("SADD", 3, ANY),
+    ("SAVE", 1, 1),
+    ("SCARD", 2, 2),
+    ("SDIFF", 2, ANY),
+    ("SDIFFSTORE", 3, ANY),
+    ("SELECT", 2, 2),
+    ("SET", 3, ANY),
+    ("SETEX", 4, 4),
+    ("SETNX", 3, 3),
+    ("SETRANGE", 4, 4),
+    ("SHUTDOWN", 1, 2),
+    ("SINTER", 2, ANY),
+    ("SINTERSTORE", 3, ANY),
+    ("SISMEMBER", 3, 3),
+    ("SMEMBERS", 2, 2),
+    ("SMISMEMBER", 3, ANY),
+    ("SMOVE", 4, 4),
+    ("SPOP", 2, 3),
+    ("SRANDMEMBER", 2, 3),
+    ("SREM", 3, ANY),
+    ("STRLEN", 2, 2),
+    ("SUBSCRIBE", 2, ANY),
+    ("SUBSTR", 4, 4),
+    ("SUNION", 2, ANY),
+    ("SUNIONSTORE", 3, ANY),
+    ("SWAPDB", 3, 3),
+    ("TTL", 2, 2),
+    ("TYPE", 2, 2),
+    ("UNLINK", 2, ANY),
+    ("UNSUBSCRIBE", 1, ANY),
+    ("UNWATCH", 1, 1),
+    ("WATCH", 2, ANY),
+    ("ZADD", 4, ANY),
+    ("ZCARD", 2, 2),
+    ("ZCOUNT", 4, 4),
+    ("ZINCRBY", 4, 4),
+    ("ZMSCORE", 3, ANY),
+    ("ZPOPMAX", 2, 3),
+    ("ZPOPMIN", 2, 3),
+    ("ZRANGE", 4, ANY),
+    ("ZRANGEBYSCORE", 4, ANY),
+    ("ZRANK", 3, 4),
+    ("ZREM", 3, ANY),
+    ("ZREMRANGEBYRANK", 4, 4),
+    ("ZREMRANGEBYSCORE", 4, 4),
+    ("ZREVRANGE", 4, 5),
+    ("ZREVRANGEBYSCORE", 4, ANY),
+    ("ZREVRANK", 3, 4),
+    ("ZSCORE", 3, 3),
+];
+
+/// `(min, max)` argument counts for `name` (uppercase), if it exists.
+pub(super) fn arity_of(name: &[u8]) -> Option<(usize, usize)> {
+    let name = std::str::from_utf8(name).ok()?;
+    COMMANDS
+        .binary_search_by(|(n, _, _)| n.cmp(&name))
+        .ok()
+        .map(|i| (COMMANDS[i].1, COMMANDS[i].2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_sorted() {
+        assert!(COMMANDS.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    /// Every command the dispatcher matches on must be in the table, with
+    /// the same argument counts.
+    #[test]
+    fn table_matches_the_dispatcher() {
+        let src = include_str!("mod.rs");
+        let mut checked = 0;
+        for line in src.lines() {
+            let line = line.trim();
+            let Some((names, rest)) = line.split_once("=>") else {
+                continue;
+            };
+            // Only plain `b"NAME" =>` arms; guarded arms are not commands.
+            if !names.trim_start().starts_with("b\"") || names.contains(" if ") {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("return Outcome::Reply(").unwrap_or(rest);
+            let rest = rest.strip_prefix("Some(").unwrap_or(rest);
+            let arity = rest.strip_prefix("arity(a, ").map(|r| {
+                let mut it = r.split([',', ')']).map(str::trim);
+                let lo: usize = it.next().unwrap().parse().unwrap();
+                let hi = match it.next().unwrap() {
+                    "ANY" => ANY,
+                    n => n.parse().unwrap(),
+                };
+                (lo, hi)
+            });
+            for name in names.split('|') {
+                let name = name.trim().trim_start_matches("b\"").trim_end_matches('"');
+                if name == "EX" || name == "PX" {
+                    continue; // SET options, not commands
+                }
+                let entry = arity_of(name.as_bytes());
+                assert!(entry.is_some(), "{name} missing from the command table");
+                if let Some(arity) = arity {
+                    assert_eq!(entry, Some(arity), "{name} arity differs");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "parsed only {checked} commands");
+    }
+}

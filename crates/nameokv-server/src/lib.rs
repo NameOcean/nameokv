@@ -10,6 +10,7 @@ pub mod persist;
 pub mod pubsub;
 pub mod rdb;
 pub mod server;
+pub mod tx;
 pub mod zset;
 
 pub use config::Config;

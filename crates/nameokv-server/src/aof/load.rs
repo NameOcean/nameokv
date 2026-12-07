@@ -103,7 +103,8 @@ fn truncate(path: &Path, len: u64) -> Result<(), String> {
 }
 
 /// Executes the commands in `buf` against `db`. A partial command at the
-/// very end is tolerated only in the last file of the log.
+/// very end is tolerated only in the last file of the log, and so is a
+/// transaction whose `EXEC` never made it to disk: both are cut off.
 fn replay(
     db: &Db,
     buf: &[u8],
@@ -112,8 +113,29 @@ fn replay(
     report: &mut LoadReport,
 ) -> Result<(), String> {
     let (mut client, _inbox) = Client::new(db.hub().clone());
+    // Commands of an open transaction, and where its MULTI starts.
+    let mut txn: Option<(usize, Vec<Frame>)> = None;
     let mut pos = 0;
-    while pos < buf.len() {
+    let mut run = |frame: Frame, at: &dyn Fn() -> String| -> Result<(), String> {
+        if let Outcome::Reply(Frame::Error(e)) = cmd::execute(frame, db, &mut client) {
+            if e.starts_with("ERR unknown command") {
+                return Err(format!("{}: unsupported command: {e}", at()));
+            }
+            if e.starts_with("ERR DB index") {
+                return Err(format!(
+                    "{}: {e} (the log uses more databases than configured; \
+                     use --databases)",
+                    at()
+                ));
+            }
+        }
+        report.commands += 1;
+        Ok(())
+    };
+    let incomplete = loop {
+        if pos >= buf.len() {
+            break None;
+        }
         let at = |pos: usize| format!("{name} at byte {pos}");
         let parsed = match buf[pos] {
             b'*' => parse(&buf[pos..]),
@@ -131,38 +153,52 @@ fn replay(
             Ok(Some((frame, used))) => {
                 let start = pos;
                 pos += used;
-                let is_txn_marker = matches!(&frame, Frame::Array(items)
-                    if matches!(items.first(), Some(Frame::Bulk(n))
-                        if n.eq_ignore_ascii_case(b"MULTI") || n.eq_ignore_ascii_case(b"EXEC")));
-                if is_txn_marker {
-                    continue; // replayed as plain commands
-                }
-                if let Outcome::Reply(Frame::Error(e)) = cmd::execute(frame, db, &mut client) {
-                    if e.starts_with("ERR unknown command") {
-                        return Err(format!("{}: unsupported command: {e}", at(start)));
+                let marker = match &frame {
+                    Frame::Array(items) => match items.first() {
+                        Some(Frame::Bulk(n)) if n.eq_ignore_ascii_case(b"MULTI") => Some(true),
+                        Some(Frame::Bulk(n)) if n.eq_ignore_ascii_case(b"EXEC") => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match (marker, &mut txn) {
+                    (Some(true), Some(_)) => {
+                        return Err(format!("{}: MULTI inside a transaction", at(start)));
                     }
-                    if e.starts_with("ERR DB index") {
-                        return Err(format!(
-                            "{}: {e} (the log uses more databases than configured; \
-                             use --databases)",
-                            at(start)
-                        ));
+                    (Some(true), None) => txn = Some((start, Vec::new())),
+                    (Some(false), None) => {
+                        return Err(format!("{}: EXEC without MULTI", at(start)));
                     }
+                    (Some(false), Some(_)) => {
+                        let (_, frames) = txn.take().expect("checked");
+                        for frame in frames {
+                            run(frame, &|| at(start))?;
+                        }
+                    }
+                    (None, Some((_, frames))) => frames.push(frame),
+                    (None, None) => run(frame, &|| at(start))?,
                 }
-                report.commands += 1;
             }
-            Ok(None) if last_file => {
-                eprintln!(
-                    "WARNING: {name} ends with an incomplete command (crash during a write?); \
-                     discarding the last {} bytes",
-                    buf.len() - pos
-                );
-                report.truncated = Some((name.to_string(), pos as u64));
-                return Ok(());
-            }
-            Ok(None) => return Err(format!("{}: incomplete command", at(pos))),
+            Ok(None) => break Some(pos),
             Err(e) => return Err(format!("{}: {e}", at(pos))),
         }
+    };
+    // Where the valid part of the file ends, if it doesn't end at its end.
+    let valid = match (&txn, incomplete) {
+        (Some((multi_at, _)), _) => Some((*multi_at, "a transaction without EXEC")),
+        (None, Some(at)) => Some((at, "an incomplete command")),
+        (None, None) => None,
+    };
+    if let Some((valid, what)) = valid {
+        if !last_file {
+            return Err(format!("{name} ends with {what}"));
+        }
+        eprintln!(
+            "WARNING: {name} ends with {what} (crash during a write?); \
+             discarding the last {} bytes",
+            buf.len() - valid
+        );
+        report.truncated = Some((name.to_string(), valid as u64));
     }
     Ok(())
 }

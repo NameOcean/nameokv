@@ -250,9 +250,27 @@ pub const DEFAULT_DATABASES: usize = 16;
 pub const MAX_DATABASES: usize = 65_536;
 
 /// Every database (`SELECT 0`, `SELECT 1`, ...), behind one lock.
-#[derive(Clone)]
 pub struct Keyspace {
     dbs: Vec<Store>,
+    /// Keys someone has `WATCH`ed, by (database, key). The version goes up
+    /// whenever the key may have been modified.
+    watches: HashMap<(usize, Vec<u8>), Watched>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Watched {
+    watchers: usize,
+    version: u64,
+}
+
+/// Snapshots copy the data only; watches belong to live connections.
+impl Clone for Keyspace {
+    fn clone(&self) -> Self {
+        Keyspace {
+            dbs: self.dbs.clone(),
+            watches: HashMap::new(),
+        }
+    }
 }
 
 impl Default for Keyspace {
@@ -283,6 +301,53 @@ impl Keyspace {
     pub fn new(databases: usize) -> Self {
         Keyspace {
             dbs: vec![Store::default(); databases.clamp(1, MAX_DATABASES)],
+            watches: HashMap::new(),
+        }
+    }
+
+    /// Starts watching `key` in database `db`; returns its current version.
+    pub fn watch(&mut self, db: usize, key: &[u8]) -> u64 {
+        let w = self.watches.entry((db, key.to_vec())).or_insert(Watched {
+            watchers: 0,
+            version: 0,
+        });
+        w.watchers += 1;
+        w.version
+    }
+
+    /// Stops one watcher of `key`.
+    pub fn unwatch(&mut self, db: usize, key: &[u8]) {
+        let id = (db, key.to_vec());
+        if let Some(w) = self.watches.get_mut(&id) {
+            w.watchers -= 1;
+            if w.watchers == 0 {
+                self.watches.remove(&id);
+            }
+        }
+    }
+
+    /// Current version of a watched key (`None` if nobody watches it).
+    pub fn watch_version(&self, db: usize, key: &[u8]) -> Option<u64> {
+        self.watches.get(&(db, key.to_vec())).map(|w| w.version)
+    }
+
+    /// Records that `key` in `db` may have changed.
+    pub fn touch(&mut self, db: usize, key: &[u8]) {
+        if self.watches.is_empty() {
+            return;
+        }
+        if let Some(w) = self.watches.get_mut(&(db, key.to_vec())) {
+            w.version += 1;
+        }
+    }
+
+    /// Records that every key of database `db` (or of all databases, with
+    /// `None`) may have changed.
+    pub fn touch_db(&mut self, db: Option<usize>) {
+        for ((d, _), w) in &mut self.watches {
+            if db.is_none_or(|db| db == *d) {
+                w.version += 1;
+            }
         }
     }
 

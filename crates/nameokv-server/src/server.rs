@@ -13,7 +13,7 @@ use crate::cmd::{self, Outcome};
 use crate::config::Fsync;
 use crate::db::Db;
 use crate::persist;
-use crate::pubsub::{Client, Push, QUEUE_LIMIT_BYTES};
+use crate::pubsub::{Client, Inbox, Push, QUEUE_LIMIT_BYTES};
 
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -126,7 +126,19 @@ fn log_slow_subscriber(id: u64) {
 const PUSH_BATCH_BYTES: usize = 64 * 1024;
 
 async fn handle_connection(socket: TcpStream, db: Db) -> io::Result<()> {
-    let (mut client, mut inbox) = Client::new(Arc::clone(db.hub()));
+    let (mut client, inbox) = Client::new(Arc::clone(db.hub()));
+    let result = serve_client(socket, &db, &mut client, inbox).await;
+    // Drop the client's watches and any open transaction.
+    cmd::disconnect(&db, &mut client);
+    result
+}
+
+async fn serve_client(
+    socket: TcpStream,
+    db: &Db,
+    client: &mut Client,
+    mut inbox: Inbox,
+) -> io::Result<()> {
     let kill = Arc::clone(&inbox.kill);
     let (mut reader, mut writer) = socket.into_split();
     let mut input: Vec<u8> = Vec::with_capacity(READ_CHUNK);
@@ -147,7 +159,7 @@ async fn handle_connection(socket: TcpStream, db: Db) -> io::Result<()> {
                 if read? == 0 {
                     return Ok(());
                 }
-                let close = run_commands(&mut input, &mut output, &db, &mut client);
+                let close = run_commands(&mut input, &mut output, db, client);
                 // Writes must reach the AOF before they are acknowledged. If
                 // the log can't be written, the replies are still sent: the
                 // writes were applied, and further writes are refused (MISCONF)

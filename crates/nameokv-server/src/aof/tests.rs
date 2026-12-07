@@ -258,3 +258,87 @@ fn log_order_matches_execution_order() {
         .unwrap();
     assert_eq!(get(&mut replayed, "k").unwrap(), live);
 }
+
+#[test]
+fn transactions_replay_whole_or_not_at_all() {
+    let tmp = TempDir::new("txn");
+    Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::No, &Keyspace::default()).unwrap();
+    let incr = tmp.0.join("appendonly.aof.1.incr.aof");
+    let mut body = Vec::new();
+    for c in [
+        cmd(&["SET", "before", "1"]),
+        cmd(&["MULTI"]),
+        cmd(&["SET", "t1", "1"]),
+        cmd(&["SET", "t2", "2"]),
+        cmd(&["EXEC"]),
+    ] {
+        encode_command(&mut body, &c);
+    }
+    let complete_len = body.len() as u64;
+    // A second transaction whose EXEC never reached the disk.
+    for c in [cmd(&["MULTI"]), cmd(&["SET", "lost", "1"])] {
+        encode_command(&mut body, &c);
+    }
+    fs::write(&incr, &body).unwrap();
+
+    let (mut ks, report) = load(&tmp.0, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(get(&mut ks, "t2").as_deref(), Some("2"));
+    assert_eq!(get(&mut ks, "lost"), None);
+    assert!(report.truncated.is_some());
+    assert_eq!(fs::metadata(&incr).unwrap().len(), complete_len);
+
+    // EXEC without MULTI is corruption.
+    let mut bad = Vec::new();
+    encode_command(&mut bad, &cmd(&["EXEC"]));
+    fs::write(&incr, &bad).unwrap();
+    assert!(load(&tmp.0, "appendonly.aof", 16).is_err());
+}
+
+/// EXEC is logged as MULTI ... EXEC; a read-only transaction isn't logged.
+#[test]
+fn exec_is_logged_as_a_unit() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("execlog");
+    let db = Db::with_config(Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    });
+    crate::persist::load_on_startup(&db).unwrap();
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut run = |parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+        match cmd::execute(frame, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    for c in [
+        &["MULTI"][..],
+        &["GET", "x"],
+        &["EXEC"],
+        &["MULTI"],
+        &["SET", "x", "1"],
+        &["GET", "x"],
+        &["EXEC"],
+    ] {
+        run(c);
+    }
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    let names: Vec<&str> = text
+        .split("\r\n")
+        .collect::<Vec<_>>()
+        .windows(3)
+        .filter(|w| w[0].starts_with('*'))
+        .map(|w| w[2])
+        .collect();
+    assert_eq!(names, ["SELECT", "MULTI", "SET", "EXEC"]);
+}

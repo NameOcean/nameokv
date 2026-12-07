@@ -12,11 +12,13 @@ macro_rules! tri {
 mod hash;
 mod keys;
 mod list;
+mod multi;
 mod persistence;
 mod pubsub;
 mod server;
 mod set;
 mod string;
+mod table;
 mod zset;
 
 #[cfg(test)]
@@ -27,7 +29,7 @@ use std::hash::BuildHasher;
 
 use nameokv_protocol::Frame;
 
-use crate::db::{Db, Entry, Store, Value};
+use crate::db::{Db, Entry, Keyspace, Store, Value};
 use crate::pubsub::Client;
 
 /// What the connection should do after a command.
@@ -48,7 +50,7 @@ const ANY: usize = usize::MAX;
 
 pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     let args = match into_args(frame) {
-        Ok(args) => normalize_relative_expiry(args),
+        Ok(args) => args,
         Err(reply) => return Outcome::Reply(reply),
     };
     let Some(name) = args.first() else {
@@ -58,6 +60,18 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     if name == b"QUIT" {
         return Outcome::Close(Frame::ok());
     }
+    // Inside MULTI, everything but the transaction commands is queued (as
+    // typed: relative expiries are resolved when EXEC runs them).
+    if client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice()) {
+        return Outcome::Reply(multi::queue(client, &name, args));
+    }
+    let args = normalize_relative_expiry(args);
+    // Normalizing may rename the command (SETEX becomes SET).
+    let name = if args[0].eq_ignore_ascii_case(&name) {
+        name
+    } else {
+        args[0].to_ascii_uppercase()
+    };
     let a = &args[..];
 
     // Connection-scoped commands: they don't touch the keyspace.
@@ -76,51 +90,112 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"PUNSUBSCRIBE" => return pubsub::unsubscribe(client, a, true),
         b"PUBLISH" => return Outcome::Reply(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
         b"PUBSUB" => return Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
-        b"RESET" => return Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client))),
+        b"RESET" => {
+            multi::clear(db, client);
+            return Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client)));
+        }
         b"CLIENT" => return Outcome::Reply(arity(a, 2, ANY, |a| server::client(a, client.id))),
+        b"MULTI" => return Outcome::Reply(arity(a, 1, 1, |_| multi::multi(client))),
+        b"EXEC" => return Outcome::Reply(arity(a, 1, 1, |_| multi::exec(db, client))),
+        b"DISCARD" => return Outcome::Reply(arity(a, 1, 1, |_| multi::discard(db, client))),
+        b"WATCH" => return Outcome::Reply(arity(a, 2, ANY, |a| multi::watch(db, client, a))),
+        b"UNWATCH" => return Outcome::Reply(arity(a, 1, 1, |_| multi::unwatch(db, client))),
         _ => {}
     }
 
     let p = db.persistence();
-    let is_write = WRITE_COMMANDS.contains(&name.as_slice());
-    if is_write && p.aof().is_some_and(|aof| aof.is_write_failing()) {
+    if p.aof().is_some_and(|aof| aof.is_write_failing()) && is_write(&name) {
         return Outcome::Reply(Frame::error(
             "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
         ));
     }
     let mut ks = db.lock();
+    Outcome::Reply(run_locked(&name, a, &mut ks, db, client))
+}
+
+/// Cleans up after a connection closes.
+pub fn disconnect(db: &Db, client: &mut Client) {
+    multi::clear(db, client);
+}
+
+fn is_write(name: &[u8]) -> bool {
+    WRITE_COMMANDS.contains(&name)
+}
+
+/// Runs a command against the keyspace (whose lock the caller holds), then
+/// counts and logs it if it wrote. `EXEC` calls this for each queued command.
+fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Client) -> Frame {
+    let p = db.persistence();
     let current = client.db;
 
-    // Commands that see every database.
+    // Commands that see every database, and connection commands that may
+    // be queued in a transaction.
     #[rustfmt::skip]
-    let keyspace_reply = match name.as_slice() {
-        b"SELECT" => Some(arity(a, 2, 2, |a| server::select(&ks, client, a))),
-        b"MOVE" => Some(arity(a, 3, 3, |a| keys::move_key(&mut ks, current, a))),
-        b"SWAPDB" => Some(arity(a, 3, 3, |a| keys::swapdb(&mut ks, a))),
+    let keyspace_reply = match name {
+        b"PUBLISH" => Some(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
+        b"PUBSUB" => Some(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
+        b"CLIENT" => Some(arity(a, 2, ANY, |a| server::client(a, client.id))),
+        b"SELECT" => Some(arity(a, 2, 2, |a| server::select(ks, client, a))),
+        b"MOVE" => Some(arity(a, 3, 3, |a| keys::move_key(ks, current, a))),
+        b"SWAPDB" => Some(arity(a, 3, 3, |a| keys::swapdb(ks, a))),
         b"FLUSHALL" => Some(arity(a, 1, 2, |_| { ks.clear(); Frame::ok() })),
-        b"INFO" => Some(server::info(&ks, p)),
-        b"SAVE" => Some(arity(a, 1, 1, |_| persistence::save(&ks, p))),
-        b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(&ks, p))),
-        b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(&ks, p, a))),
-        b"BGREWRITEAOF" => Some(arity(a, 1, 1, |_| persistence::bgrewriteaof(&ks, p))),
+        b"INFO" => Some(server::info(ks, p)),
+        b"SAVE" => Some(arity(a, 1, 1, |_| persistence::save(ks, p))),
+        b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(ks, p))),
+        b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(ks, p, a))),
+        b"BGREWRITEAOF" => Some(arity(a, 1, 1, |_| persistence::bgrewriteaof(ks, p))),
         _ => None,
     };
     let reply = match keyspace_reply {
         Some(reply) => reply,
-        None => dispatch(&name, a, ks.db(current), p),
+        None => dispatch(name, a, ks.db(current), p),
     };
-    if is_write && !matches!(reply, Frame::Error(_)) {
+    if is_write(name) && !matches!(reply, Frame::Error(_)) {
         p.record_write();
+        touch_written_keys(ks, current, name, a);
         if let Some(aof) = p.aof() {
-            if let Some(entry) = aof_entry(&name, a, &reply) {
+            if let Some(entry) = aof_entry(name, a, &reply) {
                 // Still under the keyspace lock: the log order must be the
                 // execution order.
                 aof.feed(current, &entry);
             }
         }
     }
-    drop(ks);
-    Outcome::Reply(reply)
+    reply
+}
+
+/// Tells `WATCH` which keys a successful write may have changed.
+fn touch_written_keys(ks: &mut Keyspace, db: usize, name: &[u8], a: &Args) {
+    let db_arg = |raw: &[u8]| parse_i64(raw).and_then(|n| usize::try_from(n).ok());
+    match name {
+        b"FLUSHALL" => ks.touch_db(None),
+        b"FLUSHDB" => ks.touch_db(Some(db)),
+        b"SWAPDB" => {
+            for raw in &a[1..3] {
+                if let Some(n) = db_arg(raw) {
+                    ks.touch_db(Some(n));
+                }
+            }
+        }
+        b"MOVE" => {
+            ks.touch(db, &a[1]);
+            if let Some(n) = db_arg(&a[2]) {
+                ks.touch(n, &a[1]);
+            }
+        }
+        b"MSET" | b"MSETNX" => a[1..].iter().step_by(2).for_each(|k| ks.touch(db, k)),
+        b"DEL" | b"UNLINK" => a[1..].iter().for_each(|k| ks.touch(db, k)),
+        b"RENAME" | b"RENAMENX" | b"SMOVE" | b"LMOVE" | b"RPOPLPUSH" => {
+            ks.touch(db, &a[1]);
+            ks.touch(db, &a[2]);
+        }
+        b"COPY" => ks.touch(db, &a[2]),
+        _ => {
+            if let Some(key) = a.get(1) {
+                ks.touch(db, key);
+            }
+        }
+    }
 }
 
 /// Runs a command that works on a single database.
@@ -410,13 +485,16 @@ fn arity(args: &Args, min: usize, max: usize, f: impl FnOnce(&Args) -> Frame) ->
 }
 
 fn unknown_command(args: &Args) -> Frame {
+    let name = String::from_utf8_lossy(&args[0]);
+    if args.len() == 1 {
+        return Frame::error(format!("ERR unknown command '{name}'"));
+    }
     let rest: String = args[1..]
         .iter()
         .map(|a| format!("'{}' ", String::from_utf8_lossy(a)))
         .collect();
     Frame::error(format!(
-        "ERR unknown command '{}', with args beginning with: {rest}",
-        String::from_utf8_lossy(&args[0])
+        "ERR unknown command '{name}', with args beginning with: {rest}"
     ))
 }
 
