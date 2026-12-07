@@ -2,7 +2,9 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::config::Config;
 use crate::glob::glob_match;
+use crate::persist::Persistence;
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -105,7 +107,7 @@ impl Entry {
 
 /// The keyspace. Expired keys are removed lazily on access and by a
 /// background sweeper that walks an index ordered by deadline.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Store {
     map: HashMap<Vec<u8>, Entry>,
     /// Exactly one `(deadline, key)` per key that has a TTL.
@@ -176,6 +178,11 @@ impl Store {
         }
     }
 
+    /// Every key with its entry, including expired keys not yet swept.
+    pub fn entries(&self) -> impl Iterator<Item = (&Vec<u8>, &Entry)> {
+        self.map.iter()
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -217,15 +224,34 @@ impl Store {
     }
 }
 
-/// Shared handle to the keyspace.
-#[derive(Clone, Default)]
+/// Shared handle to the keyspace and its persistence state.
+#[derive(Clone)]
 pub struct Db {
     inner: Arc<Mutex<Store>>,
+    persistence: Arc<Persistence>,
+}
+
+impl Default for Db {
+    fn default() -> Self {
+        Db::new()
+    }
 }
 
 impl Db {
+    /// An in-memory database that never snapshots on its own.
     pub fn new() -> Self {
-        Self::default()
+        Db::with_config(Config::in_memory())
+    }
+
+    pub fn with_config(config: Config) -> Self {
+        Db {
+            inner: Arc::default(),
+            persistence: Arc::new(Persistence::new(config)),
+        }
+    }
+
+    pub fn persistence(&self) -> &Arc<Persistence> {
+        &self.persistence
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Store> {

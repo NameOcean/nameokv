@@ -1,0 +1,237 @@
+//! Decoders for the compact encodings the reference server embeds in RDB
+//! files as opaque strings: listpack, ziplist and intset.
+
+/// One element of a listpack or ziplist.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Bytes(Vec<u8>),
+    Int(i64),
+}
+
+impl Item {
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Item::Bytes(b) => b,
+            Item::Int(n) => n.to_string().into_bytes(),
+        }
+    }
+}
+
+fn le(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0u64, |acc, &b| (acc << 8) | b as u64)
+}
+
+/// Sign-extends the low `bits` bits of `v`.
+fn signed(v: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((v << shift) as i64) >> shift
+}
+
+/// Size of a listpack entry's back-length field for an entry of `len` bytes.
+fn backlen_size(len: usize) -> usize {
+    match len {
+        0..=127 => 1,
+        128..=16383 => 2,
+        16384..=2097151 => 3,
+        2097152..=268435455 => 4,
+        _ => 5,
+    }
+}
+
+/// Decodes a listpack: `<total u32><count u16><entries...><0xFF>`.
+pub fn listpack(buf: &[u8]) -> Option<Vec<Item>> {
+    if buf.len() < 7 {
+        return None;
+    }
+    let mut pos = 6;
+    let mut items = Vec::new();
+    loop {
+        let b = *buf.get(pos)?;
+        if b == 0xFF {
+            return Some(items);
+        }
+        let (item, header, data) = if b & 0x80 == 0 {
+            (Item::Int((b & 0x7f) as i64), 1, 0)
+        } else if b & 0xC0 == 0x80 {
+            let len = (b & 0x3f) as usize;
+            (
+                Item::Bytes(buf.get(pos + 1..pos + 1 + len)?.to_vec()),
+                1,
+                len,
+            )
+        } else if b & 0xE0 == 0xC0 {
+            let v = (((b & 0x1f) as u64) << 8) | *buf.get(pos + 1)? as u64;
+            (Item::Int(signed(v, 13)), 2, 0)
+        } else if b & 0xF0 == 0xE0 {
+            let len = (((b & 0x0f) as usize) << 8) | *buf.get(pos + 1)? as usize;
+            (
+                Item::Bytes(buf.get(pos + 2..pos + 2 + len)?.to_vec()),
+                2,
+                len,
+            )
+        } else {
+            match b {
+                0xF0 => {
+                    let len = le(buf.get(pos + 1..pos + 5)?) as usize;
+                    (
+                        Item::Bytes(buf.get(pos + 5..pos + 5 + len)?.to_vec()),
+                        5,
+                        len,
+                    )
+                }
+                0xF1..=0xF4 => {
+                    let width = match b {
+                        0xF1 => 2,
+                        0xF2 => 3,
+                        0xF3 => 4,
+                        _ => 8,
+                    };
+                    let v = le(buf.get(pos + 1..pos + 1 + width)?);
+                    (Item::Int(signed(v, width as u32 * 8)), 1 + width, 0)
+                }
+                _ => return None,
+            }
+        };
+        let entry_len = header + data;
+        pos += entry_len + backlen_size(entry_len);
+        items.push(item);
+    }
+}
+
+/// Decodes a ziplist (RDB files from older servers):
+/// `<zlbytes u32><zltail u32><zllen u16><entries...><0xFF>`.
+pub fn ziplist(buf: &[u8]) -> Option<Vec<Item>> {
+    if buf.len() < 11 {
+        return None;
+    }
+    let mut pos = 10;
+    let mut items = Vec::new();
+    loop {
+        // prevlen: 1 byte, or 0xFE followed by 4 bytes.
+        match *buf.get(pos)? {
+            0xFF => return Some(items),
+            0xFE => pos += 5,
+            _ => pos += 1,
+        }
+        let b = *buf.get(pos)?;
+        let item = match b >> 6 {
+            0 => {
+                let len = (b & 0x3f) as usize;
+                pos += 1;
+                Item::Bytes(take(buf, &mut pos, len)?)
+            }
+            1 => {
+                let len = (((b & 0x3f) as usize) << 8) | *buf.get(pos + 1)? as usize;
+                pos += 2;
+                Item::Bytes(take(buf, &mut pos, len)?)
+            }
+            2 => {
+                let s = buf.get(pos + 1..pos + 5)?;
+                let len = u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize;
+                pos += 5;
+                Item::Bytes(take(buf, &mut pos, len)?)
+            }
+            _ => {
+                pos += 1;
+                let (width, bits) = match b {
+                    0xC0 => (2, 16),
+                    0xD0 => (4, 32),
+                    0xE0 => (8, 64),
+                    0xF0 => (3, 24),
+                    0xFE => (1, 8),
+                    0xF1..=0xFD => {
+                        items.push(Item::Int((b & 0x0f) as i64 - 1));
+                        continue;
+                    }
+                    _ => return None,
+                };
+                let v = le(buf.get(pos..pos + width)?);
+                pos += width;
+                Item::Int(signed(v, bits))
+            }
+        };
+        items.push(item);
+    }
+}
+
+fn take(buf: &[u8], pos: &mut usize, len: usize) -> Option<Vec<u8>> {
+    let out = buf.get(*pos..*pos + len)?.to_vec();
+    *pos += len;
+    Some(out)
+}
+
+/// Decodes an intset: `<encoding u32 (2|4|8)><length u32><ints...>`.
+pub fn intset(buf: &[u8]) -> Option<Vec<i64>> {
+    let width = le(buf.get(0..4)?) as usize;
+    let count = le(buf.get(4..8)?) as usize;
+    if !matches!(width, 2 | 4 | 8) {
+        return None;
+    }
+    let body = buf.get(8..8 + width * count)?;
+    Some(
+        body.chunks_exact(width)
+            .map(|c| signed(le(c), width as u32 * 8))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_listpack() {
+        // "a", 5, 1000, -1 (13-bit), 70000 (int24)
+        let mut lp = vec![0, 0, 0, 0, 5, 0];
+        lp.extend([0x81, b'a', 2]);
+        lp.extend([0x05, 1]);
+        lp.extend([0xC3, 0xE8, 2]);
+        lp.extend([0xDF, 0xFF, 2]);
+        lp.extend([0xF2, 0x70, 0x11, 0x01, 4]);
+        lp.push(0xFF);
+        let total = lp.len() as u32;
+        lp[..4].copy_from_slice(&total.to_le_bytes());
+        assert_eq!(
+            listpack(&lp).unwrap(),
+            vec![
+                Item::Bytes(b"a".to_vec()),
+                Item::Int(5),
+                Item::Int(1000),
+                Item::Int(-1),
+                Item::Int(70000),
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_ziplist() {
+        let mut zl = vec![0; 10];
+        zl.extend([0, 0x02, b'h', b'i']); // "hi"
+        zl.extend([4, 0xF4]); // immediate 3
+        zl.extend([2, 0xFE, 0x80]); // int8 -128
+        zl.extend([3, 0xC0, 0x39, 0x30]); // int16 12345
+        zl.push(0xFF);
+        assert_eq!(
+            ziplist(&zl).unwrap(),
+            vec![
+                Item::Bytes(b"hi".to_vec()),
+                Item::Int(3),
+                Item::Int(-128),
+                Item::Int(12345),
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_intset() {
+        let mut is = vec![2, 0, 0, 0, 3, 0, 0, 0];
+        is.extend((-2i16).to_le_bytes());
+        is.extend(7i16.to_le_bytes());
+        is.extend(300i16.to_le_bytes());
+        assert_eq!(intset(&is).unwrap(), vec![-2, 7, 300]);
+        assert!(intset(&[3, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+}

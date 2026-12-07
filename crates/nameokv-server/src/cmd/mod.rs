@@ -12,6 +12,7 @@ macro_rules! tri {
 mod hash;
 mod keys;
 mod list;
+mod persistence;
 mod server;
 mod set;
 mod string;
@@ -54,6 +55,7 @@ pub fn execute(frame: Frame, db: &Db) -> Outcome {
         return Outcome::Close(Frame::ok());
     }
 
+    let p = db.persistence();
     let mut store = db.lock();
     let s = &mut *store;
     let a = &args[..];
@@ -66,10 +68,16 @@ pub fn execute(frame: Frame, db: &Db) -> Outcome {
         b"HELLO" => server::hello(a),
         b"CLIENT" => arity(a, 2, ANY, server::client),
         b"COMMAND" => server::command(a),
-        b"CONFIG" => arity(a, 2, ANY, server::config),
-        b"INFO" => server::info(s),
+        b"CONFIG" => arity(a, 2, ANY, |a| server::config(a, &p.config)),
+        b"INFO" => server::info(s, p),
         b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.len() as i64)),
         b"FLUSHDB" | b"FLUSHALL" => { s.clear(); Frame::ok() }
+
+        // persistence
+        b"SAVE" => arity(a, 1, 1, |_| persistence::save(s, p)),
+        b"BGSAVE" => arity(a, 1, 2, |_| persistence::bgsave(s, p)),
+        b"LASTSAVE" => arity(a, 1, 1, |_| persistence::lastsave(p)),
+        b"SHUTDOWN" => arity(a, 1, 2, |a| persistence::shutdown(s, p, a)),
 
         // strings
         b"GET" => arity(a, 2, 2, |a| string::get(s, a)),
@@ -164,8 +172,24 @@ pub fn execute(frame: Frame, db: &Db) -> Outcome {
 
         _ => unknown_command(a),
     };
+    if !matches!(reply, Frame::Error(_)) && WRITE_COMMANDS.contains(&name.as_slice()) {
+        p.record_write();
+    }
     Outcome::Reply(reply)
 }
+
+/// Commands that may change the keyspace; each successful call counts
+/// toward the automatic snapshot thresholds.
+#[rustfmt::skip]
+const WRITE_COMMANDS: &[&[u8]] = &[
+    b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY",
+    b"DEL", b"UNLINK", b"EXPIRE", b"PEXPIRE", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
+    b"HSET", b"HMSET", b"HSETNX", b"HDEL", b"HINCRBY", b"HINCRBYFLOAT",
+    b"LPUSH", b"RPUSH", b"LPUSHX", b"RPUSHX", b"LPOP", b"RPOP", b"LSET", b"LTRIM",
+    b"LREM", b"LINSERT", b"LMOVE", b"RPOPLPUSH",
+    b"SADD", b"SREM", b"SPOP", b"SMOVE", b"SINTERSTORE", b"SUNIONSTORE", b"SDIFFSTORE",
+    b"ZADD", b"ZINCRBY", b"ZREM", b"ZPOPMIN", b"ZPOPMAX",
+];
 
 fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
     let bad = || Frame::error("ERR Protocol error: expected an array of bulk strings");

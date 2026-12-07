@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
 
-use super::keys::{deadline_in, instant_from_unix};
 use super::{Args, lookup, not_integer, parse_i64, syntax_error, wrong_args, wrong_type};
+use crate::clock::{deadline_in, instant_from_unix};
 use crate::db::{Entry, Store, Value};
 
 pub(super) fn get(s: &mut Store, a: &Args) -> Frame {

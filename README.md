@@ -21,7 +21,30 @@ redis-cli -p 6379 set hello world
 redis-cli -p 6379 get hello
 ```
 
-Options: `--bind <addr>` (default `127.0.0.1`), `--port <port>` (default `6379`).
+Options:
+
+| Flag | Default | |
+|---|---|---|
+| `--bind <addr>` | `127.0.0.1` | listen address |
+| `--port <port>` | `6379` | TCP port |
+| `--dir <path>` | `.` | where the snapshot lives |
+| `--dbfilename <name>` | `dump.rdb` | snapshot file name |
+| `--save "<sec> <writes> ..."` | `3600 1 300 100 60 10000` | auto-snapshot rules; `""` disables |
+
+## Persistence (RDB snapshots)
+
+NameoKV reads and writes the standard **RDB format**, so you can move data in both directions:
+
+- **From Redis/Valkey to NameoKV:** point `--dir` at an existing `dump.rdb` (RDB v1–13, including listpack, ziplist, intset and quicklist encodings and LZF-compressed strings).
+- **From NameoKV to Redis/Valkey:** NameoKV writes RDB v11, which Redis ≥ 7.2 and Valkey ≥ 7.2 load directly.
+
+Verified against Redis 8.6: a dump with every type and encoding round-trips both ways with identical contents.
+
+- `SAVE` writes synchronously; `BGSAVE` copies the keyspace (a short pause) and writes it on a background thread.
+- Snapshots are written to a temp file, fsynced and renamed, so a crash never leaves a half-written `dump.rdb`.
+- The `--save` rules trigger `BGSAVE` automatically. On Ctrl-C or SIGTERM, a final snapshot is written if rules are configured.
+- A snapshot that can't be read stops startup instead of being silently overwritten.
+- Not supported yet: streams, module data, functions, hash field TTLs, and databases other than 0 (those keys are skipped with a warning).
 
 ## Supported commands (v0.1)
 
@@ -34,7 +57,8 @@ Options: `--bind <addr>` (default `127.0.0.1`), `--port <port>` (default `6379`)
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` |
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `EXPIRE` `PEXPIRE` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Connection | `PING` `ECHO` `SELECT 0` `QUIT` `HELLO 2` `CLIENT` (stub) |
-| Server | `INFO` `COMMAND` (stub) `CONFIG GET` (read-only defaults) |
+| Persistence | `SAVE` `BGSAVE` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
+| Server | `INFO` `COMMAND` (stub) `CONFIG GET` |
 
 Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 
@@ -45,7 +69,8 @@ Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`
 - [ ] Blocking list commands (`BLPOP`, `BRPOP`, `BLMOVE`), `ZRANGEBYLEX`, `SCAN` family
 - [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
 - [ ] Pub/Sub
-- [ ] RDB snapshots and AOF persistence
+- [x] RDB snapshots (Redis/Valkey compatible)
+- [ ] AOF persistence
 - [ ] RESP3
 - [ ] Thread-per-core sharded keyspace
 - [ ] Replication

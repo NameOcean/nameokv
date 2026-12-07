@@ -1,0 +1,340 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
+
+use super::packed::{self, Item};
+use super::*;
+use crate::clock::{instant_from_unix, unix_now};
+use crate::db::{Entry, Store, Value};
+use crate::zset::ZSet;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LoadStats {
+    pub version: u32,
+    pub keys: usize,
+    /// Keys whose TTL had already passed; they are not loaded.
+    pub expired: usize,
+    /// Keys in databases other than 0, which NameoKV does not have yet.
+    pub other_db: usize,
+}
+
+/// A length field: either a length or a special string encoding.
+enum Len {
+    Len(u64),
+    Encoded(u8),
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+type R<T> = Result<T, RdbError>;
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or(RdbError::Truncated)?;
+        let out = self.buf.get(self.pos..end).ok_or(RdbError::Truncated)?;
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> R<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn array<const N: usize>(&mut self) -> R<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("length checked"))
+    }
+
+    fn raw_len(&mut self) -> R<Len> {
+        let first = self.u8()?;
+        Ok(match first >> 6 {
+            0 => Len::Len((first & 0x3f) as u64),
+            1 => Len::Len((((first & 0x3f) as u64) << 8) | self.u8()? as u64),
+            2 => match first {
+                0x80 => Len::Len(u32::from_be_bytes(self.array()?) as u64),
+                0x81 => Len::Len(u64::from_be_bytes(self.array()?)),
+                _ => return Err(RdbError::Corrupt("unknown length encoding")),
+            },
+            _ => Len::Encoded(first & 0x3f),
+        })
+    }
+
+    fn len(&mut self) -> R<u64> {
+        match self.raw_len()? {
+            Len::Len(n) => Ok(n),
+            Len::Encoded(_) => Err(RdbError::Corrupt("expected a length")),
+        }
+    }
+
+    /// A length used to pre-size a collection: capped so a corrupt file
+    /// can't make us allocate absurd amounts up front.
+    fn count(&mut self) -> R<usize> {
+        let n = self.len()?;
+        usize::try_from(n).map_err(|_| RdbError::Corrupt("length too large"))
+    }
+
+    fn string(&mut self) -> R<Vec<u8>> {
+        match self.raw_len()? {
+            Len::Len(n) => {
+                let n = usize::try_from(n).map_err(|_| RdbError::Corrupt("length too large"))?;
+                Ok(self.take(n)?.to_vec())
+            }
+            Len::Encoded(0) => Ok((self.u8()? as i8).to_string().into_bytes()),
+            Len::Encoded(1) => Ok(i16::from_le_bytes(self.array()?).to_string().into_bytes()),
+            Len::Encoded(2) => Ok(i32::from_le_bytes(self.array()?).to_string().into_bytes()),
+            Len::Encoded(3) => {
+                let compressed_len = self.count()?;
+                let len = self.count()?;
+                let data = self.take(compressed_len)?;
+                lzf::decompress(data, len).ok_or(RdbError::Corrupt("bad LZF data"))
+            }
+            Len::Encoded(_) => Err(RdbError::Corrupt("unknown string encoding")),
+        }
+    }
+
+    /// Score in the legacy text format of `TYPE_ZSET`.
+    fn old_double(&mut self) -> R<f64> {
+        match self.u8()? {
+            253 => Err(RdbError::Corrupt("NaN score")),
+            254 => Ok(f64::INFINITY),
+            255 => Ok(f64::NEG_INFINITY),
+            n => parse_score(self.take(n as usize)?),
+        }
+    }
+
+    fn value(&mut self, kind: u8) -> R<Value> {
+        Ok(match kind {
+            TYPE_STRING => Value::Str(self.string()?),
+            TYPE_LIST => {
+                let n = self.count()?;
+                let mut list = VecDeque::with_capacity(n.min(1 << 16));
+                for _ in 0..n {
+                    list.push_back(self.string()?);
+                }
+                Value::List(list)
+            }
+            TYPE_SET => {
+                let n = self.count()?;
+                let mut set = HashSet::with_capacity(n.min(1 << 16));
+                for _ in 0..n {
+                    set.insert(self.string()?);
+                }
+                Value::Set(set)
+            }
+            TYPE_ZSET | TYPE_ZSET_2 => {
+                let n = self.count()?;
+                let mut z = ZSet::default();
+                for _ in 0..n {
+                    let member = self.string()?;
+                    let score = if kind == TYPE_ZSET_2 {
+                        f64::from_le_bytes(self.array()?)
+                    } else {
+                        self.old_double()?
+                    };
+                    if score.is_nan() {
+                        return Err(RdbError::Corrupt("NaN score"));
+                    }
+                    z.insert(member, score);
+                }
+                Value::ZSet(z)
+            }
+            TYPE_HASH => {
+                let n = self.count()?;
+                let mut hash = HashMap::with_capacity(n.min(1 << 16));
+                for _ in 0..n {
+                    let field = self.string()?;
+                    hash.insert(field, self.string()?);
+                }
+                Value::Hash(hash)
+            }
+            TYPE_SET_INTSET => {
+                let blob = self.string()?;
+                let ints = packed::intset(&blob).ok_or(RdbError::Corrupt("bad intset"))?;
+                Value::Set(
+                    ints.into_iter()
+                        .map(|n| n.to_string().into_bytes())
+                        .collect(),
+                )
+            }
+            TYPE_LIST_ZIPLIST => Value::List(self.packed(packed::ziplist)?.into()),
+            TYPE_SET_LISTPACK => Value::Set(self.packed(packed::listpack)?.into_iter().collect()),
+            TYPE_HASH_ZIPLIST | TYPE_HASH_LISTPACK => {
+                let decode = if kind == TYPE_HASH_ZIPLIST {
+                    packed::ziplist
+                } else {
+                    packed::listpack
+                };
+                Value::Hash(pairs(self.packed(decode)?)?.into_iter().collect())
+            }
+            TYPE_ZSET_ZIPLIST | TYPE_ZSET_LISTPACK => {
+                let decode = if kind == TYPE_ZSET_ZIPLIST {
+                    packed::ziplist
+                } else {
+                    packed::listpack
+                };
+                let mut z = ZSet::default();
+                for (member, score) in pairs(self.packed(decode)?)? {
+                    z.insert(member, parse_score(&score)?);
+                }
+                Value::ZSet(z)
+            }
+            TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
+                let nodes = self.count()?;
+                let mut list = VecDeque::new();
+                for _ in 0..nodes {
+                    // Quicklist v2 nodes say whether they are a plain element
+                    // (1) or a packed listpack (2).
+                    let container = if kind == TYPE_LIST_QUICKLIST_2 {
+                        self.len()?
+                    } else {
+                        2
+                    };
+                    match container {
+                        1 => list.push_back(self.string()?),
+                        2 => {
+                            let decode = if kind == TYPE_LIST_QUICKLIST {
+                                packed::ziplist
+                            } else {
+                                packed::listpack
+                            };
+                            list.extend(self.packed(decode)?);
+                        }
+                        _ => return Err(RdbError::Corrupt("unknown quicklist container")),
+                    }
+                }
+                Value::List(list)
+            }
+            other => return Err(RdbError::Unsupported(type_name(other))),
+        })
+    }
+
+    /// Reads a string holding a packed encoding and decodes it to byte items.
+    fn packed(&mut self, decode: fn(&[u8]) -> Option<Vec<Item>>) -> R<Vec<Vec<u8>>> {
+        let blob = self.string()?;
+        let items = decode(&blob).ok_or(RdbError::Corrupt("bad packed encoding"))?;
+        Ok(items.into_iter().map(Item::into_bytes).collect())
+    }
+}
+
+fn pairs(items: Vec<Vec<u8>>) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+    if items.len() % 2 != 0 {
+        return Err(RdbError::Corrupt(
+            "odd number of elements in a pair encoding",
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len() / 2);
+    let mut it = items.into_iter();
+    while let (Some(a), Some(b)) = (it.next(), it.next()) {
+        out.push((a, b));
+    }
+    Ok(out)
+}
+
+fn parse_score(bytes: &[u8]) -> R<f64> {
+    let s = std::str::from_utf8(bytes).map_err(|_| RdbError::Corrupt("bad score"))?;
+    let v = match s {
+        "inf" | "+inf" => f64::INFINITY,
+        "-inf" => f64::NEG_INFINITY,
+        _ => s.parse().map_err(|_| RdbError::Corrupt("bad score"))?,
+    };
+    if v.is_nan() {
+        return Err(RdbError::Corrupt("NaN score"));
+    }
+    Ok(v)
+}
+
+fn type_name(kind: u8) -> String {
+    let name = match kind {
+        6 | 7 => "module values",
+        9 => "zipmap hashes (very old RDB)",
+        15 | 19 | 21 => "streams",
+        22..=25 => "hashes with field expiration",
+        _ => "unknown value type",
+    };
+    format!("{name} (RDB type {kind})")
+}
+
+/// Parses a whole RDB file.
+pub fn read(buf: &[u8]) -> Result<(Store, LoadStats), RdbError> {
+    let mut r = Reader { buf, pos: 0 };
+    if r.take(5)? != b"REDIS" {
+        return Err(RdbError::BadMagic);
+    }
+    let version = std::str::from_utf8(r.take(4)?)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or(RdbError::BadMagic)?;
+    if version == 0 || version > MAX_READ_VERSION {
+        return Err(RdbError::UnsupportedVersion(version));
+    }
+
+    let mut store = Store::default();
+    let mut stats = LoadStats {
+        version,
+        ..LoadStats::default()
+    };
+    let now_unix = unix_now();
+    let mut db = 0u64;
+    let mut expire_ms: Option<u64> = None;
+
+    loop {
+        let op = r.u8()?;
+        match op {
+            OP_EOF => break,
+            OP_SELECTDB => db = r.len()?,
+            OP_RESIZEDB => {
+                r.len()?;
+                r.len()?;
+            }
+            OP_EXPIRETIME_MS => expire_ms = Some(u64::from_le_bytes(r.array()?)),
+            OP_EXPIRETIME => {
+                expire_ms = Some(u32::from_le_bytes(r.array()?) as u64 * 1000);
+            }
+            OP_AUX => {
+                r.string()?;
+                r.string()?;
+            }
+            OP_FREQ => {
+                r.u8()?;
+            }
+            OP_IDLE => {
+                r.len()?;
+            }
+            OP_SLOT_INFO => {
+                for _ in 0..3 {
+                    r.len()?;
+                }
+            }
+            OP_MODULE_AUX => return Err(RdbError::Unsupported("module data".into())),
+            OP_FUNCTION2 | OP_FUNCTION_PRE_GA => {
+                return Err(RdbError::Unsupported("server-side functions".into()));
+            }
+            kind => {
+                let key = r.string()?;
+                let value = r.value(kind)?;
+                let expires = expire_ms.take().map(Duration::from_millis);
+                if db != 0 {
+                    stats.other_db += 1;
+                } else if expires.is_some_and(|at| at <= now_unix) {
+                    stats.expired += 1;
+                } else if !value.is_empty_collection() {
+                    let at = expires.map(instant_from_unix);
+                    store.set(key, Entry::with_expiry(value, at));
+                    stats.keys += 1;
+                }
+            }
+        }
+    }
+
+    // Version 5+ ends with a CRC64 of everything before it (0 = disabled).
+    if version >= 5 {
+        let body_end = r.pos;
+        let expected = u64::from_le_bytes(r.array()?);
+        let actual = crc64::update(0, &buf[..body_end]);
+        if expected != 0 && expected != actual {
+            return Err(RdbError::BadChecksum { expected, actual });
+        }
+    }
+    Ok((store, stats))
+}

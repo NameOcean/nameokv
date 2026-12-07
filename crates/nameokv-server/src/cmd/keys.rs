@@ -1,8 +1,9 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
 
 use super::{Args, bulk_array, not_integer, parse_i64};
+use crate::clock::deadline_in;
 use crate::db::Store;
 
 pub(super) fn del(s: &mut Store, a: &Args) -> Frame {
@@ -20,22 +21,6 @@ pub(super) fn type_of(s: &mut Store, a: &Args) -> Frame {
 
 pub(super) fn keys(s: &mut Store, a: &Args) -> Frame {
     bulk_array(s.keys(&a[1]))
-}
-
-pub(super) fn deadline_in(d: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(d)
-        .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
-}
-
-pub(super) fn instant_from_unix(at: Duration) -> Instant {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    match at.checked_sub(now_unix) {
-        Some(ahead) => deadline_in(ahead),
-        None => Instant::now(), // already in the past: expires immediately
-    }
 }
 
 /// `EXPIRE`/`PEXPIRE`; `unit_ms` is 1000 for seconds and 1 for milliseconds.

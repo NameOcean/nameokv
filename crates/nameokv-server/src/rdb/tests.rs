@@ -1,0 +1,200 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::db::{Entry, Store, Value};
+use crate::zset::ZSet;
+
+fn b(s: &str) -> Vec<u8> {
+    s.as_bytes().to_vec()
+}
+
+fn sample_store() -> Store {
+    let mut s = Store::default();
+    s.set(b("str"), Entry::new(Value::Str(b("hello"))));
+    s.set(b("int"), Entry::new(Value::Str(b("-12345"))));
+    s.set(b("not-canonical"), Entry::new(Value::Str(b("007"))));
+    s.set(b("big"), Entry::new(Value::Str(vec![b'x'; 20_000])));
+    s.set(
+        b("ttl"),
+        Entry::with_expiry(
+            Value::Str(b("soon")),
+            Some(Instant::now() + Duration::from_secs(3600)),
+        ),
+    );
+    s.set(
+        b("list"),
+        Entry::new(Value::List(VecDeque::from([b("a"), b("1"), b("")]))),
+    );
+    s.set(
+        b("set"),
+        Entry::new(Value::Set(HashSet::from([b("x"), b("y")]))),
+    );
+    s.set(
+        b("hash"),
+        Entry::new(Value::Hash(HashMap::from([
+            (b("f"), b("v")),
+            (b("n"), b("42")),
+        ]))),
+    );
+    let mut z = ZSet::default();
+    z.insert(b("lo"), f64::NEG_INFINITY);
+    z.insert(b("mid"), 1.5);
+    z.insert(b("hi"), f64::INFINITY);
+    s.set(b("zset"), Entry::new(Value::ZSet(z)));
+    s
+}
+
+fn dump(s: &mut Store) -> Vec<(String, String)> {
+    let keys = s.keys(b"*");
+    let mut out: Vec<(String, String)> = keys
+        .into_iter()
+        .map(|k| {
+            let e = s.get(&k).unwrap();
+            let v = match &e.value {
+                Value::Str(v) => format!("str:{}", String::from_utf8_lossy(v)),
+                Value::List(l) => format!("list:{l:?}"),
+                Value::Set(set) => {
+                    let mut m: Vec<_> = set.iter().collect();
+                    m.sort();
+                    format!("set:{m:?}")
+                }
+                Value::Hash(h) => {
+                    let mut m: Vec<_> = h.iter().collect();
+                    m.sort();
+                    format!("hash:{m:?}")
+                }
+                Value::ZSet(z) => format!("zset:{:?}", z.iter().collect::<Vec<_>>()),
+            };
+            let ttl = e.expires_at().map(|_| " (ttl)").unwrap_or("");
+            (String::from_utf8_lossy(&k).into_owned(), v + ttl)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn roundtrips_every_type() {
+    let mut original = sample_store();
+    let mut bytes = Vec::new();
+    write(&original, &mut bytes).unwrap();
+    assert!(bytes.starts_with(b"REDIS0011"));
+
+    let (mut loaded, stats) = read(&bytes).unwrap();
+    assert_eq!(stats.keys, 9);
+    assert_eq!(dump(&mut loaded), dump(&mut original));
+
+    // The TTL survives within a second.
+    let at = loaded.get(b"ttl").unwrap().expires_at().unwrap();
+    let left = at.saturating_duration_since(Instant::now()).as_secs();
+    assert!((3598..=3600).contains(&left), "{left}");
+}
+
+#[test]
+fn skips_expired_keys() {
+    let mut s = Store::default();
+    s.set(
+        b("gone"),
+        Entry::with_expiry(Value::Str(b("x")), Some(Instant::now())),
+    );
+    s.set(b("kept"), Entry::new(Value::Str(b("y"))));
+    let mut bytes = Vec::new();
+    write(&s, &mut bytes).unwrap();
+    let (loaded, stats) = read(&bytes).unwrap();
+    assert_eq!(stats.keys, 1);
+    assert_eq!(loaded.len(), 1);
+}
+
+#[test]
+fn detects_corruption() {
+    let mut bytes = Vec::new();
+    write(&sample_store(), &mut bytes).unwrap();
+
+    let mut flipped = bytes.clone();
+    flipped[20] ^= 0xff;
+    assert!(read(&flipped).is_err());
+
+    assert!(matches!(
+        read(&bytes[..bytes.len() - 3]),
+        Err(RdbError::Truncated)
+    ));
+    assert!(matches!(read(b"NOTREDIS0011"), Err(RdbError::BadMagic)));
+    assert!(matches!(
+        read(b"REDIS0099\xff"),
+        Err(RdbError::UnsupportedVersion(99))
+    ));
+
+    // A zero checksum means "not computed" and is accepted.
+    let mut no_crc = bytes.clone();
+    let n = no_crc.len();
+    no_crc[n - 8..].fill(0);
+    assert!(read(&no_crc).is_ok());
+}
+
+#[test]
+fn reads_compact_encodings_and_old_opcodes() {
+    let mut f = b"REDIS0009".to_vec();
+    f.extend([OP_SELECTDB, 0]);
+    // String, LZF compressed: "aaaaaa".
+    f.extend([TYPE_STRING, 1, b'c', 0xC3, 4, 6, 0, b'a', 0x60, 0]);
+    // Seconds-based expiry far in the future, then an intset set {1, 2}.
+    f.push(OP_EXPIRETIME);
+    f.extend(u32::MAX.to_le_bytes());
+    let intset = [2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 2, 0];
+    f.extend([TYPE_SET_INTSET, 1, b's', intset.len() as u8]);
+    f.extend(intset);
+    // Idle and freq hints before a key are skipped.
+    f.extend([OP_IDLE, 5, OP_FREQ, 3]);
+    // Hash as listpack: f -> 7.
+    let lp = [10, 0, 0, 0, 2, 0, 0x81, b'f', 2, 0x07, 1, 0xFF];
+    let mut lp = lp.to_vec();
+    lp[0] = lp.len() as u8;
+    f.extend([TYPE_HASH_LISTPACK, 1, b'h', lp.len() as u8]);
+    f.extend(&lp);
+    // A key in db 1 is counted but not loaded.
+    f.extend([OP_SELECTDB, 1, TYPE_STRING, 1, b'x', 1, b'y']);
+    f.push(OP_EOF);
+    let crc = crc64::update(0, &f);
+    f.extend(crc.to_le_bytes());
+
+    let (mut store, stats) = read(&f).unwrap();
+    assert_eq!(stats.keys, 3);
+    assert_eq!(stats.other_db, 1);
+    assert_eq!(
+        dump(&mut store),
+        vec![
+            ("c".into(), "str:aaaaaa".into()),
+            ("h".into(), "hash:[([102], [55])]".into()),
+            ("s".into(), "set:[[49], [50]] (ttl)".into()),
+        ]
+    );
+}
+
+#[test]
+fn reports_unsupported_types() {
+    let mut f = b"REDIS0011".to_vec();
+    f.extend([21, 1, b'k']); // a stream
+    match read(&f) {
+        Err(RdbError::Unsupported(msg)) => assert!(msg.contains("stream"), "{msg}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("stream loaded"),
+    }
+}
+
+#[test]
+fn save_is_atomic_and_loadable() {
+    let dir = std::env::temp_dir().join(format!("nameokv-rdb-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dump.rdb");
+    save_to_path(&sample_store(), &path).unwrap();
+    let (store, _) = load_from_path(&path).unwrap();
+    assert_eq!(store.len(), 9);
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("temp-"))
+        .collect();
+    assert!(leftovers.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

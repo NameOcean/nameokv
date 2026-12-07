@@ -1,11 +1,16 @@
 //! NameoKV server library: keyspace, command dispatch and the TCP accept loop.
 
+pub mod clock;
 pub mod cmd;
+pub mod config;
 pub mod db;
 pub mod glob;
+pub mod persist;
+pub mod rdb;
 pub mod server;
 pub mod zset;
 
+pub use config::Config;
 pub use db::Db;
 pub use server::serve;
 

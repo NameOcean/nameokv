@@ -1,5 +1,6 @@
 use std::io;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use nameokv_protocol::{Frame, parse};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7,12 +8,14 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::cmd::{self, Outcome};
 use crate::db::Db;
+use crate::persist;
 
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Accepts connections forever, serving each on its own task.
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
+    spawn_autosaver(db.clone());
     loop {
         let (socket, _) = listener.accept().await?;
         let _ = socket.set_nodelay(true);
@@ -30,6 +33,41 @@ fn spawn_expiry_sweeper(db: Db) {
         loop {
             tick.tick().await;
             db.lock().sweep_expired(200);
+        }
+    });
+}
+
+/// Starts a background snapshot whenever a `save` rule's thresholds are met.
+fn spawn_autosaver(db: Db) {
+    if db.persistence().config.save_points.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        // After a failed save, wait before trying again instead of retrying
+        // every tick.
+        const RETRY_DELAY: Duration = Duration::from_secs(5);
+        let mut last_attempt: Option<Instant> = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let p = db.persistence();
+            let failed_recently = !p.last_bgsave_ok.load(Ordering::Relaxed)
+                && last_attempt.is_some_and(|t| t.elapsed() < RETRY_DELAY);
+            if failed_recently
+                || p.bgsave_in_progress.load(Ordering::Acquire)
+                || !p.should_autosave()
+            {
+                continue;
+            }
+            eprintln!(
+                "{} changes since last save. Saving...",
+                p.dirty.load(Ordering::Relaxed)
+            );
+            last_attempt = Some(Instant::now());
+            let store = db.lock();
+            if let Err(msg) = persist::bgsave(&store, p) {
+                eprintln!("Could not start background save: {msg}");
+            }
         }
     });
 }

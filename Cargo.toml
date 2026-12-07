@@ -14,7 +14,7 @@ categories = ["database-implementations"]
 
 [workspace.dependencies]
 nameokv-protocol = { path = "crates/nameokv-protocol", version = "0.1.0" }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal"] }
 
 [profile.release]
 lto = "thin"
