@@ -2,7 +2,10 @@ use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
 
-use super::{Args, lookup, not_integer, parse_i64, syntax_error, wrong_args, wrong_type};
+use super::{
+    Args, fmt_f64, lookup, not_float, not_integer, parse_f64, parse_i64, syntax_error, wrong_args,
+    wrong_type,
+};
 use crate::clock::{deadline_in, instant_from_unix};
 use crate::db::{Entry, Store, Value};
 
@@ -150,4 +153,172 @@ pub(super) fn set(s: &mut Store, a: &Args) -> Frame {
         Entry::with_expiry(Value::Str(value.clone()), expiry),
     );
     if get_old { old_reply() } else { Frame::ok() }
+}
+
+/// Largest string `SETRANGE` may produce, as in the reference server.
+const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
+
+/// `GETSET key value`: `SET key value GET` under its old name.
+pub(super) fn getset(s: &mut Store, a: &Args) -> Frame {
+    set(
+        s,
+        &[a[0].clone(), a[1].clone(), a[2].clone(), b"GET".to_vec()],
+    )
+}
+
+pub(super) fn getdel(s: &mut Store, a: &Args) -> Frame {
+    match tri!(lookup(s, &a[1], Value::as_str_mut)) {
+        Some(v) => {
+            let v = std::mem::take(v);
+            s.remove(&a[1]);
+            Frame::Bulk(v)
+        }
+        None => Frame::Null,
+    }
+}
+
+/// `GETEX key [EX s|PX ms|EXAT ts|PXAT ts-ms|PERSIST]`
+pub(super) fn getex(s: &mut Store, a: &Args) -> Frame {
+    // None: leave the TTL alone; Some(None): PERSIST; Some(Some(t)): set.
+    let change: Option<Option<Instant>> = match a.len() {
+        2 => None,
+        3 if a[2].eq_ignore_ascii_case(b"PERSIST") => Some(None),
+        4 => {
+            let opt = a[2].to_ascii_uppercase();
+            let Some(n) = parse_i64(&a[3]) else {
+                return not_integer();
+            };
+            if n <= 0 {
+                return Frame::error("ERR invalid expire time in 'getex' command");
+            }
+            let n = n as u64;
+            Some(Some(match opt.as_slice() {
+                b"EX" => deadline_in(Duration::from_secs(n)),
+                b"PX" => deadline_in(Duration::from_millis(n)),
+                b"EXAT" => instant_from_unix(Duration::from_secs(n)),
+                b"PXAT" => instant_from_unix(Duration::from_millis(n)),
+                _ => return syntax_error(),
+            }))
+        }
+        _ => return syntax_error(),
+    };
+    let Some(v) = tri!(lookup(s, &a[1], Value::as_str_mut)) else {
+        return Frame::Null;
+    };
+    let v = v.clone();
+    match change {
+        Some(Some(at)) if at <= Instant::now() => {
+            s.remove(&a[1]);
+        }
+        Some(at) => {
+            s.set_expiry(&a[1], at);
+        }
+        None => {}
+    }
+    Frame::Bulk(v)
+}
+
+pub(super) fn setnx(s: &mut Store, a: &Args) -> Frame {
+    if s.contains(&a[1]) {
+        return Frame::Integer(0);
+    }
+    s.set(a[1].clone(), Entry::new(Value::Str(a[2].clone())));
+    Frame::Integer(1)
+}
+
+/// `SETEX key seconds value` / `PSETEX key ms value`.
+pub(super) fn setex(s: &mut Store, a: &Args, unit_ms: u64) -> Frame {
+    let Some(n) = parse_i64(&a[2]) else {
+        return not_integer();
+    };
+    if n <= 0 {
+        let name = String::from_utf8_lossy(&a[0]).to_lowercase();
+        return Frame::error(format!("ERR invalid expire time in '{name}' command"));
+    }
+    let Some(ms) = (n as u64).checked_mul(unit_ms) else {
+        return Frame::error("ERR invalid expire time");
+    };
+    let at = deadline_in(Duration::from_millis(ms));
+    s.set(
+        a[1].clone(),
+        Entry::with_expiry(Value::Str(a[3].clone()), Some(at)),
+    );
+    Frame::ok()
+}
+
+pub(super) fn msetnx(s: &mut Store, a: &Args) -> Frame {
+    if a.len() % 2 == 0 {
+        return wrong_args(&a[0]);
+    }
+    if a[1..].chunks_exact(2).any(|pair| s.contains(&pair[0])) {
+        return Frame::Integer(0);
+    }
+    for pair in a[1..].chunks_exact(2) {
+        s.set(pair[0].clone(), Entry::new(Value::Str(pair[1].clone())));
+    }
+    Frame::Integer(1)
+}
+
+pub(super) fn setrange(s: &mut Store, a: &Args) -> Frame {
+    let offset = match parse_i64(&a[2]) {
+        Some(n) if n >= 0 => n as usize,
+        _ => return Frame::error("ERR offset is out of range"),
+    };
+    let value = &a[3];
+    let current_len = tri!(lookup(s, &a[1], Value::as_str_mut)).map_or(0, |v| v.len());
+    if value.is_empty() {
+        return Frame::Integer(current_len as i64);
+    }
+    if offset.saturating_add(value.len()) > MAX_STRING_LEN {
+        return Frame::error("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
+    }
+    if current_len == 0 && s.get(&a[1]).is_none() {
+        s.set(a[1].clone(), Entry::new(Value::Str(Vec::new())));
+    }
+    let bytes = s
+        .get(&a[1])
+        .and_then(|e| e.value.as_str_mut())
+        .expect("string just looked up or created");
+    let end = offset + value.len();
+    if bytes.len() < end {
+        bytes.resize(end, 0);
+    }
+    bytes[offset..end].copy_from_slice(value);
+    Frame::Integer(bytes.len() as i64)
+}
+
+pub(super) fn getrange(s: &mut Store, a: &Args) -> Frame {
+    let (Some(start), Some(end)) = (parse_i64(&a[2]), parse_i64(&a[3])) else {
+        return not_integer();
+    };
+    let Some(v) = tri!(lookup(s, &a[1], Value::as_str_mut)) else {
+        return Frame::Bulk(Vec::new());
+    };
+    match super::index_range(start, end, v.len()) {
+        Some((from, to)) => Frame::Bulk(v[from..=to].to_vec()),
+        None => Frame::Bulk(Vec::new()),
+    }
+}
+
+pub(super) fn incrbyfloat(s: &mut Store, a: &Args) -> Frame {
+    let Some(delta) = parse_f64(&a[2]) else {
+        return not_float();
+    };
+    let current = match tri!(lookup(s, &a[1], Value::as_str_mut)) {
+        Some(bytes) => match parse_f64(bytes) {
+            Some(n) => n,
+            None => return not_float(),
+        },
+        None => 0.0,
+    };
+    let next = current + delta;
+    if !next.is_finite() {
+        return Frame::error("ERR increment would produce NaN or Infinity");
+    }
+    let new_value = fmt_f64(next);
+    match s.get(&a[1]).and_then(|e| e.value.as_str_mut()) {
+        Some(bytes) => *bytes = new_value.clone(),
+        None => s.set(a[1].clone(), Entry::new(Value::Str(new_value.clone()))),
+    }
+    Frame::Bulk(new_value)
 }

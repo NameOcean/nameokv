@@ -4,7 +4,7 @@ use nameokv_protocol::Frame;
 
 use super::{
     Args, fmt_f64, lookup, lookup_or_create, not_float, not_integer, parse_f64, parse_i64,
-    wrong_args,
+    syntax_error, wrong_args,
 };
 use crate::db::{Store, Value};
 
@@ -35,6 +35,59 @@ pub(super) fn hsetnx(s: &mut Store, a: &Args) -> Frame {
         return Frame::Integer(0);
     }
     h.insert(a[2].clone(), a[3].clone());
+    Frame::Integer(1)
+}
+
+/// `HSETEX key [FNX|FXX] [KEEPTTL|PERSIST] FIELDS n field value ...`.
+///
+/// Fields don't carry their own expiry here, so the field-TTL options
+/// (`EX`, `PX`, `EXAT`, `PXAT`) are refused; the forms that don't set one are
+/// what newer servers write to their AOF for `HINCRBYFLOAT`.
+pub(super) fn hsetex(s: &mut Store, a: &Args) -> Frame {
+    let (mut fnx, mut fxx, mut i) = (false, false, 2);
+    let pairs = loop {
+        let Some(opt) = a.get(i) else {
+            return syntax_error();
+        };
+        match opt.to_ascii_uppercase().as_slice() {
+            b"FNX" => fnx = true,
+            b"FXX" => fxx = true,
+            b"KEEPTTL" | b"PERSIST" => {}
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                return Frame::error("ERR hash field expiration is not supported");
+            }
+            b"FIELDS" => {
+                let n = match a.get(i + 1).and_then(|n| parse_i64(n)) {
+                    Some(n) if n > 0 => n as usize,
+                    _ => return Frame::error("ERR invalid number of fields"),
+                };
+                let rest = &a[i + 2..];
+                if rest.len() != n * 2 {
+                    return wrong_args(&a[0]);
+                }
+                break rest;
+            }
+            _ => return syntax_error(),
+        }
+        i += 1;
+    };
+    if fnx && fxx {
+        return syntax_error();
+    }
+    if fnx || fxx {
+        let existing = tri!(lookup(s, &a[1], Value::as_hash_mut));
+        let ok = pairs.chunks_exact(2).all(|p| {
+            let present = existing.as_ref().is_some_and(|h| h.contains_key(&p[0]));
+            present == fxx
+        });
+        if !ok {
+            return Frame::Integer(0);
+        }
+    }
+    let h = tri!(lookup_or_create(s, &a[1], Value::as_hash_mut, new_hash));
+    for p in pairs.chunks_exact(2) {
+        h.insert(p[0].clone(), p[1].clone());
+    }
     Frame::Integer(1)
 }
 

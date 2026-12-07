@@ -257,6 +257,12 @@ fn type_name(kind: u8) -> String {
 
 /// Parses a whole RDB file.
 pub fn read(buf: &[u8]) -> Result<(Store, LoadStats), RdbError> {
+    read_prefix(buf).map(|(store, stats, _)| (store, stats))
+}
+
+/// Parses an RDB image at the start of `buf` and also returns how many
+/// bytes it used (an AOF file may continue with commands after it).
+pub fn read_prefix(buf: &[u8]) -> Result<(Store, LoadStats, usize), RdbError> {
     let mut r = Reader { buf, pos: 0 };
     if r.take(5)? != b"REDIS" {
         return Err(RdbError::BadMagic);
@@ -336,5 +342,5 @@ pub fn read(buf: &[u8]) -> Result<(Store, LoadStats), RdbError> {
             return Err(RdbError::BadChecksum { expected, actual });
         }
     }
-    Ok((store, stats))
+    Ok((store, stats, r.pos))
 }

@@ -18,7 +18,7 @@ use std::path::Path;
 
 use crate::db::Store;
 
-pub use decode::{LoadStats, read};
+pub use decode::{LoadStats, read, read_prefix};
 pub use encode::write;
 
 /// Version written into new files (`REDIS0011`).
@@ -109,7 +109,10 @@ pub fn save_to_path(store: &Store, path: &Path) -> io::Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let tmp = dir.join(format!("temp-{}.rdb", std::process::id()));
+    // Unique per call: an RDB save and an AOF rewrite may run at once.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("temp-{}-{n}.rdb", std::process::id()));
     let result = (|| {
         let file = File::create(&tmp)?;
         let mut out = BufWriter::new(file);

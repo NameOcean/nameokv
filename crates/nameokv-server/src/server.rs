@@ -10,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::cmd::{self, Outcome};
+use crate::config::Fsync;
 use crate::db::Db;
 use crate::persist;
 use crate::pubsub::{Client, Push, QUEUE_LIMIT_BYTES};
@@ -43,7 +44,8 @@ fn spawn_expiry_sweeper(db: Db) {
 
 /// Starts a background snapshot whenever a `save` rule's thresholds are met.
 fn spawn_autosaver(db: Db) {
-    if db.persistence().config.save_points.is_empty() {
+    let p = db.persistence();
+    if p.config.save_points.is_empty() && p.aof().is_none() {
         return;
     }
     tokio::spawn(async move {
@@ -55,6 +57,22 @@ fn spawn_autosaver(db: Db) {
         loop {
             tick.tick().await;
             let p = db.persistence();
+            if let Some(aof) = p.aof() {
+                if !aof.rewrite_in_progress.load(Ordering::Acquire) && aof.should_auto_rewrite() {
+                    let (base, incr) = aof.sizes();
+                    eprintln!(
+                        "Starting automatic AOF rewrite (incr {} MB, base {} MB)",
+                        incr >> 20,
+                        base >> 20
+                    );
+                    if let Err(msg) = aof.start_rewrite(&db.lock()) {
+                        eprintln!("Could not start AOF rewrite: {msg}");
+                    }
+                }
+            }
+            if p.config.save_points.is_empty() {
+                continue;
+            }
             let failed_recently = !p.last_bgsave_ok.load(Ordering::Relaxed)
                 && last_attempt.is_some_and(|t| t.elapsed() < RETRY_DELAY);
             if failed_recently
@@ -130,6 +148,19 @@ async fn handle_connection(socket: TcpStream, db: Db) -> io::Result<()> {
                     return Ok(());
                 }
                 let close = run_commands(&mut input, &mut output, &db, &mut client);
+                // Writes must reach the AOF before they are acknowledged. If
+                // the log can't be written, the replies are still sent: the
+                // writes were applied, and further writes are refused (MISCONF)
+                // until the log works again.
+                if let Some(aof) = db.persistence().aof() {
+                    if aof.fsync_policy() == Fsync::Always {
+                        // Waits for a disk flush; keep it off the reactor.
+                        let aof = Arc::clone(aof);
+                        let _ = tokio::task::spawn_blocking(move || aof.flush()).await;
+                    } else {
+                        let _ = aof.flush();
+                    }
+                }
                 if !output.is_empty() {
                     if !write_unless_killed(&mut writer, &output, &kill).await? {
                         log_slow_subscriber(client.id);

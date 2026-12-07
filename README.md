@@ -30,6 +30,10 @@ Options:
 | `--dir <path>` | `.` | where the snapshot lives |
 | `--dbfilename <name>` | `dump.rdb` | snapshot file name |
 | `--save "<sec> <writes> ..."` | `3600 1 300 100 60 10000` | auto-snapshot rules; `""` disables |
+| `--appendonly yes\|no` | `no` | log every write to an append-only file |
+| `--appendfsync always\|everysec\|no` | `everysec` | when the log is fsynced |
+| `--appenddirname <name>` | `appendonlydir` | AOF directory inside `--dir` |
+| `--appendfilename <name>` | `appendonly.aof` | AOF file name prefix |
 
 ## Persistence (RDB snapshots)
 
@@ -46,6 +50,21 @@ Verified against Redis 8.6: a dump with every type and encoding round-trips both
 - A snapshot that can't be read stops startup instead of being silently overwritten.
 - Not supported yet: streams, module data, functions, hash field TTLs, and databases other than 0 (those keys are skipped with a warning).
 
+## Persistence (AOF)
+
+With `--appendonly yes`, every write is logged before its reply is sent. NameoKV uses the **multi-part AOF layout of Redis/Valkey 7+**: a directory holding a base snapshot, incremental command logs and a manifest naming them. An `appendonlydir` from either server loads in NameoKV, and NameoKV's loads in them.
+
+Verified against Redis 8.6: an AOF written by Redis (with an RDB or AOF-format base) loads in NameoKV with identical contents, and the reverse.
+
+- `appendfsync always` fsyncs before replying. Concurrent writers share one fsync (group commit). `everysec` fsyncs once a second from a background thread. `no` leaves flushing to the OS.
+- The log is replayable at any time: relative expiries are logged as absolute times (`SET … PXAT`, `PEXPIREAT`), `SPOP` is logged as the `SREM` it performed, and float increments as the value they produced.
+- `BGREWRITEAOF` (or automatically when the log reaches 64 MB and doubles the base) starts a new log file, writes a fresh base snapshot in the background, then swaps the manifest and deletes the old files. The manifest is replaced atomically, so a crash at any point loses nothing.
+- After a crash mid-write, the incomplete last command is cut off with a warning. Corruption anywhere else stops startup.
+- If the log can't be written, write commands are refused (`MISCONF`) until it recovers, so nothing is acknowledged that isn't logged.
+- With AOF enabled it takes precedence over `dump.rdb` at startup. Turning AOF on for existing data creates the log from the loaded snapshot.
+
+Tested by killing the server with `kill -9` while 50 clients write: every acknowledged write survives, with `always` and with `everysec`. Rewrites under load lose nothing either.
+
 ## Pub/Sub
 
 Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed), and cleanup when a client disconnects.
@@ -58,15 +77,15 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 
 | Group | Commands |
 |---|---|
-| Strings | `GET` `SET` (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL) `MGET` `MSET` `APPEND` `STRLEN` `INCR` `DECR` `INCRBY` `DECRBY` |
-| Hashes | `HSET` `HMSET` `HSETNX` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` |
+| Strings | `GET` `SET` (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL) `MGET` `MSET` `MSETNX` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `APPEND` `STRLEN` `SETRANGE` `GETRANGE` `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
+| Hashes | `HSET` `HMSET` `HSETNX` `HSETEX` (no field TTLs) `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` |
 | Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` |
 | Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` |
-| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `EXPIRE` `PEXPIRE` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
+| Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `RENAME` `RENAMENX` `COPY` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Connection | `PING` `ECHO` `SELECT 0` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
-| Persistence | `SAVE` `BGSAVE` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
+| Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `COMMAND` (stub) `CONFIG GET` |
 
 Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
@@ -79,7 +98,7 @@ Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`
 - [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
 - [x] Pub/Sub
 - [x] RDB snapshots (Redis/Valkey compatible)
-- [ ] AOF persistence
+- [x] AOF persistence (Redis/Valkey 7+ multi-part format)
 - [ ] RESP3
 - [ ] Thread-per-core sharded keyspace
 - [ ] Replication

@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
 
-use nameokv_server::config::{DEFAULT_SAVE, parse_save_points};
+use nameokv_server::config::{DEFAULT_SAVE, Fsync, parse_save_points, validate_file_name};
 use nameokv_server::{Config, Db, VERSION, persist, serve};
 use tokio::net::TcpListener;
 
@@ -15,6 +14,10 @@ Usage: nameokv-server [options]
   --dbfilename <name>   snapshot file name (default dump.rdb)
   --save \"<s> <n> ...\"  snapshot after <s> seconds if at least <n> writes
                         (default \"3600 1 300 100 60 10000\"; \"\" disables)
+  --appendonly yes|no   log every write to an append-only file (default no)
+  --appendfsync <when>  always | everysec | no (default everysec)
+  --appenddirname <d>   AOF directory inside --dir (default appendonlydir)
+  --appendfilename <n>  AOF base file name (default appendonly.aof)
   --version             print version
   --help                print this help";
 
@@ -32,6 +35,16 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--dir" => cfg.dir = PathBuf::from(value("--dir")?),
             "--dbfilename" => cfg.dbfilename = value("--dbfilename")?,
             "--save" => cfg.save_points = parse_save_points(&value("--save")?)?,
+            "--appendonly" => {
+                cfg.appendonly = match value("--appendonly")?.to_ascii_lowercase().as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    other => return Err(format!("--appendonly must be yes or no, not {other}")),
+                }
+            }
+            "--appendfsync" => cfg.appendfsync = Fsync::parse(&value("--appendfsync")?)?,
+            "--appenddirname" => cfg.appenddirname = value("--appenddirname")?,
+            "--appendfilename" => cfg.appendfilename = value("--appendfilename")?,
             "--version" | "-v" => {
                 println!("nameokv-server {VERSION}");
                 return Ok(None);
@@ -43,6 +56,8 @@ fn parse_args() -> Result<Option<Config>, String> {
             other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
         }
     }
+    validate_file_name("--appenddirname", &cfg.appenddirname)?;
+    validate_file_name("--appendfilename", &cfg.appendfilename)?;
     if !cfg.dir.is_dir() {
         return Err(format!("--dir {} is not a directory", cfg.dir.display()));
     }
@@ -102,37 +117,29 @@ async fn main() -> ExitCode {
     let rdb_path = cfg.rdb_path();
     let db = Db::with_config(cfg);
 
-    // Refuse to start on a snapshot we can't read rather than silently
-    // starting empty and overwriting it on the next save.
-    let start = Instant::now();
+    // Refuse to start on data we can't read rather than silently starting
+    // empty and overwriting it later.
     match persist::load_on_startup(&db) {
-        Ok(None) => {}
-        Ok(Some(stats)) => {
-            eprintln!(
-                "DB loaded from {} (RDB v{}): {} keys in {} ms",
-                rdb_path.display(),
-                stats.version,
-                stats.keys,
-                start.elapsed().as_millis()
-            );
-            if stats.expired > 0 {
-                eprintln!("  skipped {} already-expired keys", stats.expired);
-            }
-            if stats.other_db > 0 {
-                eprintln!(
-                    "  WARNING: skipped {} keys from databases other than 0 (not supported yet)",
-                    stats.other_db
-                );
+        Ok(report) => {
+            for line in report.lines {
+                eprintln!("{line}");
             }
         }
         Err(err) => {
-            eprintln!("could not load snapshot: {err}");
+            eprintln!("could not load data: {err}");
             return ExitCode::FAILURE;
         }
     }
 
     eprintln!("NameoKV {VERSION} by NameOcean, listening on {addr}");
     eprintln!("snapshots: {} (save {save})", rdb_path.display());
+    if let Some(aof) = db.persistence().aof() {
+        eprintln!(
+            "append only file: {} (appendfsync {})",
+            db.persistence().config.aof_dir().display(),
+            aof.fsync_policy().as_str()
+        );
+    }
 
     tokio::select! {
         result = serve(listener, db.clone()) => match result {
@@ -144,6 +151,9 @@ async fn main() -> ExitCode {
         },
         () = shutdown_signal() => {
             let p = db.persistence();
+            if let Err(err) = p.sync_aof() {
+                eprintln!("could not flush the AOF: {err}");
+            }
             if p.config.save_points.is_empty() {
                 eprintln!("shutting down (snapshots disabled, nothing saved)");
                 return ExitCode::SUCCESS;

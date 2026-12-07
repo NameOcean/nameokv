@@ -1,0 +1,145 @@
+//! Rebuilding the keyspace from an AOF directory.
+
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+
+use nameokv_protocol::{Frame, parse};
+
+use super::{Manifest, manifest_path};
+use crate::cmd::{self, Outcome};
+use crate::db::{Db, Store};
+use crate::pubsub::Client;
+use crate::rdb;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LoadReport {
+    pub keys: usize,
+    /// Commands replayed from the incremental files (and AOF-format base).
+    pub commands: usize,
+    /// Set when the last file ended in the middle of a command (a crash
+    /// during a write); the file was cut back to the last complete command.
+    pub truncated: Option<(String, u64)>,
+}
+
+/// Loads the AOF in `dir`. Returns `Ok(None)` if there is no manifest.
+pub fn load(dir: &Path, basename: &str) -> Result<Option<(Store, LoadReport)>, String> {
+    let mpath = manifest_path(dir, basename);
+    if !mpath.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;
+    let manifest = Manifest::parse(&text)?;
+    let db = Db::new();
+    let mut report = LoadReport::default();
+
+    if let Some(base) = &manifest.base {
+        let path = dir.join(&base.name);
+        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // A base is an RDB file, or AOF commands optionally preceded by an
+        // RDB image (the "RDB preamble").
+        let rest = if bytes.starts_with(b"REDIS") {
+            let (store, _, used) =
+                rdb::read_prefix(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            *db.lock() = store;
+            &bytes[used..]
+        } else {
+            &bytes[..]
+        };
+        let last = manifest.incrs.is_empty();
+        replay(&db, rest, &base.name, last, &mut report)?;
+        if let Some((_, valid)) = &report.truncated {
+            let preamble = (bytes.len() - rest.len()) as u64;
+            truncate(&path, preamble + valid)?;
+        }
+    }
+
+    for (i, incr) in manifest.incrs.iter().enumerate() {
+        let path = dir.join(&incr.name);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            // The newest incr may not have been created yet if we crashed
+            // right after writing the manifest.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && i + 1 == manifest.incrs.len() => {
+                Vec::new()
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let last = i + 1 == manifest.incrs.len();
+        replay(&db, &bytes, &incr.name, last, &mut report)?;
+        if last {
+            if let Some((_, valid)) = &report.truncated {
+                truncate(&path, *valid)?;
+            }
+        }
+    }
+
+    let store = std::mem::take(&mut *db.lock());
+    report.keys = store.len();
+    Ok(Some((store, report)))
+}
+
+fn truncate(path: &Path, len: u64) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_len(len))
+        .map_err(|e| format!("could not truncate {}: {e}", path.display()))
+}
+
+/// Executes the commands in `buf` against `db`. A partial command at the
+/// very end is tolerated only in the last file of the log.
+fn replay(
+    db: &Db,
+    buf: &[u8],
+    name: &str,
+    last_file: bool,
+    report: &mut LoadReport,
+) -> Result<(), String> {
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut pos = 0;
+    while pos < buf.len() {
+        let at = |pos: usize| format!("{name} at byte {pos}");
+        let parsed = match buf[pos] {
+            b'*' => parse(&buf[pos..]),
+            // Annotations such as "#TS:1700000000", one per line.
+            b'#' => match buf[pos..].iter().position(|&b| b == b'\n') {
+                Some(nl) => {
+                    pos += nl + 1;
+                    continue;
+                }
+                None => Ok(None), // cut off mid-annotation
+            },
+            _ => return Err(format!("{}: expected a command", at(pos))),
+        };
+        match parsed {
+            Ok(Some((frame, used))) => {
+                let start = pos;
+                pos += used;
+                let is_txn_marker = matches!(&frame, Frame::Array(items)
+                    if matches!(items.first(), Some(Frame::Bulk(n))
+                        if n.eq_ignore_ascii_case(b"MULTI") || n.eq_ignore_ascii_case(b"EXEC")));
+                if is_txn_marker {
+                    continue; // replayed as plain commands
+                }
+                if let Outcome::Reply(Frame::Error(e)) = cmd::execute(frame, db, &mut client) {
+                    if e.starts_with("ERR unknown command") {
+                        return Err(format!("{}: unsupported command: {e}", at(start)));
+                    }
+                }
+                report.commands += 1;
+            }
+            Ok(None) if last_file => {
+                eprintln!(
+                    "WARNING: {name} ends with an incomplete command (crash during a write?); \
+                     discarding the last {} bytes",
+                    buf.len() - pos
+                );
+                report.truncated = Some((name.to_string(), pos as u64));
+                return Ok(());
+            }
+            Ok(None) => return Err(format!("{}: incomplete command", at(pos))),
+            Err(e) => return Err(format!("{}: {e}", at(pos))),
+        }
+    }
+    Ok(())
+}

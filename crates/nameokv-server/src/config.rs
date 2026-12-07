@@ -18,6 +18,57 @@ pub struct Config {
     pub dbfilename: String,
     /// Automatic snapshot rules; empty disables automatic snapshots.
     pub save_points: Vec<SavePoint>,
+    /// Log every write to an append-only file.
+    pub appendonly: bool,
+    pub appendfsync: Fsync,
+    /// Directory (inside `dir`) holding the AOF files and manifest.
+    pub appenddirname: String,
+    /// Base name of the AOF files.
+    pub appendfilename: String,
+}
+
+/// When the append-only file is flushed to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fsync {
+    /// After every write batch, before replying. Safest, slowest.
+    Always,
+    /// Once per second in the background. At most ~1s of writes lost on a
+    /// power failure; nothing lost if only the process crashes.
+    EverySec,
+    /// Leave it to the operating system.
+    No,
+}
+
+impl Fsync {
+    pub fn parse(s: &str) -> Result<Fsync, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "always" => Ok(Fsync::Always),
+            "everysec" => Ok(Fsync::EverySec),
+            "no" => Ok(Fsync::No),
+            _ => Err(format!(
+                "invalid appendfsync value: {s} (always|everysec|no)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Fsync::Always => "always",
+            Fsync::EverySec => "everysec",
+            Fsync::No => "no",
+        }
+    }
+}
+
+/// AOF file names end up in the manifest, which is whitespace-separated.
+pub fn validate_file_name(kind: &str, name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains(['/', '\\', '"', '\''])
+        || name.chars().any(char::is_whitespace)
+    {
+        return Err(format!("invalid {kind}: {name:?}"));
+    }
+    Ok(())
 }
 
 /// Same defaults as the reference implementation: `3600 1 300 100 60 10000`.
@@ -31,6 +82,10 @@ impl Default for Config {
             dir: PathBuf::from("."),
             dbfilename: "dump.rdb".into(),
             save_points: parse_save_points(DEFAULT_SAVE).expect("valid default"),
+            appendonly: false,
+            appendfsync: Fsync::EverySec,
+            appenddirname: "appendonlydir".into(),
+            appendfilename: "appendonly.aof".into(),
         }
     }
 }
@@ -43,6 +98,10 @@ impl Config {
             save_points: Vec::new(),
             ..Config::default()
         }
+    }
+
+    pub fn aof_dir(&self) -> PathBuf {
+        self.dir.join(&self.appenddirname)
     }
 
     pub fn rdb_path(&self) -> PathBuf {

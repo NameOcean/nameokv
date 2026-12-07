@@ -48,7 +48,7 @@ const ANY: usize = usize::MAX;
 
 pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     let args = match into_args(frame) {
-        Ok(args) => args,
+        Ok(args) => normalize_relative_expiry(args),
         Err(reply) => return Outcome::Reply(reply),
     };
     let Some(name) = args.first() else {
@@ -82,6 +82,12 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     }
 
     let p = db.persistence();
+    let is_write = WRITE_COMMANDS.contains(&name.as_slice());
+    if is_write && p.aof().is_some_and(|aof| aof.is_write_failing()) {
+        return Outcome::Reply(Frame::error(
+            "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
+        ));
+    }
     let mut store = db.lock();
     let s = &mut *store;
     #[rustfmt::skip]
@@ -102,6 +108,7 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"BGSAVE" => arity(a, 1, 2, |_| persistence::bgsave(s, p)),
         b"LASTSAVE" => arity(a, 1, 1, |_| persistence::lastsave(p)),
         b"SHUTDOWN" => arity(a, 1, 2, |a| persistence::shutdown(s, p, a)),
+        b"BGREWRITEAOF" => arity(a, 1, 1, |_| persistence::bgrewriteaof(s, p)),
 
         // strings
         b"GET" => arity(a, 2, 2, |a| string::get(s, a)),
@@ -114,6 +121,16 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"DECR" => arity(a, 2, 2, |a| string::incr_by(s, &a[1], -1)),
         b"INCRBY" => arity(a, 3, 3, |a| string::incrby(s, a, false)),
         b"DECRBY" => arity(a, 3, 3, |a| string::incrby(s, a, true)),
+        b"INCRBYFLOAT" => arity(a, 3, 3, |a| string::incrbyfloat(s, a)),
+        b"GETSET" => arity(a, 3, 3, |a| string::getset(s, a)),
+        b"GETDEL" => arity(a, 2, 2, |a| string::getdel(s, a)),
+        b"GETEX" => arity(a, 2, 4, |a| string::getex(s, a)),
+        b"SETNX" => arity(a, 3, 3, |a| string::setnx(s, a)),
+        b"SETEX" => arity(a, 4, 4, |a| string::setex(s, a, 1000)),
+        b"PSETEX" => arity(a, 4, 4, |a| string::setex(s, a, 1)),
+        b"MSETNX" => arity(a, 3, ANY, |a| string::msetnx(s, a)),
+        b"SETRANGE" => arity(a, 4, 4, |a| string::setrange(s, a)),
+        b"GETRANGE" | b"SUBSTR" => arity(a, 4, 4, |a| string::getrange(s, a)),
 
         // keys
         b"DEL" | b"UNLINK" => arity(a, 2, ANY, |a| keys::del(s, a)),
@@ -122,14 +139,22 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"KEYS" => arity(a, 2, 2, |a| keys::keys(s, a)),
         b"EXPIRE" => arity(a, 3, 3, |a| keys::expire(s, a, 1000)),
         b"PEXPIRE" => arity(a, 3, 3, |a| keys::expire(s, a, 1)),
+        b"EXPIREAT" => arity(a, 3, 3, |a| keys::expire_at(s, a, 1000)),
+        b"PEXPIREAT" => arity(a, 3, 3, |a| keys::expire_at(s, a, 1)),
+        b"EXPIRETIME" => arity(a, 2, 2, |a| keys::expire_time(s, a, 1000)),
+        b"PEXPIRETIME" => arity(a, 2, 2, |a| keys::expire_time(s, a, 1)),
         b"TTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1000)),
         b"PTTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1)),
         b"PERSIST" => arity(a, 2, 2, |a| keys::persist(s, a)),
+        b"RENAME" => arity(a, 3, 3, |a| keys::rename(s, a, false)),
+        b"RENAMENX" => arity(a, 3, 3, |a| keys::rename(s, a, true)),
+        b"COPY" => arity(a, 3, ANY, |a| keys::copy(s, a)),
 
         // hashes
         b"HSET" => arity(a, 4, ANY, |a| hash::hset(s, a, false)),
         b"HMSET" => arity(a, 4, ANY, |a| hash::hset(s, a, true)),
         b"HSETNX" => arity(a, 4, 4, |a| hash::hsetnx(s, a)),
+        b"HSETEX" => arity(a, 6, ANY, |a| hash::hsetex(s, a)),
         b"HGET" => arity(a, 3, 3, |a| hash::hget(s, a)),
         b"HMGET" => arity(a, 3, ANY, |a| hash::hmget(s, a)),
         b"HDEL" => arity(a, 3, ANY, |a| hash::hdel(s, a)),
@@ -193,26 +218,146 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"ZREVRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, true, true)),
         b"ZPOPMIN" => arity(a, 2, 3, |a| zset::zpop(s, a, false)),
         b"ZPOPMAX" => arity(a, 2, 3, |a| zset::zpop(s, a, true)),
+        b"ZREMRANGEBYSCORE" => arity(a, 4, 4, |a| zset::zremrangebyscore(s, a)),
+        b"ZREMRANGEBYRANK" => arity(a, 4, 4, |a| zset::zremrangebyrank(s, a)),
 
         _ => unknown_command(a),
     };
-    if !matches!(reply, Frame::Error(_)) && WRITE_COMMANDS.contains(&name.as_slice()) {
+    if is_write && !matches!(reply, Frame::Error(_)) {
         p.record_write();
+        if let Some(aof) = p.aof() {
+            if let Some(entry) = aof_entry(&name, a, &reply) {
+                aof.feed(&entry);
+            }
+        }
     }
     Outcome::Reply(reply)
+}
+
+/// What to log for a successful write. Most commands are logged as given
+/// (relative expiries were already made absolute). `SPOP` is random, so the
+/// members it actually removed are logged as `SREM`; float increments log
+/// their result, so replay doesn't depend on floating-point rounding.
+fn aof_entry(name: &[u8], args: &Args, reply: &Frame) -> Option<Vec<Vec<u8>>> {
+    match (name, reply) {
+        (b"INCRBYFLOAT", Frame::Bulk(v)) => {
+            return Some(vec![
+                b"SET".to_vec(),
+                args[1].clone(),
+                v.clone(),
+                b"KEEPTTL".to_vec(),
+            ]);
+        }
+        (b"HINCRBYFLOAT", Frame::Bulk(v)) => {
+            return Some(vec![
+                b"HSET".to_vec(),
+                args[1].clone(),
+                args[2].clone(),
+                v.clone(),
+            ]);
+        }
+        (b"SPOP", _) => {}
+        _ => return Some(args.to_vec()),
+    }
+    let mut entry = vec![b"SREM".to_vec(), args[1].clone()];
+    match reply {
+        Frame::Bulk(member) => entry.push(member.clone()),
+        Frame::Array(items) => entry.extend(items.iter().filter_map(|f| match f {
+            Frame::Bulk(m) => Some(m.clone()),
+            _ => None,
+        })),
+        _ => {}
+    }
+    (entry.len() > 2).then_some(entry)
+}
+
+/// Rewrites relative expiries into absolute ones before running a command:
+/// `SET .. EX/PX` becomes `SET .. PXAT`, and `EXPIRE`/`PEXPIRE` become
+/// `PEXPIREAT`. The effect is identical, and the logged command replays to
+/// the same deadline no matter when the log is loaded. Arguments that would
+/// make the command fail are left alone so it still fails the same way.
+fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let Some(name) = args.first().map(|n| n.to_ascii_uppercase()) else {
+        return args;
+    };
+    let now_ms = crate::clock::unix_now().as_millis() as i64;
+    let absolute = |raw: &[u8], unit: i64| -> Option<Vec<u8>> {
+        let n = parse_i64(raw)?;
+        let at = n.checked_mul(unit)?.checked_add(now_ms)?;
+        Some(at.to_string().into_bytes())
+    };
+    match name.as_slice() {
+        b"EXPIRE" | b"PEXPIRE" if args.len() == 3 => {
+            let unit = if name == b"EXPIRE" { 1000 } else { 1 };
+            if let Some(at) = absolute(&args[2], unit) {
+                args[0] = b"PEXPIREAT".to_vec();
+                args[2] = at;
+            }
+        }
+        // SETEX/PSETEX key n value  ->  SET key value PXAT abs
+        b"SETEX" | b"PSETEX" if args.len() == 4 => {
+            let unit = if name == b"SETEX" { 1000 } else { 1 };
+            if parse_i64(&args[2]).is_some_and(|n| n > 0) {
+                if let Some(at) = absolute(&args[2], unit) {
+                    let value = args.pop().expect("four args");
+                    let key = args.swap_remove(1);
+                    args = vec![b"SET".to_vec(), key, value, b"PXAT".to_vec(), at];
+                }
+            }
+        }
+        b"GETEX" if args.len() == 4 => {
+            let unit = match args[2].to_ascii_uppercase().as_slice() {
+                b"EX" => 1000,
+                b"PX" => 1,
+                _ => return args,
+            };
+            if parse_i64(&args[3]).is_some_and(|n| n > 0) {
+                if let Some(at) = absolute(&args[3], unit) {
+                    args[2] = b"PXAT".to_vec();
+                    args[3] = at;
+                }
+            }
+        }
+        b"SET" => {
+            let mut i = 3;
+            while i + 1 < args.len() {
+                let opt = args[i].to_ascii_uppercase();
+                let unit = match opt.as_slice() {
+                    b"EX" => 1000,
+                    b"PX" => 1,
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                // Non-positive values are an error for SET; keep them so.
+                if parse_i64(&args[i + 1]).is_some_and(|n| n > 0) {
+                    if let Some(at) = absolute(&args[i + 1], unit) {
+                        args[i] = b"PXAT".to_vec();
+                        args[i + 1] = at;
+                    }
+                }
+                i += 2;
+            }
+        }
+        _ => {}
+    }
+    args
 }
 
 /// Commands that may change the keyspace; each successful call counts
 /// toward the automatic snapshot thresholds.
 #[rustfmt::skip]
 const WRITE_COMMANDS: &[&[u8]] = &[
-    b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY",
-    b"DEL", b"UNLINK", b"EXPIRE", b"PEXPIRE", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
-    b"HSET", b"HMSET", b"HSETNX", b"HDEL", b"HINCRBY", b"HINCRBYFLOAT",
+    b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY", b"INCRBYFLOAT",
+    b"GETSET", b"GETDEL", b"GETEX", b"SETNX", b"SETEX", b"PSETEX", b"MSETNX", b"SETRANGE",
+    b"DEL", b"UNLINK", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
+    b"RENAME", b"RENAMENX", b"COPY",
+    b"HSET", b"HMSET", b"HSETNX", b"HSETEX", b"HDEL", b"HINCRBY", b"HINCRBYFLOAT",
     b"LPUSH", b"RPUSH", b"LPUSHX", b"RPUSHX", b"LPOP", b"RPOP", b"LSET", b"LTRIM",
     b"LREM", b"LINSERT", b"LMOVE", b"RPOPLPUSH",
     b"SADD", b"SREM", b"SPOP", b"SMOVE", b"SINTERSTORE", b"SUNIONSTORE", b"SDIFFSTORE",
-    b"ZADD", b"ZINCRBY", b"ZREM", b"ZPOPMIN", b"ZPOPMAX",
+    b"ZADD", b"ZINCRBY", b"ZREM", b"ZPOPMIN", b"ZPOPMAX", b"ZREMRANGEBYSCORE", b"ZREMRANGEBYRANK",
 ];
 
 fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {

@@ -115,6 +115,15 @@ pub struct Store {
     expiries: BTreeSet<(Instant, Vec<u8>)>,
 }
 
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("keys", &self.map.len())
+            .field("expiring", &self.expiries.len())
+            .finish()
+    }
+}
+
 impl Store {
     /// Returns the live entry for `key`, deleting it first if it has expired.
     pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
@@ -166,6 +175,16 @@ impl Store {
             self.expiries.remove(&(at, key.to_vec()));
         }
         !entry.is_expired(Instant::now())
+    }
+
+    /// Removes and returns the live entry for `key`, TTL included.
+    pub fn take(&mut self, key: &[u8]) -> Option<Entry> {
+        self.get(key)?;
+        let entry = self.map.remove(key)?;
+        if let Some(at) = entry.expires_at {
+            self.expiries.remove(&(at, key.to_vec()));
+        }
+        Some(entry)
     }
 
     /// Deletes `key` if it holds a collection that has become empty.

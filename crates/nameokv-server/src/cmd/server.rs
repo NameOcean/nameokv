@@ -67,8 +67,14 @@ pub(super) fn command(a: &Args) -> Frame {
 pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
     match a[1].to_ascii_uppercase().as_slice() {
         b"GET" => {
-            let values: [(&str, String); 7] = [
-                ("appendonly", "no".into()),
+            let values: [(&str, String); 10] = [
+                ("appenddirname", cfg.appenddirname.clone()),
+                ("appendfilename", cfg.appendfilename.clone()),
+                ("appendfsync", cfg.appendfsync.as_str().into()),
+                (
+                    "appendonly",
+                    if cfg.appendonly { "yes" } else { "no" }.into(),
+                ),
                 ("bind", cfg.bind.clone()),
                 ("databases", "1".into()),
                 ("dbfilename", cfg.dbfilename.clone()),
@@ -96,7 +102,13 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
     }
 }
 
+fn ok_err(ok: bool) -> &'static str {
+    if ok { "ok" } else { "err" }
+}
+
 pub(super) fn info(s: &Store, p: &Persistence) -> Frame {
+    let aof = p.aof();
+    let (base, incr) = aof.map_or((0, 0), |a| a.sizes());
     let text = format!(
         "# Server\r\n\
          nameokv_version:{VERSION}\r\n\
@@ -109,18 +121,25 @@ pub(super) fn info(s: &Store, p: &Persistence) -> Frame {
          rdb_bgsave_in_progress:{}\r\n\
          rdb_last_save_time:{}\r\n\
          rdb_last_bgsave_status:{}\r\n\
-         aof_enabled:0\r\n\
+         aof_enabled:{}\r\n\
+         aof_rewrite_in_progress:{}\r\n\
+         aof_last_bgrewrite_status:{}\r\n\
+         aof_last_write_status:{}\r\n\
+         aof_base_size:{}\r\n\
+         aof_current_size:{}\r\n\
          \r\n\
          # Keyspace\r\n\
          db0:keys={},expires={},avg_ttl=0\r\n",
         p.dirty.load(Ordering::Relaxed),
         p.bgsave_in_progress.load(Ordering::Relaxed) as u8,
         p.last_save.load(Ordering::Relaxed),
-        if p.last_bgsave_ok.load(Ordering::Relaxed) {
-            "ok"
-        } else {
-            "err"
-        },
+        ok_err(p.last_bgsave_ok.load(Ordering::Relaxed)),
+        aof.is_some() as u8,
+        aof.is_some_and(|a| a.rewrite_in_progress.load(Ordering::Relaxed)) as u8,
+        ok_err(aof.is_none_or(|a| a.last_rewrite_ok.load(Ordering::Relaxed))),
+        ok_err(!aof.is_some_and(|a| a.is_write_failing())),
+        base,
+        base + incr,
         s.len(),
         s.expiring_count()
     );

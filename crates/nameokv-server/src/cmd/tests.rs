@@ -182,6 +182,42 @@ fn wrong_type_is_reported() {
 }
 
 #[test]
+fn hsetex_without_field_ttls() {
+    let db = Db::new();
+    let set = |args: &[&str]| run(&db, args);
+    assert_eq!(
+        set(&["HSETEX", "h", "KEEPTTL", "FIELDS", "2", "a", "1", "b", "2"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(
+        set(&["HSETEX", "h", "FNX", "FIELDS", "1", "a", "9"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(
+        set(&["HSETEX", "h", "FXX", "FIELDS", "1", "a", "9"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(
+        set(&["HSETEX", "h", "FXX", "FIELDS", "1", "zz", "9"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(run(&db, &["HGET", "h", "a"]), bulk("9"));
+    assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(2));
+    assert_eq!(
+        set(&["HSETEX", "h", "FIELDS", "2", "a", "1"]),
+        wrong_args(b"HSETEX")
+    );
+    assert_eq!(
+        set(&["HSETEX", "h", "BOGUS", "FIELDS", "1", "a", "1"]),
+        syntax_error()
+    );
+    assert!(matches!(
+        set(&["HSETEX", "h", "EX", "10", "FIELDS", "1", "a", "1"]),
+        Frame::Error(_)
+    ));
+}
+
+#[test]
 fn hashes() {
     let db = Db::new();
     assert_eq!(
@@ -573,4 +609,136 @@ fn pubsub_commands() {
         Frame::Simple("PONG".into())
     );
     assert_eq!(run(&db, &["PUBLISH", "news.tr", "x"]), Frame::Integer(0));
+}
+
+#[test]
+fn more_string_commands() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["SETNX", "k", "1"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["SETNX", "k", "2"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["GETSET", "k", "3"]), bulk("1"));
+    assert_eq!(run(&db, &["GETDEL", "k"]), bulk("3"));
+    assert_eq!(run(&db, &["EXISTS", "k"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["GETDEL", "k"]), Frame::Null);
+
+    assert_eq!(run(&db, &["SETEX", "t", "100", "v"]), Frame::ok());
+    assert_eq!(run(&db, &["TTL", "t"]), Frame::Integer(100));
+    assert!(matches!(
+        run(&db, &["SETEX", "t", "0", "v"]),
+        Frame::Error(_)
+    ));
+    assert_eq!(run(&db, &["PSETEX", "t", "5000", "v"]), Frame::ok());
+    assert_eq!(run(&db, &["TTL", "t"]), Frame::Integer(5));
+    assert_eq!(run(&db, &["GETEX", "t", "PERSIST"]), bulk("v"));
+    assert_eq!(run(&db, &["TTL", "t"]), Frame::Integer(-1));
+    assert_eq!(run(&db, &["GETEX", "t", "EX", "50"]), bulk("v"));
+    assert_eq!(run(&db, &["TTL", "t"]), Frame::Integer(50));
+    assert_eq!(run(&db, &["GETEX", "t", "BOGUS", "1"]), syntax_error());
+
+    assert_eq!(run(&db, &["MSETNX", "a", "1", "b", "2"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["MSETNX", "b", "9", "c", "3"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["EXISTS", "c"]), Frame::Integer(0));
+
+    assert_eq!(run(&db, &["SETRANGE", "r", "3", "ab"]), Frame::Integer(5));
+    assert_eq!(run(&db, &["GET", "r"]), Frame::Bulk(b"\0\0\0ab".to_vec()));
+    assert_eq!(run(&db, &["SET", "r", "Hello World"]), Frame::ok());
+    assert_eq!(
+        run(&db, &["SETRANGE", "r", "6", "Redix"]),
+        Frame::Integer(11)
+    );
+    assert_eq!(run(&db, &["GETRANGE", "r", "0", "4"]), bulk("Hello"));
+    assert_eq!(run(&db, &["GETRANGE", "r", "-5", "-1"]), bulk("Redix"));
+    assert_eq!(run(&db, &["GETRANGE", "nope", "0", "-1"]), bulk(""));
+
+    assert_eq!(run(&db, &["SET", "f", "10.5", "EX", "100"]), Frame::ok());
+    assert_eq!(run(&db, &["INCRBYFLOAT", "f", "0.1"]), bulk("10.6"));
+    assert_eq!(run(&db, &["TTL", "f"]), Frame::Integer(100));
+    assert_eq!(run(&db, &["INCRBYFLOAT", "r", "1"]), not_float());
+}
+
+#[test]
+fn rename_and_copy() {
+    let db = Db::new();
+    run(&db, &["SET", "a", "1", "EX", "100"]);
+    assert_eq!(run(&db, &["RENAME", "a", "b"]), Frame::ok());
+    assert_eq!(run(&db, &["GET", "b"]), bulk("1"));
+    assert_eq!(run(&db, &["TTL", "b"]), Frame::Integer(100));
+    assert_eq!(run(&db, &["EXISTS", "a"]), Frame::Integer(0));
+    assert_eq!(
+        run(&db, &["RENAME", "a", "b"]),
+        Frame::error("ERR no such key")
+    );
+    run(&db, &["SET", "c", "3"]);
+    assert_eq!(run(&db, &["RENAMENX", "b", "c"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["RENAMENX", "b", "d"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["RENAME", "d", "d"]), Frame::ok());
+
+    assert_eq!(run(&db, &["COPY", "d", "c"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["COPY", "d", "c", "REPLACE"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["GET", "c"]), bulk("1"));
+    run(&db, &["RPUSH", "l", "x"]);
+    assert_eq!(run(&db, &["COPY", "l", "l2", "DB", "0"]), Frame::Integer(1));
+    run(&db, &["RPUSH", "l2", "y"]);
+    assert_eq!(run(&db, &["LLEN", "l"]), Frame::Integer(1), "copy is deep");
+    assert!(matches!(
+        run(&db, &["COPY", "l", "l3", "DB", "1"]),
+        Frame::Error(_)
+    ));
+    assert_eq!(run(&db, &["COPY", "nope", "x"]), Frame::Integer(0));
+}
+
+#[test]
+fn zset_range_removal() {
+    let db = Db::new();
+    run(
+        &db,
+        &[
+            "ZADD", "z", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e",
+        ],
+    );
+    assert_eq!(
+        run(&db, &["ZREMRANGEBYSCORE", "z", "(1", "2"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(
+        run(&db, &["ZREMRANGEBYRANK", "z", "-2", "-1"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["ZRANGE", "z", "0", "-1"]), bulks(&["a", "c"]));
+    assert_eq!(
+        run(&db, &["ZREMRANGEBYRANK", "z", "0", "-1"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["EXISTS", "z"]), Frame::Integer(0));
+}
+
+#[test]
+fn aof_forms_are_deterministic() {
+    let args = |v: &[&str]| v.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+    let n = normalize_relative_expiry(args(&["SETEX", "k", "10", "v"]));
+    assert_eq!(&n[..4], &args(&["SET", "k", "v", "PXAT"])[..]);
+    let n = normalize_relative_expiry(args(&["GETEX", "k", "px", "10"]));
+    assert_eq!(n[2], b"PXAT");
+    let n = normalize_relative_expiry(args(&["SETEX", "k", "0", "v"]));
+    assert_eq!(
+        n,
+        args(&["SETEX", "k", "0", "v"]),
+        "invalid input left to fail"
+    );
+    assert_eq!(
+        aof_entry(
+            b"INCRBYFLOAT",
+            &args(&["INCRBYFLOAT", "f", "0.1"]),
+            &bulk("1.1")
+        ),
+        Some(args(&["SET", "f", "1.1", "KEEPTTL"]))
+    );
+    assert_eq!(
+        aof_entry(
+            b"HINCRBYFLOAT",
+            &args(&["HINCRBYFLOAT", "h", "x", "1"]),
+            &bulk("2")
+        ),
+        Some(args(&["HSET", "h", "x", "2"]))
+    );
 }

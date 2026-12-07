@@ -350,3 +350,44 @@ pub(super) fn zpop(s: &mut Store, a: &Args, max: bool) -> Frame {
     s.remove_if_empty(&a[1]);
     Frame::Array(out)
 }
+
+pub(super) fn zremrangebyscore(s: &mut Store, a: &Args) -> Frame {
+    let (Some(min), Some(max)) = (parse_bound(&a[2]), parse_bound(&a[3])) else {
+        return bad_bound();
+    };
+    let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
+        return Frame::Integer(0);
+    };
+    let doomed: Vec<Vec<u8>> = z
+        .range_by_score(min, max)
+        .map(|(m, _)| m.to_vec())
+        .collect();
+    for m in &doomed {
+        z.remove(m);
+    }
+    s.remove_if_empty(&a[1]);
+    Frame::Integer(doomed.len() as i64)
+}
+
+pub(super) fn zremrangebyrank(s: &mut Store, a: &Args) -> Frame {
+    let (Some(start), Some(stop)) = (parse_i64(&a[2]), parse_i64(&a[3])) else {
+        return not_integer();
+    };
+    let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
+        return Frame::Integer(0);
+    };
+    let Some((from, to)) = index_range(start, stop, z.len()) else {
+        return Frame::Integer(0);
+    };
+    let doomed: Vec<Vec<u8>> = z
+        .iter()
+        .skip(from)
+        .take(to - from + 1)
+        .map(|(m, _)| m.to_vec())
+        .collect();
+    for m in &doomed {
+        z.remove(m);
+    }
+    s.remove_if_empty(&a[1]);
+    Frame::Integer(doomed.len() as i64)
+}

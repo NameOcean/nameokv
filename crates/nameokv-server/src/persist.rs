@@ -1,17 +1,17 @@
 //! Snapshot state and the SAVE / BGSAVE / auto-save machinery.
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use crate::aof::{self, Aof};
 use crate::clock::unix_now;
 use crate::config::Config;
 use crate::db::{Db, Store};
 use crate::rdb;
 
 /// Persistence bookkeeping shared by all connections.
-#[derive(Debug)]
 pub struct Persistence {
     pub config: Config,
     /// Writes since the last successful snapshot.
@@ -20,6 +20,8 @@ pub struct Persistence {
     pub last_save: AtomicU64,
     pub bgsave_in_progress: AtomicBool,
     pub last_bgsave_ok: AtomicBool,
+    /// Set once at startup when `appendonly` is on.
+    aof: OnceLock<Arc<Aof>>,
 }
 
 impl Persistence {
@@ -30,6 +32,19 @@ impl Persistence {
             last_save: AtomicU64::new(unix_now().as_secs()),
             bgsave_in_progress: AtomicBool::new(false),
             last_bgsave_ok: AtomicBool::new(true),
+            aof: OnceLock::new(),
+        }
+    }
+
+    pub fn aof(&self) -> Option<&Arc<Aof>> {
+        self.aof.get()
+    }
+
+    /// Flushes (and fsyncs) the AOF, if enabled. Used before exiting.
+    pub fn sync_aof(&self) -> io::Result<()> {
+        match self.aof() {
+            Some(aof) => aof.flush_and_sync(),
+            None => Ok(()),
         }
     }
 
@@ -110,15 +125,87 @@ pub fn bgsave(store: &Store, p: &Arc<Persistence>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Loads the RDB file named by the config into `db`, if it exists.
-/// Returns the number of keys loaded, or `None` when there was no file.
-pub fn load_on_startup(db: &Db) -> Result<Option<rdb::LoadStats>, String> {
-    let path = db.persistence().config.rdb_path();
-    if !path.exists() {
-        return Ok(None);
+/// What startup loaded, for the log.
+#[derive(Debug, Default)]
+pub struct StartupReport {
+    pub lines: Vec<String>,
+}
+
+/// Loads data at startup and, with `appendonly`, opens the AOF.
+///
+/// With AOF on, the AOF is the source of truth (the RDB file is ignored),
+/// as in the reference server. When AOF is turned on for the first time,
+/// the existing RDB data is loaded and becomes the AOF's base, so enabling
+/// it never starts you from an empty dataset.
+pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
+    let p = db.persistence();
+    let cfg = &p.config;
+    let mut report = StartupReport::default();
+    let mut loaded_from_aof = false;
+
+    if cfg.appendonly {
+        let dir = cfg.aof_dir();
+        let start = Instant::now();
+        if let Some((store, r)) = aof::load(&dir, &cfg.appendfilename)? {
+            report.lines.push(format!(
+                "DB loaded from append only file {}: {} keys ({} commands replayed) in {} ms",
+                dir.display(),
+                r.keys,
+                r.commands,
+                start.elapsed().as_millis()
+            ));
+            if let Some((file, len)) = r.truncated {
+                report.lines.push(format!(
+                    "  WARNING: {file} was truncated to {len} bytes (incomplete last command)"
+                ));
+            }
+            *db.lock() = store;
+            loaded_from_aof = true;
+        }
     }
-    let (store, stats) =
-        rdb::load_from_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    *db.lock() = store;
-    Ok(Some(stats))
+
+    if !loaded_from_aof {
+        let path = cfg.rdb_path();
+        if path.exists() {
+            let start = Instant::now();
+            let (store, stats) =
+                rdb::load_from_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            report.lines.push(format!(
+                "DB loaded from {} (RDB v{}): {} keys in {} ms",
+                path.display(),
+                stats.version,
+                stats.keys,
+                start.elapsed().as_millis()
+            ));
+            if stats.expired > 0 {
+                report
+                    .lines
+                    .push(format!("  skipped {} already-expired keys", stats.expired));
+            }
+            if stats.other_db > 0 {
+                report.lines.push(format!(
+                    "  WARNING: skipped {} keys from databases other than 0 (not supported yet)",
+                    stats.other_db
+                ));
+            }
+            *db.lock() = store;
+        }
+    }
+
+    if cfg.appendonly {
+        let dir = cfg.aof_dir();
+        let store = db.lock();
+        let aof = Aof::open_or_create(&dir, &cfg.appendfilename, cfg.appendfsync, &store)
+            .map_err(|e| format!("could not open the AOF in {}: {e}", dir.display()))?;
+        drop(store);
+        if !loaded_from_aof {
+            report.lines.push(format!(
+                "Created append only file in {} from the current data",
+                dir.display()
+            ));
+        }
+        aof.start_background();
+        let _ = p.aof.set(aof);
+    }
+    Ok(report)
 }

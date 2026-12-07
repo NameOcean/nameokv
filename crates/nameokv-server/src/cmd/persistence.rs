@@ -45,6 +45,20 @@ pub(super) fn shutdown(s: &Store, p: &Persistence, a: &Args) -> Frame {
             return Frame::error("ERR Errors trying to SHUTDOWN. Check logs.");
         }
     }
+    if let Err(err) = p.sync_aof() {
+        eprintln!("Error flushing the AOF, can't exit: {err}");
+        return Frame::error("ERR Errors trying to SHUTDOWN. Check logs.");
+    }
     eprintln!("NameoKV is now ready to exit, bye bye...");
     std::process::exit(0)
+}
+
+pub(super) fn bgrewriteaof(s: &Store, p: &Persistence) -> Frame {
+    let Some(aof) = p.aof() else {
+        return Frame::error("ERR AOF is disabled; start the server with --appendonly yes");
+    };
+    match aof.start_rewrite(s) {
+        Ok(()) => Frame::Simple("Background append only file rewriting started".into()),
+        Err(msg) => Frame::error(format!("ERR {msg}")),
+    }
 }
