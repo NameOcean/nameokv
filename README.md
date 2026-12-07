@@ -86,6 +86,16 @@ Tested by killing the server with `kill -9` while 50 clients write: every acknow
 
 Any successful write command on a watched key counts as a change, even one that left the value as it was. Clients just retry.
 
+## Security and limits
+
+- `--requirepass <pass>` makes clients authenticate with `AUTH <pass>`, `AUTH default <pass>` or `HELLO 2 AUTH default <pass>` before anything else; until then every command but `AUTH`, `HELLO`, `QUIT` and `RESET` gets `NOAUTH`. `RESET` logs the client out again. Passwords are compared in constant time. Replies match Redis 8.6.
+- **Protected mode** (on by default, `--protected-mode no` to turn off): without a password, connections from anywhere but loopback are refused with `-DENIED`, so binding to `0.0.0.0` by mistake doesn't expose the data.
+- `--maxclients <n>` (default 10000): further connections get `-ERR max number of clients reached` and are closed.
+- `--timeout <secs>` (default 0, off): idle clients are closed. Subscribers and blocked clients are left alone.
+- `INFO` reports `connected_clients`, `maxclients` and `blocked_clients`; `CONFIG GET` shows the settings.
+
+Only the `default` user exists, as with `requirepass` upstream; ACL users are planned after the MVP. Pass `--requirepass` from a file or secret store rather than typing it where shell history keeps it: until the configuration file arrives, it is visible in the process list.
+
 ## Blocking commands
 
 `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX` and `BZMPOP` wait until one of their keys has something to pop, or until the timeout (in seconds, fractions allowed, `0` = forever). Replies and errors were diffed against Redis 8.6:
@@ -115,7 +125,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` `ZSCAN` `ZMPOP` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
-| Connection | `PING` `ECHO` `SELECT` `QUIT` `HELLO 2` `CLIENT ID` (other subcommands stubbed) |
+| Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2` (AUTH/SETNAME) `CLIENT ID\|SETNAME\|GETNAME` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `COMMAND` (stub) `CONFIG GET` |

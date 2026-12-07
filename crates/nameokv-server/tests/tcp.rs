@@ -235,3 +235,85 @@ mod blocking {
         roundtrip(&mut c2, b"SELECT 0\r\nLLEN q\r\n", b"+OK\r\n:1\r\n").await;
     }
 }
+
+mod limits {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use nameokv_server::Config;
+
+    use super::*;
+
+    async fn server(cfg: Config) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Db::with_config(cfg)));
+        addr
+    }
+
+    async fn closed(conn: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf)).await,
+            Ok(Ok(0))
+        )
+    }
+
+    #[tokio::test]
+    async fn password_over_tcp() {
+        let addr = server(Config {
+            requirepass: Some("s3cret".into()),
+            ..Config::in_memory()
+        })
+        .await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        roundtrip(&mut c, b"PING\r\n", b"-NOAUTH Authentication required.\r\n").await;
+        roundtrip(&mut c, b"AUTH s3cret\r\nPING\r\n", b"+OK\r\n+PONG\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn client_limit() {
+        let addr = server(Config {
+            maxclients: 1,
+            ..Config::in_memory()
+        })
+        .await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        roundtrip(&mut first, b"PING\r\n", b"+PONG\r\n").await;
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        roundtrip(&mut second, b"", b"-ERR max number of clients reached\r\n").await;
+        assert!(closed(&mut second).await);
+        // The slot frees up when the first client leaves.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut third = TcpStream::connect(addr).await.unwrap();
+        roundtrip(&mut third, b"PING\r\n", b"+PONG\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn idle_clients_are_closed_but_subscribers_stay() {
+        let addr = server(Config {
+            timeout: 1,
+            ..Config::in_memory()
+        })
+        .await;
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        let mut sub = TcpStream::connect(addr).await.unwrap();
+        roundtrip(&mut idle, b"PING\r\n", b"+PONG\r\n").await;
+        roundtrip(
+            &mut sub,
+            b"SUBSCRIBE ch\r\n",
+            b"*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n",
+        )
+        .await;
+        assert!(closed(&mut idle).await);
+        let mut publisher = TcpStream::connect(addr).await.unwrap();
+        roundtrip(&mut publisher, b"PUBLISH ch hi\r\n", b":1\r\n").await;
+        roundtrip(
+            &mut sub,
+            b"",
+            b"*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$2\r\nhi\r\n",
+        )
+        .await;
+    }
+}

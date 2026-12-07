@@ -20,6 +20,11 @@ Usage: nameokv-server [options]
   --appendfsync <when>  always | everysec | no (default everysec)
   --appenddirname <d>   AOF directory inside --dir (default appendonlydir)
   --appendfilename <n>  AOF base file name (default appendonly.aof)
+  --requirepass <pass>  password clients must send with AUTH (default none)
+  --protected-mode yes|no  without a password, refuse non-loopback clients
+                        (default yes)
+  --maxclients <n>      most clients connected at once (default 10000)
+  --timeout <secs>      close clients idle this long, 0 = never (default 0)
   --version             print version
   --help                print this help";
 
@@ -54,6 +59,31 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--appendfsync" => cfg.appendfsync = Fsync::parse(&value("--appendfsync")?)?,
             "--appenddirname" => cfg.appenddirname = value("--appenddirname")?,
             "--appendfilename" => cfg.appendfilename = value("--appendfilename")?,
+            "--requirepass" => {
+                let v = value("--requirepass")?;
+                cfg.requirepass = (!v.is_empty()).then_some(v);
+            }
+            "--protected-mode" => {
+                cfg.protected_mode = match value("--protected-mode")?.to_ascii_lowercase().as_str()
+                {
+                    "yes" => true,
+                    "no" => false,
+                    other => {
+                        return Err(format!("--protected-mode must be yes or no, not {other}"));
+                    }
+                }
+            }
+            "--maxclients" => {
+                let v = value("--maxclients")?;
+                cfg.maxclients = match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => n,
+                    _ => return Err(format!("invalid --maxclients: {v}")),
+                };
+            }
+            "--timeout" => {
+                let v = value("--timeout")?;
+                cfg.timeout = v.parse().map_err(|_| format!("invalid --timeout: {v}"))?;
+            }
             "--version" | "-v" => {
                 println!("nameokv-server {VERSION}");
                 return Ok(None);
@@ -141,6 +171,22 @@ async fn main() -> ExitCode {
     }
 
     eprintln!("NameoKV {VERSION} by NameOcean, listening on {addr}");
+    let cfg = &db.persistence().config;
+    if cfg.requirepass.is_none() {
+        if cfg.protected_mode {
+            let local = listener.local_addr().is_ok_and(|a| a.ip().is_loopback());
+            if !local {
+                eprintln!(
+                    "protected mode: no password is set, so only loopback clients are \
+                     accepted (set --requirepass, or --protected-mode no on a trusted network)"
+                );
+            }
+        } else {
+            eprintln!(
+                "WARNING: no password and protected mode off: anyone who can reach {addr} has full access"
+            );
+        }
+    }
     eprintln!("snapshots: {} (save {save})", rdb_path.display());
     if let Some(aof) = db.persistence().aof() {
         eprintln!(

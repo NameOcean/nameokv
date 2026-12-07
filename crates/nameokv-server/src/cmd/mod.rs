@@ -9,6 +9,7 @@ macro_rules! tri {
         }
     };
 }
+mod auth;
 mod blocking;
 mod hash;
 mod keys;
@@ -64,6 +65,9 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     if name == b"QUIT" {
         return Outcome::Close(Frame::ok());
     }
+    if !client.authenticated && !auth::NO_AUTH.contains(&name.as_slice()) {
+        return Outcome::Reply(auth::refuse(&name, &args));
+    }
     // Inside MULTI, everything but the transaction commands is queued (as
     // typed: relative expiries are resolved when EXEC runs them).
     if client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice()) {
@@ -96,9 +100,11 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"PUBSUB" => return Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
         b"RESET" => {
             multi::clear(db, client);
+            client.authenticated = auth::starts_authenticated(&db.persistence().config);
+            client.name = None;
             return Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client)));
         }
-        b"CLIENT" => return Outcome::Reply(arity(a, 2, ANY, |a| server::client(a, client.id))),
+        b"CLIENT" => return Outcome::Reply(arity(a, 2, ANY, |a| server::client(a, client))),
         b"MULTI" => return Outcome::Reply(arity(a, 1, 1, |_| multi::multi(client))),
         b"EXEC" => return Outcome::Reply(arity(a, 1, 1, |_| multi::exec(db, client))),
         b"DISCARD" => return Outcome::Reply(arity(a, 1, 1, |_| multi::discard(db, client))),
@@ -131,6 +137,7 @@ pub fn disconnect(db: &Db, client: &mut Client) {
     }
 }
 
+pub use auth::starts_authenticated;
 pub use blocking::cancel;
 
 /// Commands logged and counted as writes themselves.
@@ -156,12 +163,14 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
     let keyspace_reply = match name {
         b"PUBLISH" => Some(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
         b"PUBSUB" => Some(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
-        b"CLIENT" => Some(arity(a, 2, ANY, |a| server::client(a, client.id))),
+        b"CLIENT" => Some(arity(a, 2, ANY, |a| server::client(a, client))),
+        b"AUTH" => Some(arity(a, 2, ANY, |a| auth::auth(client, &p.config, a))),
+        b"HELLO" => Some(arity(a, 1, ANY, |a| auth::hello(client, &p.config, a))),
         b"SELECT" => Some(arity(a, 2, 2, |a| server::select(ks, client, a))),
         b"MOVE" => Some(arity(a, 3, 3, |a| keys::move_key(ks, current, a))),
         b"SWAPDB" => Some(arity(a, 3, 3, |a| keys::swapdb(ks, a))),
         b"FLUSHALL" => Some(arity(a, 1, 2, |_| { ks.clear(); Frame::ok() })),
-        b"INFO" => Some(server::info(ks, p)),
+        b"INFO" => Some(server::info(ks, p, db.hub().connected.load(std::sync::atomic::Ordering::Relaxed))),
         b"SAVE" => Some(arity(a, 1, 1, |_| persistence::save(ks, p))),
         b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(ks, p))),
         b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(ks, p, a))),
@@ -239,7 +248,6 @@ fn dispatch(
         // connection / server
         b"PING" => arity(a, 1, 2, server::ping),
         b"ECHO" => arity(a, 2, 2, |a| Frame::bulk(a[1].clone())),
-        b"HELLO" => server::hello(a),
         b"COMMAND" => server::command(a),
         b"CONFIG" => arity(a, 2, ANY, |a| server::config(a, &p.config)),
         b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.len() as i64)),

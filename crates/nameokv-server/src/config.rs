@@ -27,6 +27,14 @@ pub struct Config {
     pub appenddirname: String,
     /// Base name of the AOF files.
     pub appendfilename: String,
+    /// Password of the default user; `None` lets every client in.
+    pub requirepass: Option<String>,
+    /// Without a password, accept connections only from loopback.
+    pub protected_mode: bool,
+    /// Most clients connected at once.
+    pub maxclients: usize,
+    /// Close clients idle for this many seconds (0 = never).
+    pub timeout: u64,
 }
 
 /// When the append-only file is flushed to disk.
@@ -89,6 +97,10 @@ impl Default for Config {
             appendfsync: Fsync::EverySec,
             appenddirname: "appendonlydir".into(),
             appendfilename: "appendonly.aof".into(),
+            requirepass: None,
+            protected_mode: true,
+            maxclients: 10_000,
+            timeout: 0,
         }
     }
 }

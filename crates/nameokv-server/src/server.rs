@@ -1,4 +1,5 @@
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use tokio::sync::Notify;
 
 use crate::block::Wait;
 use crate::cmd::{self, Outcome};
-use crate::config::Fsync;
+use crate::config::{Config, Fsync};
 use crate::db::Db;
 use crate::persist;
 use crate::pubsub::{Client, Inbox, Push, QUEUE_LIMIT_BYTES};
@@ -23,11 +24,20 @@ pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
     spawn_autosaver(db.clone());
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                // Usually out of file descriptors: back off and keep
+                // serving the clients already connected.
+                eprintln!("accept failed: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let _ = socket.set_nodelay(true);
         let db = db.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(socket, db).await;
+            let _ = handle_connection(socket, peer.ip(), db).await;
         });
     }
 }
@@ -126,8 +136,43 @@ fn log_slow_subscriber(id: u64) {
 /// Upper bound on pushed messages batched into one socket write.
 const PUSH_BATCH_BYTES: usize = 64 * 1024;
 
-async fn handle_connection(socket: TcpStream, db: Db) -> io::Result<()> {
-    let (mut client, inbox) = Client::new(Arc::clone(db.hub()));
+/// Why a new connection must be turned away, if it must.
+pub fn refusal(cfg: &Config, peer: IpAddr, connected: usize) -> Option<&'static str> {
+    if cfg.protected_mode && cfg.requirepass.is_none() && !peer.to_canonical().is_loopback() {
+        return Some(DENIED);
+    }
+    if connected > cfg.maxclients {
+        return Some("-ERR max number of clients reached\r\n");
+    }
+    None
+}
+
+const DENIED: &str = "-DENIED NameoKV is running in protected mode because protected mode is \
+    enabled and no password is set for the default user. In this mode connections are only \
+    accepted from the loopback interface. To accept other clients, either set a password \
+    (--requirepass), or, only if the server can't be reached from untrusted networks, restart \
+    it with --protected-mode no.\r\n";
+
+/// Counts a connection for as long as it lives.
+struct Connected(Arc<crate::pubsub::Hub>);
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.connected.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn handle_connection(mut socket: TcpStream, peer: IpAddr, db: Db) -> io::Result<()> {
+    let hub = Arc::clone(db.hub());
+    let connected = hub.connected.fetch_add(1, Ordering::Relaxed) + 1;
+    let _slot = Connected(Arc::clone(&hub));
+    let cfg = &db.persistence().config;
+    if let Some(reply) = refusal(cfg, peer, connected) {
+        let _ = socket.write_all(reply.as_bytes()).await;
+        return Ok(());
+    }
+    let (mut client, inbox) = Client::new(hub);
+    client.authenticated = cmd::starts_authenticated(cfg);
     let result = serve_client(socket, &db, &mut client, inbox).await;
     // Drop the client's watches and any open transaction.
     cmd::disconnect(&db, &mut client);
@@ -144,15 +189,27 @@ async fn serve_client(
     let (mut reader, mut writer) = socket.into_split();
     let mut input: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let mut output: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let idle_timeout = match db.persistence().config.timeout {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
+    };
 
     loop {
         input.reserve(READ_CHUNK);
+        let idle = async {
+            match idle_timeout {
+                Some(t) => tokio::time::sleep(t).await,
+                None => std::future::pending().await,
+            }
+        };
         // Both branches are cancel-safe: `read_buf` only appends what it
         // actually read, and `recv` loses nothing when not chosen.
         let event = tokio::select! {
             read = reader.read_buf(&mut input) => Event::Read(read),
             Some(msg) = inbox.recv() => Event::Message(msg),
             () = kill.notified() => Event::Killed,
+            // Subscribers may stay quiet for as long as they like.
+            () = idle, if !client.in_subscriber_mode() => return Ok(()),
         };
 
         match event {
@@ -319,4 +376,37 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
     }
     input.drain(..consumed);
     after
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_mode_and_client_limit() {
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let cfg = Config::default();
+        assert_eq!(refusal(&cfg, lan, 1), Some(DENIED));
+        assert_eq!(refusal(&cfg, local, 1), None);
+        assert_eq!(refusal(&cfg, mapped, 1), None);
+        assert_eq!(refusal(&cfg, "::1".parse().unwrap(), 1), None);
+        let with_pass = Config {
+            requirepass: Some("pw".into()),
+            ..Config::default()
+        };
+        assert_eq!(refusal(&with_pass, lan, 1), None);
+        let open = Config {
+            protected_mode: false,
+            maxclients: 2,
+            ..Config::default()
+        };
+        assert_eq!(refusal(&open, lan, 2), None);
+        assert!(
+            refusal(&open, lan, 3)
+                .unwrap()
+                .starts_with("-ERR max number of clients")
+        );
+    }
 }

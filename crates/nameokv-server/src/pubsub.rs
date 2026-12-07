@@ -68,6 +68,8 @@ struct Registry {
 pub struct Hub {
     registry: Mutex<Registry>,
     next_client_id: AtomicU64,
+    /// Network connections currently open.
+    pub connected: AtomicUsize,
 }
 
 fn add(map: &mut Subscribers, key: &[u8], id: u64, sub: &Subscriber) {
@@ -156,6 +158,10 @@ pub struct Client {
     pub tx: crate::tx::Tx,
     /// Id of the blocking command this client is waiting in, if any.
     pub waiter: Option<u64>,
+    /// False until a client of a password-protected server sends `AUTH`.
+    pub authenticated: bool,
+    /// Set with `CLIENT SETNAME` or `HELLO ... SETNAME`.
+    pub name: Option<Vec<u8>>,
     hub: Arc<Hub>,
     me: Subscriber,
     channels: HashSet<Vec<u8>>,
@@ -199,6 +205,8 @@ impl Client {
             db: 0,
             tx: crate::tx::Tx::default(),
             waiter: None,
+            authenticated: true,
+            name: None,
             hub,
             me: Subscriber {
                 tx,

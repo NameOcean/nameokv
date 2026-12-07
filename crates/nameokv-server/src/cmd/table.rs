@@ -7,6 +7,7 @@ use super::ANY;
 #[rustfmt::skip]
 const COMMANDS: &[(&str, usize, usize)] = &[
     ("APPEND", 3, 3),
+    ("AUTH", 2, ANY),
     ("BGREWRITEAOF", 1, 1),
     ("BGSAVE", 1, 2),
     ("BLMOVE", 6, 6),

@@ -28,33 +28,21 @@ pub(super) fn select(ks: &Keyspace, client: &mut Client, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn hello(a: &Args) -> Frame {
-    if let Some(proto) = a.get(1) {
-        if proto.as_slice() != b"2" {
-            return Frame::error("NOPROTO unsupported protocol version");
+pub(super) fn client(a: &Args, client: &mut Client) -> Frame {
+    match (a[1].to_ascii_uppercase().as_slice(), a.len()) {
+        (b"GETNAME", 2) => client.name.clone().map_or(Frame::Null, Frame::Bulk),
+        (b"SETNAME", 3) => {
+            if !super::auth::valid_name(&a[2]) {
+                return super::auth::invalid_name();
+            }
+            client.name = (!a[2].is_empty()).then(|| a[2].clone());
+            Frame::ok()
         }
-    }
-    let field = |k: &str, v: Frame| [Frame::bulk(k.as_bytes()), v];
-    Frame::Array(
-        [
-            field("server", Frame::bulk("nameokv")),
-            field("version", Frame::bulk(VERSION)),
-            field("proto", Frame::Integer(2)),
-            field("id", Frame::Integer(0)),
-            field("mode", Frame::bulk("standalone")),
-            field("role", Frame::bulk("master")),
-            field("modules", Frame::Array(vec![])),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-    )
-}
-
-pub(super) fn client(a: &Args, id: u64) -> Frame {
-    match a[1].to_ascii_uppercase().as_slice() {
-        b"GETNAME" => Frame::Null,
-        b"ID" => Frame::Integer(id as i64),
+        (b"GETNAME" | b"SETNAME", _) => Frame::error(format!(
+            "ERR wrong number of arguments for 'client|{}' command",
+            String::from_utf8_lossy(&a[1]).to_lowercase()
+        )),
+        (b"ID", _) => Frame::Integer(client.id as i64),
         _ => Frame::ok(),
     }
 }
@@ -71,7 +59,8 @@ pub(super) fn command(a: &Args) -> Frame {
 pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
     match a[1].to_ascii_uppercase().as_slice() {
         b"GET" => {
-            let values: [(&str, String); 10] = [
+            let yes_no = |b: bool| if b { "yes" } else { "no" }.to_string();
+            let values: [(&str, String); 14] = [
                 ("appenddirname", cfg.appenddirname.clone()),
                 ("appendfilename", cfg.appendfilename.clone()),
                 ("appendfsync", cfg.appendfsync.as_str().into()),
@@ -83,8 +72,12 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
                 ("databases", cfg.databases.to_string()),
                 ("dbfilename", cfg.dbfilename.clone()),
                 ("dir", cfg.dir.display().to_string()),
+                ("maxclients", cfg.maxclients.to_string()),
                 ("port", cfg.port.to_string()),
+                ("protected-mode", yes_no(cfg.protected_mode)),
+                ("requirepass", cfg.requirepass.clone().unwrap_or_default()),
                 ("save", cfg.save_string()),
+                ("timeout", cfg.timeout.to_string()),
             ];
             let mut out = Vec::new();
             for (name, value) in values {
@@ -110,7 +103,7 @@ fn ok_err(ok: bool) -> &'static str {
     if ok { "ok" } else { "err" }
 }
 
-pub(super) fn info(ks: &Keyspace, p: &Persistence) -> Frame {
+pub(super) fn info(ks: &Keyspace, p: &Persistence, connected: usize) -> Frame {
     let aof = p.aof();
     let (base, incr) = aof.map_or((0, 0), |a| a.sizes());
     let text = format!(
@@ -120,6 +113,8 @@ pub(super) fn info(ks: &Keyspace, p: &Persistence) -> Frame {
          redis_mode:standalone\r\n\
          \r\n\
          # Clients\r\n\
+         connected_clients:{}\r\n\
+         maxclients:{}\r\n\
          blocked_clients:{}\r\n\
          \r\n\
          # Persistence\r\n\
@@ -136,6 +131,8 @@ pub(super) fn info(ks: &Keyspace, p: &Persistence) -> Frame {
          aof_current_size:{}\r\n\
          \r\n\
          # Keyspace\r\n",
+        connected,
+        p.config.maxclients,
         ks.blocked_count(),
         p.dirty.load(Ordering::Relaxed),
         p.bgsave_in_progress.load(Ordering::Relaxed) as u8,

@@ -1252,3 +1252,101 @@ fn blocking_pops_in_a_transaction_never_block() {
         Frame::Array(vec![Frame::NullArray, Frame::Null])
     );
 }
+
+fn locked_db() -> (Db, Client) {
+    let db = Db::with_config(crate::config::Config {
+        requirepass: Some("s3cret".into()),
+        ..crate::config::Config::in_memory()
+    });
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    client.authenticated = starts_authenticated(&db.persistence().config);
+    (db, client)
+}
+
+#[test]
+fn password_keeps_commands_out_until_auth() {
+    let (db, mut c) = locked_db();
+    let noauth = Frame::error("NOAUTH Authentication required.");
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), noauth);
+    assert_eq!(run_as(&db, &mut c, &["MULTI"]), noauth);
+    // Unknown commands and bad arity are reported first, as upstream.
+    assert_eq!(
+        run_as(&db, &mut c, &["NOSUCH"]),
+        unknown_command(&[b"NOSUCH".to_vec()])
+    );
+    assert_eq!(run_as(&db, &mut c, &["GET"]), wrong_args(b"GET"));
+    let wrongpass = Frame::error("WRONGPASS invalid username-password pair or user is disabled.");
+    assert_eq!(run_as(&db, &mut c, &["AUTH", "nope"]), wrongpass);
+    assert_eq!(run_as(&db, &mut c, &["AUTH", "bob", "s3cret"]), wrongpass);
+    assert_eq!(
+        run_as(&db, &mut c, &["AUTH", "a", "b", "c"]),
+        syntax_error()
+    );
+    assert_eq!(run_as(&db, &mut c, &["AUTH", "s3cret"]), Frame::ok());
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), Frame::Null);
+    // RESET logs the client out again.
+    assert_eq!(
+        run_as(&db, &mut c, &["RESET"]),
+        Frame::Simple("RESET".into())
+    );
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), noauth);
+    assert_eq!(
+        run_as(&db, &mut c, &["AUTH", "default", "s3cret"]),
+        Frame::ok()
+    );
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), Frame::Null);
+}
+
+#[test]
+fn hello_can_authenticate() {
+    let (db, mut c) = locked_db();
+    let reply = run_as(&db, &mut c, &["HELLO", "2"]);
+    assert!(matches!(reply, Frame::Error(e) if e.starts_with("NOAUTH HELLO must be called")));
+    assert_eq!(
+        run_as(&db, &mut c, &["HELLO", "2", "AUTH", "default", "bad"]),
+        Frame::error("WRONGPASS invalid username-password pair or user is disabled.")
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["HELLO", "2", "auth", "default"]),
+        Frame::error("ERR Syntax error in HELLO option 'auth'")
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["HELLO", "x"]),
+        Frame::error("ERR Protocol version is not an integer or out of range")
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["HELLO", "4"]),
+        Frame::error("NOPROTO unsupported protocol version")
+    );
+    let Frame::Array(fields) = run_as(
+        &db,
+        &mut c,
+        &["HELLO", "2", "AUTH", "default", "s3cret", "SETNAME", "w1"],
+    ) else {
+        panic!("expected the server info");
+    };
+    assert_eq!(fields[6..8], [bulk("id"), Frame::Integer(c.id as i64)]);
+    assert_eq!(run_as(&db, &mut c, &["CLIENT", "GETNAME"]), bulk("w1"));
+    assert_eq!(
+        run_as(&db, &mut c, &["CLIENT", "SETNAME", "has space"]),
+        Frame::error("ERR Client names cannot contain spaces, newlines or special characters.")
+    );
+}
+
+#[test]
+fn auth_without_a_password() {
+    let db = Db::new();
+    let (mut c, _i) = Client::new(db.hub().clone());
+    assert!(matches!(
+        run_as(&db, &mut c, &["AUTH", "x"]),
+        Frame::Error(e) if e.starts_with("ERR AUTH <password> called without any password")
+    ));
+    assert_eq!(
+        run_as(&db, &mut c, &["AUTH", "default", "anything"]),
+        Frame::ok()
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["AUTH", "bob", "x"]),
+        Frame::error("WRONGPASS invalid username-password pair or user is disabled.")
+    );
+}

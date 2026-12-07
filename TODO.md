@@ -35,7 +35,7 @@ the reference server.
    `BLMPOP`, `BZPOPMIN`, `BZPOPMAX` (plus `BZMPOP`, `LMPOP`, `ZMPOP`). Waiting clients are served first come,
    first served, and the AOF logs the non-blocking command that actually ran.
    Timeouts, disconnects and `MULTI` are handled. Job queues depend on these.
-5. [ ] **Authentication and safety**: `requirepass`, `AUTH [user] pass`,
+5. [x] **Authentication and safety**: `requirepass`, `AUTH [user] pass`,
    `HELLO … AUTH`, and protected mode (refuse remote clients when no
    password is set). Also `maxclients` and the idle client `timeout`.
 6. [ ] **Memory limits**: `maxmemory` with the eviction policies
