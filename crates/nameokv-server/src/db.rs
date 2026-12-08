@@ -1,14 +1,15 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::block::Waiter;
 use crate::config::Config;
 use crate::glob::glob_match;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
-use crate::scan::{self, ScanIndex};
-use crate::table::{Dict, Members};
+use crate::scan;
+use crate::table::{Dict, Members, Table};
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -19,7 +20,7 @@ pub enum Value {
     // The bigger collections are boxed so every key's map slot stays small
     // (most keys are strings).
     Hash(Box<Dict>),
-    List(VecDeque<Bytes>),
+    List(Box<VecDeque<Bytes>>),
     Set(Box<Members>),
     ZSet(Box<ZSet>),
 }
@@ -86,10 +87,35 @@ impl Value {
 pub struct Entry {
     pub value: Value,
     // Private so every TTL change goes through `Store`, which keeps the
-    // expiry index in sync.
-    expires_at: Option<Instant>,
+    // expiry index in sync. Nanoseconds after `deadline_base()`, in 8
+    // bytes instead of the 16 of an `Option<Instant>`.
+    expires_at: Option<NonZeroU64>,
     /// LRU clock or LFU counter (see `evict`); 0 until stored.
     access: u32,
+}
+
+/// The zero point of stored deadlines: well before any deadline this
+/// process sees (earlier ones are clamped to it, and are past anyway).
+fn deadline_base() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        let now = Instant::now();
+        now.checked_sub(Duration::from_secs(86_400)).unwrap_or(now)
+    })
+}
+
+fn pack_deadline(at: Option<Instant>) -> Option<NonZeroU64> {
+    let nanos = at?.saturating_duration_since(deadline_base()).as_nanos();
+    NonZeroU64::new(u64::try_from(nanos).unwrap_or(u64::MAX).saturating_add(1))
+}
+
+fn unpack_deadline(d: Option<NonZeroU64>) -> Option<Instant> {
+    d.map(|n| deadline_base() + Duration::from_nanos(n.get() - 1))
+}
+
+/// `at` as it reads back after being stored in an entry.
+fn normalize_deadline(at: Option<Instant>) -> Option<Instant> {
+    unpack_deadline(pack_deadline(at))
 }
 
 impl Entry {
@@ -104,7 +130,7 @@ impl Entry {
     pub fn with_expiry(value: Value, expires_at: Option<Instant>) -> Self {
         Entry {
             value,
-            expires_at,
+            expires_at: pack_deadline(expires_at),
             access: 0,
         }
     }
@@ -121,11 +147,11 @@ impl Entry {
     }
 
     pub fn expires_at(&self) -> Option<Instant> {
-        self.expires_at
+        unpack_deadline(self.expires_at)
     }
 
     fn is_expired(&self, now: Instant) -> bool {
-        self.expires_at.is_some_and(|at| at <= now)
+        self.expires_at().is_some_and(|at| at <= now)
     }
 }
 
@@ -133,11 +159,11 @@ impl Entry {
 /// background sweeper that walks an index ordered by deadline.
 #[derive(Default, Clone)]
 pub struct Store {
-    map: HashMap<Arc<[u8]>, Entry>,
+    /// Keys and entries, in a table whose hash order serves SCAN and
+    /// RANDOMKEY directly.
+    map: Table<(Box<[u8]>, Entry)>,
     /// Exactly one `(deadline, key)` per key that has a TTL.
     expiries: BTreeSet<(Instant, Vec<u8>)>,
-    /// Every key of `map` (sharing its bytes), for SCAN and RANDOMKEY.
-    index: ScanIndex,
     /// Reads of read-only commands that found their key, or didn't.
     pub hits: u64,
     pub misses: u64,
@@ -155,19 +181,27 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    fn entry(&self, key: &[u8]) -> Option<&Entry> {
+        self.map.get(key).map(|(_, e)| e)
+    }
+
+    fn entry_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        self.map.get_mut(key).map(|(_, e)| e)
+    }
+
     /// Returns the live entry for `key`, deleting it first if it has
     /// expired, and records the access for eviction.
     pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let now = Instant::now();
         let flags = crate::stats::flags();
         let counting = flags & crate::stats::COUNT_READS != 0;
-        if self.map.get(key).is_some_and(|e| e.is_expired(now)) {
+        if self.entry(key).is_some_and(|e| e.is_expired(now)) {
             self.remove(key);
             self.expired += 1;
             self.misses += counting as u64;
             return None;
         }
-        match self.map.get_mut(key) {
+        match self.map.get_mut(key).map(|(_, e)| e) {
             Some(entry) => {
                 self.hits += counting as u64;
                 if flags & crate::stats::NO_TOUCH == 0 {
@@ -188,22 +222,22 @@ impl Store {
     }
 
     fn live(&mut self, key: &[u8], now: Instant) -> Option<&mut Entry> {
-        if self.map.get(key).is_some_and(|e| e.is_expired(now)) {
+        if self.entry(key).is_some_and(|e| e.is_expired(now)) {
             self.remove(key);
             self.expired += 1;
             return None;
         }
-        self.map.get_mut(key)
+        self.entry_mut(key)
     }
 
     /// The entry for `key`, even if expired, without side effects.
     pub fn peek(&self, key: &[u8]) -> Option<&Entry> {
-        self.map.get(key)
+        self.entry(key)
     }
 
     /// A key picked using the random number `r` (possibly expired).
     pub fn sample_key(&self, r: u64) -> Option<Vec<u8>> {
-        self.index.random(r).map(|k| k.to_vec())
+        self.map.random(r).map(|(k, _)| k.to_vec())
     }
 
     /// A key with a TTL, picked using the random number `r`: the first
@@ -232,38 +266,29 @@ impl Store {
 
     /// Inserts or replaces `key`, including its TTL.
     pub fn set(&mut self, key: Vec<u8>, mut entry: Entry) {
-        if let Some(at) = entry.expires_at {
+        let at = entry.expires_at();
+        if let Some(at) = at {
             self.expiries.insert((at, key.clone()));
         }
-        let old_access = self.map.get(&key[..]).map(|e| e.access);
+        let old_access = self.entry(&key).map(|e| e.access);
         entry.access = crate::evict::on_store(entry.access, old_access, Instant::now());
-        match self.map.get_mut(&key[..]) {
+        match self.entry_mut(&key) {
             Some(old) => {
-                if let Some(old_at) = old.expires_at {
-                    if Some(old_at) != entry.expires_at {
+                let old_at = old.expires_at();
+                *old = entry;
+                if let Some(old_at) = old_at {
+                    if Some(old_at) != at {
                         self.expiries.remove(&(old_at, key));
                     }
                 }
-                *old = entry;
             }
-            None => {
-                let key: Arc<[u8]> = Arc::from(key);
-                self.index.insert(scan::hash(&key), Arc::clone(&key));
-                self.map.insert(key, entry);
-            }
+            None => self.map.push_new((key.into_boxed_slice(), entry)),
         }
     }
 
-    /// Drops `key` from the map and the scan index (not from `expiries`).
+    /// Drops `key` from the map (not from `expiries`).
     fn unlink(&mut self, key: &[u8]) -> Option<Entry> {
-        let entry = self.map.remove(key)?;
-        self.index.remove(scan::hash(key), key);
-        // Give memory back once the table is mostly empty (it never
-        // shrinks by itself), so evicting or deleting keys frees it.
-        if self.map.capacity() > 64 && self.map.len() * 4 < self.map.capacity() {
-            self.map.shrink_to(self.map.len() * 2);
-        }
-        Some(entry)
+        self.map.remove(key).map(|(_, e)| e)
     }
 
     /// Sets or clears the TTL of a live key. Returns false if the key does
@@ -272,7 +297,9 @@ impl Store {
         let Some(entry) = self.get(key) else {
             return false;
         };
-        let old_at = std::mem::replace(&mut entry.expires_at, at);
+        let old_at = entry.expires_at();
+        entry.expires_at = pack_deadline(at);
+        let at = normalize_deadline(at);
         if let Some(old_at) = old_at {
             self.expiries.remove(&(old_at, key.to_vec()));
         }
@@ -287,7 +314,7 @@ impl Store {
         let Some(entry) = self.unlink(key) else {
             return false;
         };
-        if let Some(at) = entry.expires_at {
+        if let Some(at) = entry.expires_at() {
             self.expiries.remove(&(at, key.to_vec()));
         }
         !entry.is_expired(Instant::now())
@@ -297,7 +324,7 @@ impl Store {
     pub fn take(&mut self, key: &[u8]) -> Option<Entry> {
         self.get(key)?;
         let entry = self.unlink(key)?;
-        if let Some(at) = entry.expires_at {
+        if let Some(at) = entry.expires_at() {
             self.expiries.remove(&(at, key.to_vec()));
         }
         Some(entry)
@@ -306,8 +333,7 @@ impl Store {
     /// Deletes `key` if it holds a collection that has become empty.
     pub fn remove_if_empty(&mut self, key: &[u8]) {
         if self
-            .map
-            .get(key)
+            .entry(key)
             .is_some_and(|e| e.value.is_empty_collection())
         {
             self.remove(key);
@@ -341,27 +367,24 @@ impl Store {
     }
 
     pub fn clear(&mut self) {
-        self.map = HashMap::new();
+        self.map = Table::default();
         self.expiries.clear();
-        self.index.clear();
     }
 
     /// One SCAN step from `cursor`: live keys from about `count` keys'
     /// worth of the index, and the next cursor. Expired keys found on the
     /// way are deleted.
     pub fn scan(&mut self, cursor: u64, count: usize) -> (Vec<Vec<u8>>, u64) {
-        let mut found = Vec::new();
-        let next = self
-            .index
-            .scan(cursor, count, |k| found.push(Arc::clone(k)));
+        let (items, next) = self.map.scan_paged(cursor, count);
+        let found: Vec<Vec<u8>> = items.into_iter().map(|(k, _)| k.to_vec()).collect();
         let now = Instant::now();
         let mut live = Vec::with_capacity(found.len());
         for key in found {
-            if self.map.get(&key).is_some_and(|e| e.is_expired(now)) {
+            if self.entry(&key).is_some_and(|e| e.is_expired(now)) {
                 self.remove(&key);
                 self.expired += 1;
             } else {
-                live.push(key.to_vec());
+                live.push(key);
             }
         }
         (live, next)
@@ -370,9 +393,9 @@ impl Store {
     /// A random live key, if there is one.
     pub fn random_key(&mut self) -> Option<Vec<u8>> {
         for _ in 0..100 {
-            let key = Arc::clone(self.index.random(scan::random_u64())?);
+            let key = self.map.random(scan::random_u64())?.0.to_vec();
             if self.get(&key).is_some() {
-                return Some(key.to_vec());
+                return Some(key);
             }
         }
         // Mostly expired keys: fall back to a full walk.

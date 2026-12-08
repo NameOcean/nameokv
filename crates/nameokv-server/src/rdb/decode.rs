@@ -113,7 +113,7 @@ impl<'a> Reader<'a> {
                 for _ in 0..n {
                     list.push_back(self.string()?);
                 }
-                Value::List(list)
+                Value::List(Box::new(list))
             }
             TYPE_SET => {
                 let n = self.count()?;
@@ -158,7 +158,7 @@ impl<'a> Reader<'a> {
                         .collect(),
                 ))
             }
-            TYPE_LIST_ZIPLIST => Value::List(self.packed(packed::ziplist)?.into()),
+            TYPE_LIST_ZIPLIST => Value::List(Box::new(self.packed(packed::ziplist)?.into())),
             TYPE_SET_LISTPACK => Value::Set(Box::new(
                 self.packed(packed::listpack)?.into_iter().collect(),
             )),
@@ -206,7 +206,7 @@ impl<'a> Reader<'a> {
                         _ => return Err(RdbError::Corrupt("unknown quicklist container")),
                     }
                 }
-                Value::List(list)
+                Value::List(Box::new(list))
             }
             other => return Err(RdbError::Unsupported(type_name(other))),
         })

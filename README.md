@@ -90,7 +90,7 @@ Tested by killing the server with `kill -9` while 50 clients write: every acknow
 
 `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` give the reference server's guarantee: every element that exists for the whole scan is returned, however much the data changes in between. The cursor is a position in hash space, not in a table, so it stays valid when the keyspace grows, shrinks or rehashes.
 
-- `SCAN` uses a small index of the keyspace (about 40 bytes per key), so each call does work in proportion to `COUNT`, not to the number of keys.
+- The keyspace, hashes and sets are stored in hash order, so each `SCAN`/`HSCAN`/`SSCAN` call does work in proportion to `COUNT`, not to the size of the collection; `ZSCAN` uses the sorted set's member index the same way.
 - `HSCAN`, `SSCAN` and `ZSCAN` return collections of up to 128 elements in one call, like the reference server's compact encodings. Larger collections take about 32 calls, and each call walks the whole collection, so very large collections cost more per call than in the reference server.
 - `OBJECT ENCODING` reports the encoding the reference server would use at its default limits. `OBJECT IDLETIME` (and `OBJECT FREQ` under an LFU policy) report real access data.
 
@@ -125,7 +125,9 @@ Only the `default` user exists, as with `requirepass` upstream; ACL users are pl
 - Every key carries an LRU clock (100 ms resolution) or an LFU counter (logarithmic, decaying once a minute). Reads and writes update it; `OBJECT` doesn't.
 - `INFO` reports `used_memory`, `used_memory_peak`, `maxmemory`, `maxmemory_policy` and `evicted_keys`. `MEMORY USAGE key [SAMPLES n]` estimates one key; `MEMORY STATS|DOCTOR|PURGE|MALLOC-STATS|HELP` exist.
 
-Per key, NameoKV currently uses more memory than the reference server (about 295 bytes against 176 for a 100-byte string value), so the same `maxmemory` holds fewer keys. Making the keyspace more compact is on the roadmap.
+Per key, NameoKV uses somewhat more memory than the reference server (about 200 bytes against 158 for a 100-byte string value, 90 against 62 for a tiny one), so the same `maxmemory` holds a little fewer keys.
+
+The keyspace, hashes and sets grow and shrink incrementally: a resize moves a few slots on each write instead of all at once, so there is no pause and no one-off memory spike when a table doubles at millions of keys (worst-case `SET` latency while growing to 4M keys: 0.25 ms).
 
 ## Blocking commands
 

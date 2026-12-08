@@ -84,22 +84,27 @@ the reference server.
     (2026-12-08); its tuning directives are accepted and ignored, and the
     ones we can't honour (`rename-command`, ACL users, unix sockets, TLS,
     replication, keyspace notifications, `daemonize yes`) stop startup.
-11. [ ] **Data-structure performance**: O(log n) rank and index lookups with
-    an order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
-    `ZREMRANGEBYRANK`. (Done: the keyspace lock is held across a
-    pipelined batch, up to 128 commands, instead of taken per command.
-    Done 2026-12-08: sorted sets are a B+tree with subtree counts, so
-    `ZRANK`, `ZRANGE` by index or with `LIMIT`, `ZCOUNT`, `ZLEXCOUNT` and
-    the reverse ranges are O(log n): on 1M members 60-1000x faster than
-    before, on par with the reference server, and `ZADD`/`ZINCRBY` 25%
-    faster than it.)
-    Cursor indexes for large hashes, sets and sorted sets,
-    so `HSCAN`/`SSCAN`/`ZSCAN` don't walk the whole collection each call.
-    Incremental rehashing of the keyspace and scan index, to avoid pauses
-    (and a one-off spike past `maxmemory`) when they double at millions of
-    keys. A more compact keyspace: about 295 bytes per small string key
-    against the reference server's 176 (slot size, separate scan index,
-    `Arc` key header).
+11. [x] **Data-structure performance**: O(log n) rank and index lookups,
+    cursor indexes for scans, incremental rehashing, a compact keyspace.
+    Done 2026-12-08 (numbers measured that day on an M-series Mac,
+    pipelined `redis-benchmark`):
+    - The keyspace lock is held across a pipelined batch, up to 128
+      commands, instead of taken per command.
+    - Sorted sets are a B+tree with subtree counts, so `ZRANK`, `ZRANGE` by
+      index or with `LIMIT`, `ZCOUNT`, `ZLEXCOUNT` and the reverse ranges
+      are O(log n): on 1M members 60-1000x faster than before, on par with
+      the reference server; `ZADD`/`ZINCRBY` faster than it.
+    - The keyspace, hashes, sets and the zset member index share one
+      hash-ordered open-addressing table (`table.rs`): scans cost O(COUNT)
+      (`HSCAN` on 1M fields 24 -> 102k req/s, reference 39k; `SSCAN` 33 ->
+      171k, reference 73k), `SPOP`/`SRANDMEMBER` are O(1).
+    - Resizes migrate 16 slots per write, so growing to 4M keys has a
+      worst-case `SET` latency of 0.25 ms (was 212 ms; reference 1.1 ms)
+      and no memory spike.
+    - Bytes per key: tiny string 250 -> 90 (reference 62), 100-byte string
+      342 -> 199 (reference 158); 1M-field hash + 1M-member set 176 ->
+      127 MB (reference 77 MB). Remaining gap: inline small keys and
+      values instead of separate heap allocations.
 12. [ ] **Compatibility testing**: a CI matrix running real client test
     suites or smoke tests (redis-py, ioredis, node-redis, go-redis, Jedis),
     plus Celery, Sidekiq and BullMQ end-to-end jobs (BullMQ is the heaviest

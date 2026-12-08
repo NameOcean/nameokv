@@ -26,7 +26,11 @@ fn sample_store() -> Store {
     );
     s.set(
         b("list"),
-        Entry::new(Value::List(VecDeque::from([b("a"), b("1"), b("")]))),
+        Entry::new(Value::List(Box::new(VecDeque::from([
+            b("a"),
+            b("1"),
+            b(""),
+        ])))),
     );
     s.set(
         b("set"),

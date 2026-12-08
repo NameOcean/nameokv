@@ -9,7 +9,7 @@ use super::{
 use crate::db::{Store, Value};
 
 fn new_list() -> Value {
-    Value::List(VecDeque::new())
+    Value::List(Box::default())
 }
 
 /// Resolves a possibly negative index into the list.

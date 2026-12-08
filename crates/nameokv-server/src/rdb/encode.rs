@@ -137,7 +137,7 @@ fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
         Value::Str(v) => w.string(v)?,
         Value::List(list) => {
             w.len(list.len() as u64)?;
-            for item in list {
+            for item in list.iter() {
                 w.string(item)?;
             }
         }
