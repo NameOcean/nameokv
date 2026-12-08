@@ -366,7 +366,7 @@ startup() {
   # One RDB loaded by every server with a warm page cache; time from exec to
   # the first PONG. NameoKV writes it (RDB 11, memtier-filled, 100 B values):
   # Redis 8.12 writes RDB 17, which Valkey 9.2 and NameoKV can't read.
-  local rdb="$DATA/startup-$STARTUP_KEYS.rdb"
+  local rdb="$DATA/startup-nameokv-$STARTUP_KEYS.rdb"
   if [[ ! -f $rdb ]]; then
     local keep=$CUR; CUR=gen
     start_server nameokv "$DATA/gen"
