@@ -10,6 +10,7 @@ pub mod config;
 pub mod db;
 pub mod evict;
 pub mod glob;
+pub mod hll;
 pub mod persist;
 pub mod pubsub;
 pub mod rdb;

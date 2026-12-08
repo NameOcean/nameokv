@@ -50,6 +50,45 @@ impl Bound {
     }
 }
 
+/// A lexicographic range end: `-`, `+`, `[member` or `(member`.
+#[derive(Debug, Clone)]
+pub enum LexBound {
+    NegInf,
+    PosInf,
+    Inclusive(Vec<u8>),
+    Exclusive(Vec<u8>),
+}
+
+impl LexBound {
+    pub fn parse(raw: &[u8]) -> Option<LexBound> {
+        match raw.split_first() {
+            Some((b'-', [])) => Some(LexBound::NegInf),
+            Some((b'+', [])) => Some(LexBound::PosInf),
+            Some((b'[', rest)) => Some(LexBound::Inclusive(rest.to_vec())),
+            Some((b'(', rest)) => Some(LexBound::Exclusive(rest.to_vec())),
+            _ => None,
+        }
+    }
+
+    fn admits_from_below(&self, m: &[u8]) -> bool {
+        match self {
+            LexBound::NegInf => true,
+            LexBound::PosInf => false,
+            LexBound::Inclusive(v) => m >= v.as_slice(),
+            LexBound::Exclusive(v) => m > v.as_slice(),
+        }
+    }
+
+    fn admits_from_above(&self, m: &[u8]) -> bool {
+        match self {
+            LexBound::NegInf => false,
+            LexBound::PosInf => true,
+            LexBound::Inclusive(v) => m <= v.as_slice(),
+            LexBound::Exclusive(v) => m < v.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ZSet {
     scores: HashMap<Vec<u8>, f64>,
@@ -123,6 +162,31 @@ impl ZSet {
             .rev()
             .skip_while(move |(_, s)| !max.admits_from_above(*s))
             .take_while(move |(_, s)| min.admits_from_below(*s))
+    }
+
+    /// Members between `min` and `max` by member name, ascending. Meant
+    /// for sets whose members all share one score (as upstream, the result
+    /// is unspecified otherwise).
+    pub fn range_by_lex<'a>(
+        &'a self,
+        min: &'a LexBound,
+        max: &'a LexBound,
+    ) -> impl Iterator<Item = (&'a [u8], f64)> + 'a {
+        self.iter()
+            .skip_while(move |(m, _)| !min.admits_from_below(m))
+            .take_while(move |(m, _)| max.admits_from_above(m))
+    }
+
+    /// Same as [`range_by_lex`](Self::range_by_lex) but descending.
+    pub fn rev_range_by_lex<'a>(
+        &'a self,
+        min: &'a LexBound,
+        max: &'a LexBound,
+    ) -> impl Iterator<Item = (&'a [u8], f64)> + 'a {
+        self.iter()
+            .rev()
+            .skip_while(move |(m, _)| !max.admits_from_above(m))
+            .take_while(move |(m, _)| min.admits_from_below(m))
     }
 
     pub fn pop_min(&mut self) -> Option<(Vec<u8>, f64)> {

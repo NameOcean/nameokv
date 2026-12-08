@@ -1,11 +1,13 @@
 use nameokv_protocol::Frame;
 
+use std::collections::HashMap;
+
 use super::{
     Args, fmt_f64, index_range, lookup, lookup_or_create, not_float, not_integer, not_positive,
-    parse_f64, parse_i64, syntax_error,
+    parse_f64, parse_i64, random_below, syntax_error, wrong_type,
 };
-use crate::db::{Store, Value};
-use crate::zset::Bound;
+use crate::db::{Entry, Store, Value};
+use crate::zset::{Bound, LexBound, ZSet};
 
 fn new_zset() -> Value {
     Value::ZSet(Box::default())
@@ -26,6 +28,10 @@ fn parse_bound(raw: &[u8]) -> Option<Bound> {
 
 fn bad_bound() -> Frame {
     Frame::error("ERR min or max is not a float")
+}
+
+fn bad_lex_bound() -> Frame {
+    Frame::error("ERR min or max not valid string range item")
 }
 
 /// `ZADD key [NX|XX] [GT|LT] [CH] [INCR] score member [score member ...]`
@@ -191,139 +197,182 @@ pub(super) fn zrank(s: &mut Store, a: &Args, rev: bool) -> Frame {
     }
 }
 
-/// A parsed range request shared by `ZRANGE` and its legacy variants.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum By {
+    Rank,
+    Score,
+    Lex,
+}
+
+/// A parsed range request shared by `ZRANGE`, `ZRANGESTORE` and the legacy
+/// variants. `None` for `by`/`rev` means the option may still be given.
 struct RangeQuery<'a> {
     start: &'a [u8],
     stop: &'a [u8],
-    by_score: bool,
-    rev: bool,
+    by: Option<By>,
+    rev: Option<bool>,
     limit: Option<(i64, i64)>,
     with_scores: bool,
 }
 
-fn run_range(s: &mut Store, key: &[u8], q: RangeQuery) -> Frame {
-    if q.limit.is_some() && !q.by_score {
-        return Frame::error(
-            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
-        );
-    }
-    let items: Vec<(Vec<u8>, f64)> = if q.by_score {
-        // With REV the arguments come as `max min`.
-        let (min_raw, max_raw) = if q.rev {
-            (q.stop, q.start)
-        } else {
-            (q.start, q.stop)
-        };
-        let (Some(min), Some(max)) = (parse_bound(min_raw), parse_bound(max_raw)) else {
-            return bad_bound();
-        };
-        let Some(z) = tri!(lookup(s, key, Value::as_zset_mut)) else {
-            return Frame::Array(vec![]);
-        };
-        let (offset, count) = q.limit.unwrap_or((0, -1));
-        if offset < 0 {
-            return Frame::Array(vec![]);
+impl<'a> RangeQuery<'a> {
+    fn new(start: &'a [u8], stop: &'a [u8], by: Option<By>, rev: Option<bool>) -> Self {
+        RangeQuery {
+            start,
+            stop,
+            by,
+            rev,
+            limit: None,
+            with_scores: false,
         }
-        let count = if count < 0 {
-            usize::MAX
-        } else {
-            count as usize
-        };
-        let it: Box<dyn Iterator<Item = (&[u8], f64)>> = if q.rev {
-            Box::new(z.rev_range_by_score(min, max))
-        } else {
-            Box::new(z.range_by_score(min, max))
-        };
-        it.skip(offset as usize)
-            .take(count)
-            .map(|(m, sc)| (m.to_vec(), sc))
-            .collect()
-    } else {
-        let (Some(start), Some(stop)) = (parse_i64(q.start), parse_i64(q.stop)) else {
-            return not_integer();
-        };
-        let Some(z) = tri!(lookup(s, key, Value::as_zset_mut)) else {
-            return Frame::Array(vec![]);
-        };
-        let Some((from, to)) = index_range(start, stop, z.len()) else {
-            return Frame::Array(vec![]);
-        };
-        let it: Box<dyn Iterator<Item = (&[u8], f64)>> = if q.rev {
-            Box::new(z.iter().rev())
-        } else {
-            Box::new(z.iter())
-        };
-        it.skip(from)
-            .take(to - from + 1)
-            .map(|(m, sc)| (m.to_vec(), sc))
-            .collect()
-    };
+    }
 
-    let mut out = Vec::with_capacity(items.len() * if q.with_scores { 2 } else { 1 });
+    /// Parses trailing `BYSCORE|BYLEX`, `REV`, `LIMIT offset count` and
+    /// `WITHSCORES` (not for the `STORE` form). An option fixed by the
+    /// command itself, or given twice, is a syntax error.
+    fn parse_options(&mut self, opts: &Args, store: bool) -> Result<(), Frame> {
+        let mut i = 0;
+        while i < opts.len() {
+            match opts[i].to_ascii_uppercase().as_slice() {
+                b"WITHSCORES" if !store => self.with_scores = true,
+                b"BYSCORE" if self.by.is_none() => self.by = Some(By::Score),
+                b"BYLEX" if self.by.is_none() => self.by = Some(By::Lex),
+                b"REV" if self.rev.is_none() => self.rev = Some(true),
+                b"LIMIT" if i + 2 < opts.len() => {
+                    match (parse_i64(&opts[i + 1]), parse_i64(&opts[i + 2])) {
+                        (Some(off), Some(cnt)) => self.limit = Some((off, cnt)),
+                        _ => return Err(not_integer()),
+                    }
+                    i += 2;
+                }
+                _ => return Err(syntax_error()),
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+enum Range {
+    Rank(i64, i64),
+    Score(Bound, Bound),
+    Lex(LexBound, LexBound),
+}
+
+/// The members (with scores) a range query selects, in reply order.
+fn select(s: &mut Store, key: &[u8], q: &RangeQuery) -> Result<Vec<(Vec<u8>, f64)>, Frame> {
+    let by = q.by.unwrap_or(By::Rank);
+    let rev = q.rev.unwrap_or(false);
+    if q.with_scores && by == By::Lex {
+        return Err(Frame::error(
+            "ERR syntax error, WITHSCORES not supported in combination with BYLEX",
+        ));
+    }
+    if by == By::Rank && q.limit.is_some_and(|l| l != (0, -1)) {
+        return Err(Frame::error(
+            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+        ));
+    }
+    // With REV, score and lex ranges come as `max min`.
+    let (lo, hi) = if rev && by != By::Rank {
+        (q.stop, q.start)
+    } else {
+        (q.start, q.stop)
+    };
+    let range = match by {
+        By::Rank => match (parse_i64(lo), parse_i64(hi)) {
+            (Some(a), Some(b)) => Range::Rank(a, b),
+            _ => return Err(not_integer()),
+        },
+        By::Score => match (parse_bound(lo), parse_bound(hi)) {
+            (Some(a), Some(b)) => Range::Score(a, b),
+            _ => return Err(bad_bound()),
+        },
+        By::Lex => match (LexBound::parse(lo), LexBound::parse(hi)) {
+            (Some(a), Some(b)) => Range::Lex(a, b),
+            _ => return Err(bad_lex_bound()),
+        },
+    };
+    let Some(z) = lookup(s, key, Value::as_zset_mut)? else {
+        return Ok(vec![]);
+    };
+    let (offset, count) = q.limit.unwrap_or((0, -1));
+    if offset < 0 {
+        return Ok(vec![]);
+    }
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    let it: Box<dyn Iterator<Item = (&[u8], f64)>> = match (&range, rev) {
+        (Range::Rank(start, stop), _) => {
+            let Some((from, to)) = index_range(*start, *stop, z.len()) else {
+                return Ok(vec![]);
+            };
+            let all: Box<dyn Iterator<Item = (&[u8], f64)>> = if rev {
+                Box::new(z.iter().rev())
+            } else {
+                Box::new(z.iter())
+            };
+            Box::new(all.skip(from).take(to - from + 1))
+        }
+        (Range::Score(min, max), false) => Box::new(z.range_by_score(*min, *max)),
+        (Range::Score(min, max), true) => Box::new(z.rev_range_by_score(*min, *max)),
+        (Range::Lex(min, max), false) => Box::new(z.range_by_lex(min, max)),
+        (Range::Lex(min, max), true) => Box::new(z.rev_range_by_lex(min, max)),
+    };
+    Ok(it
+        .skip(offset as usize)
+        .take(count)
+        .map(|(m, sc)| (m.to_vec(), sc))
+        .collect())
+}
+
+fn members_reply(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Frame {
+    let mut out = Vec::with_capacity(items.len() * if with_scores { 2 } else { 1 });
     for (member, score) in items {
         out.push(Frame::Bulk(member));
-        if q.with_scores {
+        if with_scores {
             out.push(score_reply(score));
         }
     }
     Frame::Array(out)
 }
 
-/// Parses trailing `LIMIT offset count`, `WITHSCORES` and, for `ZRANGE`,
-/// `BYSCORE`/`REV`.
-fn parse_range_options(opts: &Args, q: &mut RangeQuery, modern: bool) -> Result<(), Frame> {
-    let mut i = 0;
-    while i < opts.len() {
-        match opts[i].to_ascii_uppercase().as_slice() {
-            b"WITHSCORES" => q.with_scores = true,
-            b"BYSCORE" if modern => q.by_score = true,
-            b"REV" if modern => q.rev = true,
-            b"LIMIT" => {
-                let (Some(off), Some(cnt)) = (opts.get(i + 1), opts.get(i + 2)) else {
-                    return Err(syntax_error());
-                };
-                match (parse_i64(off), parse_i64(cnt)) {
-                    (Some(off), Some(cnt)) => q.limit = Some((off, cnt)),
-                    _ => return Err(not_integer()),
-                }
-                i += 2;
-            }
-            _ => return Err(syntax_error()),
-        }
-        i += 1;
+/// Replaces `dst` with a sorted set of `items` (deletes it if empty) and
+/// returns the new size.
+fn store_zset(s: &mut Store, dst: &[u8], items: impl IntoIterator<Item = (Vec<u8>, f64)>) -> Frame {
+    let mut z = ZSet::default();
+    for (m, sc) in items {
+        z.insert(m, sc);
     }
-    Ok(())
+    let len = z.len();
+    if len == 0 {
+        s.remove(dst);
+    } else {
+        s.set(dst.to_vec(), Entry::new(Value::ZSet(Box::new(z))));
+    }
+    Frame::Integer(len as i64)
 }
 
-/// `ZRANGE key start stop [BYSCORE] [REV] [LIMIT offset count] [WITHSCORES]`
+/// `ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]`
 pub(super) fn zrange(s: &mut Store, a: &Args) -> Frame {
-    let mut q = RangeQuery {
-        start: &a[2],
-        stop: &a[3],
-        by_score: false,
-        rev: false,
-        limit: None,
-        with_scores: false,
-    };
-    tri!(parse_range_options(&a[4..], &mut q, true));
-    run_range(s, &a[1], q)
+    let mut q = RangeQuery::new(&a[2], &a[3], None, None);
+    tri!(q.parse_options(&a[4..], false));
+    members_reply(tri!(select(s, &a[1], &q)), q.with_scores)
 }
 
-/// `ZREVRANGE`, `ZRANGEBYSCORE` and `ZREVRANGEBYSCORE`.
-pub(super) fn zrange_legacy(s: &mut Store, a: &Args, by_score: bool, rev: bool) -> Frame {
-    let mut q = RangeQuery {
-        start: &a[2],
-        stop: &a[3],
-        by_score,
-        rev,
-        limit: None,
-        with_scores: false,
-    };
-    tri!(parse_range_options(&a[4..], &mut q, false));
-    if !by_score && q.limit.is_some() {
-        return syntax_error();
-    }
-    run_range(s, &a[1], q)
+/// `ZRANGESTORE dst src min max [BYSCORE|BYLEX] [REV] [LIMIT offset count]`
+pub(super) fn zrangestore(s: &mut Store, a: &Args) -> Frame {
+    let mut q = RangeQuery::new(&a[3], &a[4], None, None);
+    tri!(q.parse_options(&a[5..], true));
+    let items = tri!(select(s, &a[2], &q));
+    store_zset(s, &a[1], items)
+}
+
+/// `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX` and
+/// `ZREVRANGEBYLEX`.
+pub(super) fn zrange_legacy(s: &mut Store, a: &Args, by: By, rev: bool) -> Frame {
+    let mut q = RangeQuery::new(&a[2], &a[3], Some(by), Some(rev));
+    tri!(q.parse_options(&a[4..], false));
+    members_reply(tri!(select(s, &a[1], &q)), q.with_scores)
 }
 
 /// `ZPOPMIN`/`ZPOPMAX key [count]`.
@@ -390,4 +439,282 @@ pub(super) fn zremrangebyrank(s: &mut Store, a: &Args) -> Frame {
     }
     s.remove_if_empty(&a[1]);
     Frame::Integer(doomed.len() as i64)
+}
+
+fn lex_range(a: &Args) -> Result<(LexBound, LexBound), Frame> {
+    match (LexBound::parse(&a[2]), LexBound::parse(&a[3])) {
+        (Some(min), Some(max)) => Ok((min, max)),
+        _ => Err(bad_lex_bound()),
+    }
+}
+
+/// `ZLEXCOUNT key min max`
+pub(super) fn zlexcount(s: &mut Store, a: &Args) -> Frame {
+    let (min, max) = tri!(lex_range(a));
+    let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
+        return Frame::Integer(0);
+    };
+    Frame::Integer(z.range_by_lex(&min, &max).count() as i64)
+}
+
+/// `ZREMRANGEBYLEX key min max`
+pub(super) fn zremrangebylex(s: &mut Store, a: &Args) -> Frame {
+    let (min, max) = tri!(lex_range(a));
+    let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
+        return Frame::Integer(0);
+    };
+    let doomed: Vec<Vec<u8>> = z
+        .range_by_lex(&min, &max)
+        .map(|(m, _)| m.to_vec())
+        .collect();
+    for m in &doomed {
+        z.remove(m);
+    }
+    s.remove_if_empty(&a[1]);
+    Frame::Integer(doomed.len() as i64)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SetOp {
+    Union,
+    Inter,
+    Diff,
+    /// `ZINTERCARD`: the size of the intersection only.
+    InterCard,
+}
+
+#[derive(Clone, Copy)]
+enum Aggregate {
+    Sum,
+    Min,
+    Max,
+}
+
+fn aggregate(how: Aggregate, acc: &mut f64, v: f64) {
+    *acc = match how {
+        // inf + -inf: upstream makes it 0.
+        Aggregate::Sum => nan_to_zero(*acc + v),
+        Aggregate::Min => acc.min(v),
+        Aggregate::Max => acc.max(v),
+    };
+}
+
+fn nan_to_zero(v: f64) -> f64 {
+    if v.is_nan() { 0.0 } else { v }
+}
+
+/// An input of `ZUNION` and friends: a sorted set, or a set whose members
+/// all score 1. A missing key is empty.
+fn read_input(s: &mut Store, key: &[u8]) -> Result<HashMap<Vec<u8>, f64>, Frame> {
+    Ok(match s.get(key).map(|e| &e.value) {
+        None => HashMap::new(),
+        Some(Value::ZSet(z)) => z.iter().map(|(m, sc)| (m.to_vec(), sc)).collect(),
+        Some(Value::Set(set)) => set.iter().map(|m| (m.clone(), 1.0)).collect(),
+        Some(_) => return Err(wrong_type()),
+    })
+}
+
+/// `ZUNION|ZINTER|ZDIFF numkeys key ... [WEIGHTS w ...] [AGGREGATE SUM|MIN|MAX]
+/// [WITHSCORES]`, their `STORE` forms (`dst` first, no `WITHSCORES`) and
+/// `ZINTERCARD numkeys key ... [LIMIT limit]`.
+pub(super) fn zsetop(s: &mut Store, a: &Args, op: SetOp, store: bool) -> Frame {
+    let base = if store { 2 } else { 1 };
+    let Some(numkeys) = parse_i64(&a[base]) else {
+        return not_integer();
+    };
+    if numkeys < 1 {
+        return Frame::error(format!(
+            "ERR at least 1 input key is needed for '{}' command",
+            String::from_utf8_lossy(&a[0]).to_ascii_lowercase()
+        ));
+    }
+    let first = base + 1;
+    if numkeys as u64 > (a.len() - first) as u64 {
+        return syntax_error();
+    }
+    let n = numkeys as usize;
+    // Upstream checks the key types before the options.
+    let mut inputs = Vec::with_capacity(n);
+    for key in &a[first..first + n] {
+        inputs.push(tri!(read_input(s, key)));
+    }
+    let mut weights = vec![1.0; n];
+    let mut how = Aggregate::Sum;
+    let mut with_scores = false;
+    let mut limit = 0usize;
+    let weighted = matches!(op, SetOp::Union | SetOp::Inter);
+    let mut j = first + n;
+    while j < a.len() {
+        let remaining = a.len() - j;
+        let opt = a[j].to_ascii_uppercase();
+        match opt.as_slice() {
+            b"WEIGHTS" if weighted && remaining > n => {
+                for (w, raw) in weights.iter_mut().zip(&a[j + 1..=j + n]) {
+                    let Some(v) = parse_f64(raw) else {
+                        return Frame::error("ERR weight value is not a float");
+                    };
+                    *w = v;
+                }
+                j += n;
+            }
+            b"AGGREGATE" if weighted && remaining >= 2 => {
+                how = match a[j + 1].to_ascii_uppercase().as_slice() {
+                    b"SUM" => Aggregate::Sum,
+                    b"MIN" => Aggregate::Min,
+                    b"MAX" => Aggregate::Max,
+                    _ => return syntax_error(),
+                };
+                j += 1;
+            }
+            b"WITHSCORES" if !store && op != SetOp::InterCard => with_scores = true,
+            b"LIMIT" if op == SetOp::InterCard && remaining >= 2 => {
+                match parse_i64(&a[j + 1]) {
+                    Some(l) if l >= 0 => limit = l as usize,
+                    _ => return Frame::error("ERR LIMIT can't be negative"),
+                }
+                j += 1;
+            }
+            _ => return syntax_error(),
+        }
+        j += 1;
+    }
+
+    let mut sources: Vec<(HashMap<Vec<u8>, f64>, f64)> = inputs.into_iter().zip(weights).collect();
+    if op != SetOp::Diff {
+        // Smallest first, as upstream (it decides the order of the sums).
+        sources.sort_by_key(|(m, _)| m.len());
+    }
+    let result: HashMap<Vec<u8>, f64> = match op {
+        SetOp::Union => {
+            let mut acc: HashMap<Vec<u8>, f64> = HashMap::new();
+            for (src, w) in &sources {
+                for (m, sc) in src {
+                    let v = nan_to_zero(sc * w);
+                    match acc.get_mut(m) {
+                        Some(old) => aggregate(how, old, v),
+                        None => {
+                            acc.insert(m.clone(), v);
+                        }
+                    }
+                }
+            }
+            acc
+        }
+        SetOp::Inter | SetOp::InterCard => {
+            let (head, rest) = sources.split_first().expect("at least one input");
+            let mut acc = HashMap::new();
+            'members: for (m, sc) in &head.0 {
+                let mut score = nan_to_zero(sc * head.1);
+                for (src, w) in rest {
+                    match src.get(m) {
+                        Some(other) => aggregate(how, &mut score, other * w),
+                        None => continue 'members,
+                    }
+                }
+                acc.insert(m.clone(), score);
+                if op == SetOp::InterCard && limit > 0 && acc.len() >= limit {
+                    break;
+                }
+            }
+            acc
+        }
+        SetOp::Diff => {
+            let (head, rest) = sources.split_first_mut().expect("at least one input");
+            let mut acc = std::mem::take(&mut head.0);
+            acc.retain(|m, _| rest.iter().all(|(src, _)| !src.contains_key(m)));
+            acc
+        }
+    };
+    if op == SetOp::InterCard {
+        return Frame::Integer(result.len() as i64);
+    }
+    if store {
+        return store_zset(s, &a[1], result);
+    }
+    let mut z = ZSet::default();
+    for (m, sc) in result {
+        z.insert(m, sc);
+    }
+    members_reply(
+        z.iter().map(|(m, sc)| (m.to_vec(), sc)).collect(),
+        with_scores,
+    )
+}
+
+/// Parses the `count` of `ZRANDMEMBER`/`HRANDFIELD` and the optional
+/// `WITHSCORES`/`WITHVALUES` word after it.
+pub(super) fn parse_rand_count(a: &Args, with_word: &[u8]) -> Result<Option<(i64, bool)>, Frame> {
+    let Some(raw) = a.get(2) else {
+        return Ok(None);
+    };
+    let count = match parse_i64(raw) {
+        Some(i64::MIN) => {
+            return Err(Frame::error(
+                "ERR value is out of range, value must between -9223372036854775807 and \
+                 9223372036854775807",
+            ));
+        }
+        Some(n) => n,
+        None => return Err(not_integer()),
+    };
+    let with = match a.get(3) {
+        None => false,
+        Some(w) if a.len() == 4 && w.eq_ignore_ascii_case(with_word) => true,
+        Some(_) => return Err(syntax_error()),
+    };
+    if with && !(-(i64::MAX / 2)..=i64::MAX / 2).contains(&count) {
+        return Err(Frame::error("ERR value is out of range"));
+    }
+    Ok(Some((count, with)))
+}
+
+/// Indexes into `0..len` for a random pick of `count` items: with repeats
+/// for a negative count, distinct (at most `len`) for a positive one.
+pub(super) fn random_picks(len: usize, count: i64) -> Vec<usize> {
+    if len == 0 {
+        return vec![];
+    }
+    if count < 0 {
+        return (0..count.unsigned_abs())
+            .map(|_| random_below(len))
+            .collect();
+    }
+    let n = count as usize;
+    if n >= len {
+        // The whole collection, last first (as upstream).
+        return (0..len).rev().collect();
+    }
+    // Partial Fisher-Yates over the indexes.
+    let mut idx: Vec<usize> = (0..len).collect();
+    for i in 0..n {
+        let j = i + random_below(len - i);
+        idx.swap(i, j);
+    }
+    idx.truncate(n);
+    idx
+}
+
+/// `ZRANDMEMBER key [count [WITHSCORES]]`
+pub(super) fn zrandmember(s: &mut Store, a: &Args) -> Frame {
+    let count = tri!(parse_rand_count(a, b"WITHSCORES"));
+    let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
+        return match count {
+            None => Frame::Null,
+            Some(_) => Frame::Array(vec![]),
+        };
+    };
+    let all: Vec<(&[u8], f64)> = z.iter().collect();
+    match count {
+        None => Frame::Bulk(all[random_below(all.len())].0.to_vec()),
+        Some((count, with_scores)) => {
+            let picks = random_picks(all.len(), count);
+            members_reply(
+                picks
+                    .into_iter()
+                    .map(|i| (all[i].0.to_vec(), all[i].1))
+                    .collect(),
+                with_scores,
+            )
+        }
+    }
 }

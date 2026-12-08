@@ -184,6 +184,19 @@ pub fn on_store(new: u32, old: Option<u32>, now: Instant) -> u32 {
     }
 }
 
+/// The stamp for a key restored with `IDLETIME` (used under an LRU
+/// policy) or `FREQ` (under LFU); 0 ("stamp it as new") otherwise.
+pub fn restored(idle_secs: Option<u64>, freq: Option<u8>, now: Instant) -> u32 {
+    match (lfu(), idle_secs, freq) {
+        (false, Some(idle), _) => {
+            let back = (idle.saturating_mul(1000) / TICK_MS as u64).min(u64::from(!STAMPED)) as u32;
+            STAMPED | (ticks(now).wrapping_sub(back) & !STAMPED)
+        }
+        (true, _, Some(f)) => lfu_stamp(f, now),
+        _ => 0,
+    }
+}
+
 /// Seconds since the key was last accessed (`OBJECT IDLETIME`).
 pub fn idle_seconds(stamp: u32, now: Instant) -> u64 {
     u64::from(ticks(now).wrapping_sub(stamp & !STAMPED) & !STAMPED) * TICK_MS as u64 / 1000
@@ -219,6 +232,8 @@ pub fn over_limit(live: &crate::config::Live) -> bool {
 /// writes that can grow memory, as flagged by the reference server.
 pub const DENY_OOM: &[&[u8]] = &[
     b"APPEND",
+    b"BITFIELD",
+    b"BITOP",
     b"BLMOVE",
     b"BRPOPLPUSH",
     b"COPY",
@@ -241,20 +256,28 @@ pub const DENY_OOM: &[&[u8]] = &[
     b"LSET",
     b"MSET",
     b"MSETNX",
+    b"PFADD",
+    b"PFMERGE",
     b"PSETEX",
+    b"RESTORE",
     b"RPOPLPUSH",
     b"RPUSH",
     b"RPUSHX",
     b"SADD",
     b"SDIFFSTORE",
     b"SET",
+    b"SETBIT",
     b"SETEX",
     b"SETNX",
     b"SETRANGE",
     b"SINTERSTORE",
     b"SUNIONSTORE",
     b"ZADD",
+    b"ZDIFFSTORE",
     b"ZINCRBY",
+    b"ZINTERSTORE",
+    b"ZRANGESTORE",
+    b"ZUNIONSTORE",
 ];
 
 pub fn deny_oom(name: &[u8]) -> bool {

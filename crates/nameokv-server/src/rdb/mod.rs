@@ -18,8 +18,8 @@ use std::path::Path;
 
 use crate::db::Keyspace;
 
-pub use decode::{LoadStats, read, read_prefix};
-pub use encode::write;
+pub use decode::{LoadStats, RestoreError, read, read_prefix, restore};
+pub use encode::{dump, write};
 
 /// Version written into new files (`REDIS0011`).
 pub const WRITE_VERSION: u32 = 11;

@@ -114,47 +114,70 @@ fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&[u8], &Entry)>) -> io::Re
             w.byte(OP_EXPIRETIME_MS)?;
             w.bytes(&instant_to_unix_ms(at).to_le_bytes())?;
         }
-        match &entry.value {
-            Value::Str(v) => {
-                w.byte(TYPE_STRING)?;
-                w.string(key)?;
-                w.string(v)?;
+        w.byte(value_type(&entry.value))?;
+        w.string(key)?;
+        write_value(w, &entry.value)?;
+    }
+    Ok(())
+}
+
+/// The RDB type byte NameoKV writes for a value.
+fn value_type(value: &Value) -> u8 {
+    match value {
+        Value::Str(_) => TYPE_STRING,
+        Value::List(_) => TYPE_LIST,
+        Value::Set(_) => TYPE_SET,
+        Value::Hash(_) => TYPE_HASH,
+        Value::ZSet(_) => TYPE_ZSET_2,
+    }
+}
+
+fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
+    match value {
+        Value::Str(v) => w.string(v)?,
+        Value::List(list) => {
+            w.len(list.len() as u64)?;
+            for item in list {
+                w.string(item)?;
             }
-            Value::List(list) => {
-                w.byte(TYPE_LIST)?;
-                w.string(key)?;
-                w.len(list.len() as u64)?;
-                for item in list {
-                    w.string(item)?;
-                }
+        }
+        Value::Set(set) => {
+            w.len(set.len() as u64)?;
+            for member in set.iter() {
+                w.string(member)?;
             }
-            Value::Set(set) => {
-                w.byte(TYPE_SET)?;
-                w.string(key)?;
-                w.len(set.len() as u64)?;
-                for member in set.iter() {
-                    w.string(member)?;
-                }
+        }
+        Value::Hash(hash) => {
+            w.len(hash.len() as u64)?;
+            for (field, value) in hash.iter() {
+                w.string(field)?;
+                w.string(value)?;
             }
-            Value::Hash(hash) => {
-                w.byte(TYPE_HASH)?;
-                w.string(key)?;
-                w.len(hash.len() as u64)?;
-                for (field, value) in hash.iter() {
-                    w.string(field)?;
-                    w.string(value)?;
-                }
-            }
-            Value::ZSet(z) => {
-                w.byte(TYPE_ZSET_2)?;
-                w.string(key)?;
-                w.len(z.len() as u64)?;
-                for (member, score) in z.iter() {
-                    w.string(member)?;
-                    w.bytes(&score.to_le_bytes())?;
-                }
+        }
+        Value::ZSet(z) => {
+            w.len(z.len() as u64)?;
+            for (member, score) in z.iter() {
+                w.string(member)?;
+                w.bytes(&score.to_le_bytes())?;
             }
         }
     }
     Ok(())
+}
+
+/// A `DUMP` payload: the value's RDB type and encoding, then the RDB
+/// version (2 bytes) and a CRC64 of everything before it (8 bytes), both
+/// little-endian.
+pub fn dump(value: &Value) -> Vec<u8> {
+    let mut w = Crc {
+        inner: Vec::new(),
+        crc: 0,
+    };
+    // Writing to a Vec can't fail.
+    let _ = w.byte(value_type(value));
+    let _ = write_value(&mut w, value);
+    let _ = w.bytes(&(WRITE_VERSION as u16).to_le_bytes());
+    let crc = w.crc;
+    w.inner.extend_from_slice(&crc.to_le_bytes());
+    w.inner
 }

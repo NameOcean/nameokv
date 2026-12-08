@@ -351,3 +351,31 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError>
     }
     Ok((ks, stats, r.pos))
 }
+
+/// Why a `RESTORE` payload was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// Too short, from a newer RDB version, or the checksum doesn't match.
+    VersionOrChecksum,
+    /// The checksum is right but the value doesn't decode.
+    BadData,
+}
+
+/// Decodes a `DUMP` payload (from NameoKV or another server).
+pub fn restore(payload: &[u8]) -> Result<Value, RestoreError> {
+    let len = payload.len();
+    if len < 10 {
+        return Err(RestoreError::VersionOrChecksum);
+    }
+    let version = u16::from_le_bytes([payload[len - 10], payload[len - 9]]);
+    let crc = u64::from_le_bytes(payload[len - 8..].try_into().expect("8 bytes"));
+    if version as u32 > MAX_READ_VERSION || crc64::update(0, &payload[..len - 8]) != crc {
+        return Err(RestoreError::VersionOrChecksum);
+    }
+    let mut r = Reader {
+        buf: &payload[..len - 10],
+        pos: 0,
+    };
+    let kind = r.u8().map_err(|_| RestoreError::BadData)?;
+    r.value(kind).map_err(|_| RestoreError::BadData)
+}

@@ -4,7 +4,7 @@ use nameokv_protocol::Frame;
 
 use super::{Args, bulk_array, not_integer, parse_i64, syntax_error};
 use crate::clock::{deadline_in, instant_from_unix, instant_to_unix_ms, unix_now};
-use crate::db::{Keyspace, Store, Value};
+use crate::db::{Entry, Keyspace, Store, Value};
 
 pub(super) fn del(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(a[1..].iter().filter(|k| s.remove(k)).count() as i64)
@@ -292,4 +292,82 @@ pub(super) fn object(s: &mut Store, a: &Args) -> Frame {
              will take some time to adjust.",
         ),
     }
+}
+
+/// `DUMP key`
+pub(super) fn dump(s: &mut Store, a: &Args) -> Frame {
+    match s.get(&a[1]) {
+        Some(entry) => Frame::Bulk(crate::rdb::dump(&entry.value)),
+        None => Frame::Null,
+    }
+}
+
+/// `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds]
+/// [FREQ frequency]`
+pub(super) fn restore(s: &mut Store, a: &Args) -> Frame {
+    let (mut replace, mut absttl) = (false, false);
+    let (mut idle, mut freq): (Option<u64>, Option<u8>) = (None, None);
+    let mut i = 4;
+    while i < a.len() {
+        let opt = a[i].to_ascii_uppercase();
+        let next = a.get(i + 1);
+        match opt.as_slice() {
+            b"REPLACE" => replace = true,
+            b"ABSTTL" => absttl = true,
+            b"IDLETIME" if next.is_some() && freq.is_none() => {
+                match parse_i64(next.expect("checked")) {
+                    Some(n) if n >= 0 => idle = Some(n as u64),
+                    Some(_) => return Frame::error("ERR Invalid IDLETIME value, must be >= 0"),
+                    None => return not_integer(),
+                }
+                i += 1;
+            }
+            b"FREQ" if next.is_some() && idle.is_none() => {
+                match parse_i64(next.expect("checked")) {
+                    Some(n) if (0..=255).contains(&n) => freq = Some(n as u8),
+                    Some(_) => {
+                        return Frame::error("ERR Invalid FREQ value, must be >= 0 and <= 255");
+                    }
+                    None => return not_integer(),
+                }
+                i += 1;
+            }
+            _ => return syntax_error(),
+        }
+        i += 1;
+    }
+    if !replace && s.contains(&a[1]) {
+        return Frame::error("BUSYKEY Target key name already exists.");
+    }
+    let ttl = match parse_i64(&a[2]) {
+        Some(t) if t >= 0 => t,
+        Some(_) => return Frame::error("ERR Invalid TTL value, must be >= 0"),
+        None => return not_integer(),
+    };
+    let value = match crate::rdb::restore(&a[3]) {
+        Ok(v) => v,
+        Err(crate::rdb::RestoreError::VersionOrChecksum) => {
+            return Frame::error("ERR DUMP payload version or checksum are wrong");
+        }
+        Err(crate::rdb::RestoreError::BadData) => return Frame::error("ERR Bad data format"),
+    };
+    let now_ms = crate::clock::unix_now().as_millis() as i64;
+    let at_ms = match (ttl, absttl) {
+        (0, _) => None,
+        (t, true) => Some(t),
+        (t, false) => Some(now_ms.saturating_add(t)),
+    };
+    s.remove(&a[1]);
+    if at_ms.is_some_and(|at| at <= now_ms) {
+        // Already expired: nothing to store (a replaced key is gone).
+        return Frame::ok();
+    }
+    let expires = at_ms
+        .map(|at| crate::clock::instant_from_unix(std::time::Duration::from_millis(at as u64)));
+    let stamp = crate::evict::restored(idle, freq, std::time::Instant::now());
+    s.set(
+        a[1].clone(),
+        Entry::with_expiry(value, expires).with_access(stamp),
+    );
+    Frame::ok()
 }

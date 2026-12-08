@@ -59,14 +59,21 @@ the reference server.
    per-key flags in `GETKEYSANDFLAGS`.) Per-command statistics cost ~7-9%
    of pipelined throughput with 50 clients; holding the keyspace lock
    across a pipelined batch (done 2026-12-08) more than won it back.
-9. [ ] **Remaining common commands**:
+9. [x] **Remaining common commands**:
    - Sorted sets: `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`,
      `ZREMRANGEBYLEX`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZUNION`,
-     `ZINTER`, `ZDIFF`, `ZRANGESTORE`, `ZRANDMEMBER`
+     `ZINTER`, `ZDIFF`, `ZRANGESTORE`, `ZRANDMEMBER`, `ZINTERCARD`, and
+     `BYLEX` in `ZRANGE`
    - Hashes, lists and sets: `HRANDFIELD`, `HGETDEL`, `HGETEX`, `SINTERCARD`
-   - Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`
-   - HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE`
-   - Keys: `DUMP`, `RESTORE`, `OBJECT`, `WAIT` (returns 0)
+   - Bitmaps: `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP` (including
+     `DIFF`, `DIFF1`, `ANDOR`, `ONE`), `BITFIELD`, `BITFIELD_RO`
+   - HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE`, in the reference format
+     (byte-identical values, so they move between servers)
+   - Keys: `DUMP`, `RESTORE` (payloads from other servers load; ours are
+     RDB 11), `OBJECT`, `WAIT` and `WAITAOF`
+   Checked reply-by-reply against the reference server (2026-12-08). Not
+   done: hash field TTLs (`HGETEX` with a future expiry is refused, as
+   `HSETEX` already was), `PFDEBUG`/`PFSELFTEST`.
 10. [ ] **Configuration file**: read a `nameokv.conf` with the reference
     server's directive syntax (a documented subset), so existing config
     files work. Command-line flags override it.

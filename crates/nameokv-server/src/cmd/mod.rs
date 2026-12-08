@@ -10,10 +10,12 @@ macro_rules! tri {
     };
 }
 mod auth;
+mod bitmap;
 mod blocking;
 mod clientcmd;
 mod configcmd;
 mod hash;
+mod hyperloglog;
 mod info;
 mod introspect;
 mod keys;
@@ -418,7 +420,7 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         Some(reply) => reply,
         None => dispatch(name, a, ks.db(current), p),
     };
-    if is_write(name) && !matches!(reply, Frame::Error(_)) {
+    if is_write(name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
         p.record_write();
         touch_written_keys(ks, current, name, a);
         if let Some(aof) = p.aof() {
@@ -435,6 +437,22 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         }
     }
     reply
+}
+
+/// Write commands that, called this way, only read: `HGETEX` without an
+/// expiry option and `BITFIELD` with only `GET`s. They aren't counted,
+/// logged or seen by `WATCH` as writes.
+fn is_plain_read(name: &[u8], a: &Args) -> bool {
+    let has = |words: &[&[u8]]| {
+        a[2..]
+            .iter()
+            .any(|o| words.iter().any(|w| o.eq_ignore_ascii_case(w)))
+    };
+    match name {
+        b"HGETEX" => !has(&[b"EX", b"PX", b"EXAT", b"PXAT"]),
+        b"BITFIELD" => !has(&[b"SET", b"INCRBY"]),
+        _ => false,
+    }
 }
 
 /// Tells `WATCH` which keys a successful write may have changed.
@@ -478,6 +496,7 @@ fn dispatch(
     s: &mut Store,
     p: &std::sync::Arc<crate::persist::Persistence>,
 ) -> Frame {
+    use zset::{By, SetOp};
     #[rustfmt::skip]
     let reply = match name {
         // connection / server
@@ -511,6 +530,20 @@ fn dispatch(
         b"SETRANGE" => arity(a, 4, 4, |a| string::setrange(s, a)),
         b"GETRANGE" | b"SUBSTR" => arity(a, 4, 4, |a| string::getrange(s, a)),
 
+        // HyperLogLog
+        b"PFADD" => arity(a, 2, ANY, |a| hyperloglog::pfadd(s, a)),
+        b"PFCOUNT" => arity(a, 2, ANY, |a| hyperloglog::pfcount(s, a)),
+        b"PFMERGE" => arity(a, 2, ANY, |a| hyperloglog::pfmerge(s, a)),
+
+        // bitmaps
+        b"SETBIT" => arity(a, 4, 4, |a| bitmap::setbit(s, a)),
+        b"GETBIT" => arity(a, 3, 3, |a| bitmap::getbit(s, a)),
+        b"BITCOUNT" => arity(a, 2, ANY, |a| bitmap::bitcount(s, a)),
+        b"BITPOS" => arity(a, 3, ANY, |a| bitmap::bitpos(s, a)),
+        b"BITOP" => arity(a, 4, ANY, |a| bitmap::bitop(s, a)),
+        b"BITFIELD" => arity(a, 2, ANY, |a| bitmap::bitfield(s, a, false)),
+        b"BITFIELD_RO" => arity(a, 2, ANY, |a| bitmap::bitfield(s, a, true)),
+
         // keys
         b"DEL" | b"UNLINK" => arity(a, 2, ANY, |a| keys::del(s, a)),
         b"EXISTS" => arity(a, 2, ANY, |a| keys::exists(s, a)),
@@ -535,6 +568,10 @@ fn dispatch(
         b"RENAME" => arity(a, 3, 3, |a| keys::rename(s, a, false)),
         b"RENAMENX" => arity(a, 3, 3, |a| keys::rename(s, a, true)),
         b"COPY" => arity(a, 3, ANY, |a| keys::copy(s, a)),
+        b"DUMP" => arity(a, 2, 2, |a| keys::dump(s, a)),
+        b"RESTORE" => arity(a, 4, ANY, |a| keys::restore(s, a)),
+        b"WAIT" => arity(a, 3, 3, server::wait),
+        b"WAITAOF" => arity(a, 4, 4, |a| server::waitaof(p, a)),
 
         // hashes
         b"HSET" => arity(a, 4, ANY, |a| hash::hset(s, a, false)),
@@ -552,6 +589,9 @@ fn dispatch(
         b"HGETALL" => arity(a, 2, 2, |a| hash::hgetall(s, a, true, true)),
         b"HINCRBY" => arity(a, 4, 4, |a| hash::hincrby(s, a)),
         b"HINCRBYFLOAT" => arity(a, 4, 4, |a| hash::hincrbyfloat(s, a)),
+        b"HGETDEL" => arity(a, 5, ANY, |a| hash::hgetdel(s, a)),
+        b"HGETEX" => arity(a, 5, ANY, |a| hash::hgetex(s, a)),
+        b"HRANDFIELD" => arity(a, 2, ANY, |a| hash::hrandfield(s, a)),
 
         // lists
         b"LPUSH" => arity(a, 3, ANY, |a| list::push(s, a, true, false)),
@@ -581,6 +621,7 @@ fn dispatch(
         b"SPOP" => arity(a, 2, 3, |a| set::spop(s, a)),
         b"SRANDMEMBER" => arity(a, 2, 3, |a| set::srandmember(s, a)),
         b"SMOVE" => arity(a, 4, 4, |a| set::smove(s, a)),
+        b"SINTERCARD" => arity(a, 3, ANY, |a| set::sintercard(s, a)),
         b"SINTER" => arity(a, 2, ANY, |a| set::combine(s, &a[1..], set::Op::Inter, None)),
         b"SUNION" => arity(a, 2, ANY, |a| set::combine(s, &a[1..], set::Op::Union, None)),
         b"SDIFF" => arity(a, 2, ANY, |a| set::combine(s, &a[1..], set::Op::Diff, None)),
@@ -599,9 +640,22 @@ fn dispatch(
         b"ZRANK" => arity(a, 3, 4, |a| zset::zrank(s, a, false)),
         b"ZREVRANK" => arity(a, 3, 4, |a| zset::zrank(s, a, true)),
         b"ZRANGE" => arity(a, 4, ANY, |a| zset::zrange(s, a)),
-        b"ZREVRANGE" => arity(a, 4, 5, |a| zset::zrange_legacy(s, a, false, true)),
-        b"ZRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, true, false)),
-        b"ZREVRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, true, true)),
+        b"ZREVRANGE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, By::Rank, true)),
+        b"ZRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, By::Score, false)),
+        b"ZREVRANGEBYSCORE" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, By::Score, true)),
+        b"ZRANGEBYLEX" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, By::Lex, false)),
+        b"ZREVRANGEBYLEX" => arity(a, 4, ANY, |a| zset::zrange_legacy(s, a, By::Lex, true)),
+        b"ZRANGESTORE" => arity(a, 5, ANY, |a| zset::zrangestore(s, a)),
+        b"ZLEXCOUNT" => arity(a, 4, 4, |a| zset::zlexcount(s, a)),
+        b"ZREMRANGEBYLEX" => arity(a, 4, 4, |a| zset::zremrangebylex(s, a)),
+        b"ZUNION" => arity(a, 3, ANY, |a| zset::zsetop(s, a, SetOp::Union, false)),
+        b"ZINTER" => arity(a, 3, ANY, |a| zset::zsetop(s, a, SetOp::Inter, false)),
+        b"ZDIFF" => arity(a, 3, ANY, |a| zset::zsetop(s, a, SetOp::Diff, false)),
+        b"ZUNIONSTORE" => arity(a, 4, ANY, |a| zset::zsetop(s, a, SetOp::Union, true)),
+        b"ZINTERSTORE" => arity(a, 4, ANY, |a| zset::zsetop(s, a, SetOp::Inter, true)),
+        b"ZDIFFSTORE" => arity(a, 4, ANY, |a| zset::zsetop(s, a, SetOp::Diff, true)),
+        b"ZINTERCARD" => arity(a, 3, ANY, |a| zset::zsetop(s, a, SetOp::InterCard, false)),
+        b"ZRANDMEMBER" => arity(a, 2, ANY, |a| zset::zrandmember(s, a)),
         b"ZPOPMIN" => arity(a, 2, 3, |a| zset::zpop(s, a, false)),
         b"ZPOPMAX" => arity(a, 2, 3, |a| zset::zpop(s, a, true)),
         b"ZREMRANGEBYSCORE" => arity(a, 4, 4, |a| zset::zremrangebyscore(s, a)),
@@ -635,6 +689,18 @@ fn aof_entry(name: &[u8], args: &Args, reply: &Frame) -> Option<Vec<Vec<u8>>> {
             ]);
         }
         (b"SPOP", _) => {}
+        // A relative TTL is logged as an absolute one, so replay restores
+        // the same deadline.
+        (b"RESTORE", _) => {
+            let mut entry = args.to_vec();
+            let has_abs = entry[4..].iter().any(|o| o.eq_ignore_ascii_case(b"ABSTTL"));
+            if let Some(ttl) = parse_i64(&entry[2]).filter(|&t| t > 0 && !has_abs) {
+                let now_ms = crate::clock::unix_now().as_millis() as i64;
+                entry[2] = now_ms.saturating_add(ttl).to_string().into_bytes();
+                entry.push(b"ABSTTL".to_vec());
+            }
+            return Some(entry);
+        }
         _ => return Some(args.to_vec()),
     }
     let mut entry = vec![b"SREM".to_vec(), args[1].clone()];
@@ -729,13 +795,16 @@ fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 const WRITE_COMMANDS: &[&[u8]] = &[
     b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY", b"INCRBYFLOAT",
     b"GETSET", b"GETDEL", b"GETEX", b"SETNX", b"SETEX", b"PSETEX", b"MSETNX", b"SETRANGE",
+    b"SETBIT", b"BITOP", b"BITFIELD", b"PFADD", b"PFMERGE",
     b"DEL", b"UNLINK", b"MOVE", b"SWAPDB", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
-    b"RENAME", b"RENAMENX", b"COPY",
+    b"RENAME", b"RENAMENX", b"COPY", b"RESTORE",
     b"HSET", b"HMSET", b"HSETNX", b"HSETEX", b"HDEL", b"HINCRBY", b"HINCRBYFLOAT",
+    b"HGETDEL", b"HGETEX",
     b"LPUSH", b"RPUSH", b"LPUSHX", b"RPUSHX", b"LPOP", b"RPOP", b"LSET", b"LTRIM",
     b"LREM", b"LINSERT", b"LMOVE", b"RPOPLPUSH",
     b"SADD", b"SREM", b"SPOP", b"SMOVE", b"SINTERSTORE", b"SUNIONSTORE", b"SDIFFSTORE",
     b"ZADD", b"ZINCRBY", b"ZREM", b"ZPOPMIN", b"ZPOPMAX", b"ZREMRANGEBYSCORE", b"ZREMRANGEBYRANK",
+    b"ZREMRANGEBYLEX", b"ZRANGESTORE", b"ZUNIONSTORE", b"ZINTERSTORE", b"ZDIFFSTORE",
 ];
 
 fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {

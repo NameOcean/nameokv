@@ -108,6 +108,12 @@ impl Entry {
         }
     }
 
+    /// Starts the entry with a given access stamp (see `evict::restored`).
+    pub fn with_access(mut self, stamp: u32) -> Self {
+        self.access = stamp;
+        self
+    }
+
     /// The access stamp used by eviction and `OBJECT IDLETIME|FREQ`.
     pub fn access(&self) -> u32 {
         self.access

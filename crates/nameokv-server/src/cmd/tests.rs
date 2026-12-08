@@ -2180,3 +2180,265 @@ fn client_subcommands() {
     drop(other);
     assert_eq!(hub.clients.all().len(), 1);
 }
+
+#[test]
+fn sorted_set_lex_ranges_and_store() {
+    let db = Db::new();
+    run(&db, &["ZADD", "z", "0", "a", "0", "b", "0", "c", "0", "d"]);
+    assert_eq!(
+        run(&db, &["ZRANGEBYLEX", "z", "[b", "(d"]),
+        bulks(&["b", "c"])
+    );
+    assert_eq!(
+        run(&db, &["ZREVRANGEBYLEX", "z", "+", "-", "LIMIT", "1", "2"]),
+        bulks(&["c", "b"])
+    );
+    assert_eq!(
+        run(&db, &["ZRANGE", "z", "(a", "+", "BYLEX", "LIMIT", "0", "2"]),
+        bulks(&["b", "c"])
+    );
+    assert_eq!(run(&db, &["ZLEXCOUNT", "z", "-", "+"]), Frame::Integer(4));
+    assert_eq!(
+        run(&db, &["ZRANGEBYLEX", "z", "a", "c"]),
+        Frame::error("ERR min or max not valid string range item")
+    );
+    assert!(run(&db, &["ZRANGE", "z", "-", "+", "BYLEX", "WITHSCORES"]).is_error());
+    assert_eq!(
+        run(&db, &["ZRANGESTORE", "dst", "z", "1", "2"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["ZRANGE", "dst", "0", "-1"]), bulks(&["b", "c"]));
+    assert_eq!(
+        run(&db, &["ZRANGESTORE", "dst", "z", "5", "9"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(run(&db, &["EXISTS", "dst"]), Frame::Integer(0));
+    assert_eq!(
+        run(&db, &["ZREMRANGEBYLEX", "z", "-", "[b"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(run(&db, &["ZRANGE", "z", "0", "-1"]), bulks(&["c", "d"]));
+}
+
+#[test]
+fn sorted_set_algebra() {
+    let db = Db::new();
+    run(&db, &["ZADD", "a", "1", "x", "2", "y"]);
+    run(&db, &["ZADD", "b", "10", "y", "20", "z"]);
+    run(&db, &["SADD", "s", "x", "w"]);
+    assert_eq!(
+        run(&db, &["ZUNION", "2", "a", "b", "WITHSCORES"]),
+        bulks(&["x", "1", "y", "12", "z", "20"])
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "ZINTER",
+                "2",
+                "a",
+                "b",
+                "WEIGHTS",
+                "2",
+                "1",
+                "AGGREGATE",
+                "MAX",
+                "WITHSCORES"
+            ]
+        ),
+        bulks(&["y", "10"])
+    );
+    assert_eq!(run(&db, &["ZDIFF", "2", "a", "b"]), bulks(&["x"]));
+    // Plain sets count with score 1.
+    assert_eq!(
+        run(&db, &["ZINTER", "2", "a", "s", "WITHSCORES"]),
+        bulks(&["x", "2"])
+    );
+    assert_eq!(
+        run(&db, &["ZUNIONSTORE", "u", "2", "a", "b"]),
+        Frame::Integer(3)
+    );
+    assert_eq!(
+        run(&db, &["ZINTERSTORE", "u", "2", "a", "nokey"]),
+        Frame::Integer(0)
+    );
+    assert_eq!(run(&db, &["EXISTS", "u"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["ZINTERCARD", "2", "a", "b"]), Frame::Integer(1));
+    assert_eq!(
+        run(&db, &["ZUNION", "0", "a"]),
+        Frame::error("ERR at least 1 input key is needed for 'zunion' command")
+    );
+    assert_eq!(
+        run(&db, &["ZUNION", "2", "a", "b", "WEIGHTS", "1"]),
+        syntax_error()
+    );
+    assert_eq!(
+        run(&db, &["SINTERCARD", "2", "s", "s", "LIMIT", "1"]),
+        Frame::Integer(1)
+    );
+}
+
+#[test]
+fn random_members_and_fields() {
+    let db = Db::new();
+    run(&db, &["ZADD", "z", "1", "a", "2", "b", "3", "c"]);
+    run(&db, &["HSET", "h", "f1", "v1", "f2", "v2"]);
+    let len = |f: Frame| match f {
+        Frame::Array(v) => v.len(),
+        other => panic!("{other:?}"),
+    };
+    // A count at least the size gives everything, last first.
+    assert_eq!(
+        run(&db, &["ZRANDMEMBER", "z", "10"]),
+        bulks(&["c", "b", "a"])
+    );
+    assert_eq!(len(run(&db, &["ZRANDMEMBER", "z", "-7", "WITHSCORES"])), 14);
+    assert_eq!(len(run(&db, &["ZRANDMEMBER", "z", "2"])), 2);
+    assert_eq!(len(run(&db, &["HRANDFIELD", "h", "-5", "WITHVALUES"])), 10);
+    assert_eq!(run(&db, &["HRANDFIELD", "nokey"]), Frame::Null);
+    assert_eq!(run(&db, &["HRANDFIELD", "h", "1", "foo"]), syntax_error());
+}
+
+#[test]
+fn hgetdel_and_hgetex() {
+    let db = Db::new();
+    run(&db, &["HSET", "h", "a", "1", "b", "2", "c", "3"]);
+    assert_eq!(
+        run(&db, &["HGETDEL", "h", "FIELDS", "2", "a", "x"]),
+        Frame::Array(vec![bulk("1"), Frame::Null])
+    );
+    assert_eq!(
+        run(&db, &["HGETEX", "h", "PERSIST", "FIELDS", "1", "b"]),
+        Frame::Array(vec![bulk("2")])
+    );
+    // An expiry that has passed deletes after reading.
+    assert_eq!(
+        run(&db, &["HGETEX", "h", "PX", "0", "FIELDS", "1", "b"]),
+        Frame::Array(vec![bulk("2")])
+    );
+    assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(1));
+    assert!(run(&db, &["HGETEX", "h", "EX", "100", "FIELDS", "1", "c"]).is_error());
+    assert_eq!(
+        run(&db, &["HGETDEL", "h", "FIELDS", "1", "c"]),
+        Frame::Array(vec![bulk("3")])
+    );
+    assert_eq!(run(&db, &["EXISTS", "h"]), Frame::Integer(0));
+    assert_eq!(
+        run(&db, &["HGETDEL", "h", "FIELDS", "2", "a"]),
+        Frame::error("ERR The `numfields` parameter must match the number of arguments")
+    );
+}
+
+#[test]
+fn bitmaps() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["SETBIT", "b", "7", "1"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["SETBIT", "b", "7", "1"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["GET", "b"]), bulk("\x01"));
+    assert_eq!(run(&db, &["GETBIT", "b", "7"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["GETBIT", "b", "100"]), Frame::Integer(0));
+    run(&db, &["SET", "s", "foobar"]);
+    assert_eq!(run(&db, &["BITCOUNT", "s"]), Frame::Integer(26));
+    assert_eq!(run(&db, &["BITCOUNT", "s", "1", "1"]), Frame::Integer(6));
+    assert_eq!(
+        run(&db, &["BITCOUNT", "s", "5", "30", "BIT"]),
+        Frame::Integer(17)
+    );
+    assert_eq!(run(&db, &["BITPOS", "s", "1", "2"]), Frame::Integer(17));
+    assert_eq!(run(&db, &["BITPOS", "nokey", "0"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["BITOP", "NOT", "n", "b"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["GET", "n"]), Frame::bulk(vec![0xfe]));
+    assert_eq!(
+        run(&db, &["BITOP", "ONE", "o", "b", "n"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(run(&db, &["GET", "o"]), Frame::bulk(vec![0xff]));
+    assert!(run(&db, &["BITOP", "DIFF", "d", "b"]).is_error());
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "BITFIELD", "f", "SET", "u8", "0", "255", "INCRBY", "u8", "0", "1", "OVERFLOW",
+                "FAIL", "INCRBY", "u8", "0", "-1", "GET", "i8", "0"
+            ]
+        ),
+        Frame::Array(vec![
+            Frame::Integer(0),
+            Frame::Integer(0),
+            Frame::Null,
+            Frame::Integer(0)
+        ])
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "BITFIELD", "f", "OVERFLOW", "SAT", "INCRBY", "i4", "#1", "100"
+            ]
+        ),
+        Frame::Array(vec![Frame::Integer(7)])
+    );
+    assert!(run(&db, &["BITFIELD_RO", "f", "SET", "u8", "0", "1"]).is_error());
+    assert!(run(&db, &["BITFIELD", "f", "GET", "u64", "0"]).is_error());
+}
+
+#[test]
+fn hyperloglog() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["PFADD", "h"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["PFADD", "h", "a", "b", "c"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["PFADD", "h", "a"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["PFCOUNT", "h"]), Frame::Integer(3));
+    run(&db, &["PFADD", "g", "c", "d"]);
+    assert_eq!(run(&db, &["PFCOUNT", "h", "g", "nokey"]), Frame::Integer(4));
+    assert_eq!(run(&db, &["PFMERGE", "m", "h", "g"]), Frame::ok());
+    assert_eq!(run(&db, &["PFCOUNT", "m"]), Frame::Integer(4));
+    run(&db, &["SET", "s", "plain"]);
+    assert_eq!(
+        run(&db, &["PFADD", "s", "x"]),
+        Frame::error(crate::hll::NOT_HLL)
+    );
+    assert_eq!(run(&db, &["TYPE", "m"]), Frame::Simple("string".into()));
+}
+
+#[test]
+fn dump_and_restore() {
+    let db = Db::new();
+    run(&db, &["RPUSH", "l", "a", "b"]);
+    let Frame::Bulk(payload) = run(&db, &["DUMP", "l"]) else {
+        panic!("no payload");
+    };
+    let restore = |parts: &[&[u8]]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.to_vec())).collect());
+        match exec(&db, frame) {
+            Outcome::Reply(f) => f,
+            _ => panic!("unexpected outcome"),
+        }
+    };
+    assert_eq!(restore(&[b"RESTORE", b"l2", b"0", &payload]), Frame::ok());
+    assert_eq!(run(&db, &["LRANGE", "l2", "0", "-1"]), bulks(&["a", "b"]));
+    assert_eq!(
+        restore(&[b"RESTORE", b"l2", b"0", &payload]),
+        Frame::error("BUSYKEY Target key name already exists.")
+    );
+    assert_eq!(
+        restore(&[b"RESTORE", b"l2", b"5000", &payload, b"REPLACE"]),
+        Frame::ok()
+    );
+    assert!(matches!(run(&db, &["PTTL", "l2"]), Frame::Integer(n) if n > 4000));
+    let mut broken = payload.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        restore(&[b"RESTORE", b"l3", b"0", &broken]),
+        Frame::error("ERR DUMP payload version or checksum are wrong")
+    );
+    // A payload from the reference server (RDB 13, listpack encoding).
+    let reference: &[u8] = &[
+        0x12, 0x01, 0x02, 0x0d, 0x0d, 0x00, 0x00, 0x00, 0x02, 0x00, 0x81, 0x61, 0x02, 0x81, 0x62,
+        0x02, 0xff, 0x0d, 0x00, 0xca, 0x42, 0x83, 0x3a, 0x14, 0xf4, 0xcc, 0x71,
+    ];
+    assert_eq!(restore(&[b"RESTORE", b"l4", b"0", reference]), Frame::ok());
+    assert_eq!(run(&db, &["LRANGE", "l4", "0", "-1"]), bulks(&["a", "b"]));
+    assert_eq!(run(&db, &["DUMP", "nokey"]), Frame::Null);
+    assert_eq!(run(&db, &["WAIT", "0", "0"]), Frame::Integer(0));
+}

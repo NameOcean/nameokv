@@ -4,6 +4,7 @@ use nameokv_protocol::Frame;
 
 use super::{
     Args, bulk_array, lookup, lookup_or_create, not_integer, not_positive, parse_i64, random_below,
+    syntax_error,
 };
 use crate::db::{Entry, Store, Value};
 
@@ -187,4 +188,48 @@ pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>
             Frame::Integer(len as i64)
         }
     }
+}
+
+/// `SINTERCARD numkeys key [key ...] [LIMIT limit]`
+pub(super) fn sintercard(s: &mut Store, a: &Args) -> Frame {
+    let n = match parse_i64(&a[1]) {
+        Some(n) if n > 0 => n as u64,
+        _ => return Frame::error("ERR numkeys should be greater than 0"),
+    };
+    if n > (a.len() - 2) as u64 {
+        return Frame::error("ERR Number of keys can't be greater than number of args");
+    }
+    let n = n as usize;
+    let mut limit = 0usize;
+    let mut j = 2 + n;
+    while j < a.len() {
+        if a[j].eq_ignore_ascii_case(b"LIMIT") && j + 1 < a.len() {
+            match parse_i64(&a[j + 1]) {
+                Some(l) if l >= 0 => limit = l as usize,
+                _ => return Frame::error("ERR LIMIT can't be negative"),
+            }
+            j += 2;
+        } else {
+            return syntax_error();
+        }
+    }
+    let mut sets = Vec::with_capacity(n);
+    for key in &a[2..2 + n] {
+        match tri!(lookup(s, key, Value::as_set_mut)) {
+            Some(set) => sets.push(set.clone()),
+            None => return Frame::Integer(0),
+        }
+    }
+    sets.sort_by_key(HashSet::len);
+    let (head, rest) = sets.split_first().expect("at least one key");
+    let mut count = 0usize;
+    for m in head.iter() {
+        if rest.iter().all(|other| other.contains(m)) {
+            count += 1;
+            if limit > 0 && count >= limit {
+                break;
+            }
+        }
+    }
+    Frame::Integer(count as i64)
 }

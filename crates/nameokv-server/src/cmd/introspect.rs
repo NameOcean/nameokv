@@ -191,8 +191,10 @@ fn keys_of(m: &Meta, a: &Args) -> Vec<usize> {
     // Commands whose keys are counted by a numkeys argument.
     let numkeys_at = match m.name {
         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" => Some(2),
-        "lmpop" | "zmpop" => Some(1),
+        "lmpop" | "zmpop" | "zunion" | "zinter" | "zdiff" | "zintercard" | "sintercard" => Some(1),
         "blmpop" | "bzmpop" => Some(2),
+        // The destination key comes first.
+        "zunionstore" | "zinterstore" | "zdiffstore" => Some(2),
         _ => None,
     };
     if let Some(at) = numkeys_at {
@@ -201,7 +203,11 @@ fn keys_of(m: &Meta, a: &Args) -> Vec<usize> {
             .and_then(|c| std::str::from_utf8(c).ok()?.parse::<usize>().ok())
             .unwrap_or(0);
         let first = at + 1;
-        return (first..(first + count).min(a.len())).collect();
+        let dest = m.name.ends_with("store").then_some(1);
+        return dest
+            .into_iter()
+            .chain(first..(first + count).min(a.len()))
+            .collect();
     }
     let (first, last, step) = m.keys;
     if first <= 0 || step <= 0 {
@@ -412,6 +418,11 @@ mod tests {
         assert_eq!(keys(&["EVAL", "s", "2", "x", "y", "z"]), [3, 4]);
         assert_eq!(keys(&["BLMPOP", "0", "2", "a", "b", "LEFT"]), [3, 4]);
         assert_eq!(keys(&["DEL", "a", "b", "c"]), [1, 2, 3]);
+        assert_eq!(
+            keys(&["ZUNIONSTORE", "d", "2", "a", "b", "WEIGHTS", "1", "2"]),
+            [1, 3, 4]
+        );
+        assert_eq!(keys(&["ZINTERCARD", "2", "a", "b", "LIMIT", "1"]), [2, 3]);
         assert!(keys(&["PING"]).is_empty());
     }
 }

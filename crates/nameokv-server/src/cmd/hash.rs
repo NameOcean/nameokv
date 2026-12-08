@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use nameokv_protocol::Frame;
 
 use super::{
@@ -193,4 +195,168 @@ pub(super) fn hincrbyfloat(s: &mut Store, a: &Args) -> Frame {
     let bytes = fmt_f64(next);
     h.insert(a[2].clone(), bytes.clone());
     Frame::Bulk(bytes)
+}
+
+fn field_values(h: Option<&mut HashMap<Vec<u8>, Vec<u8>>>, fields: &Args) -> Frame {
+    Frame::Array(
+        fields
+            .iter()
+            .map(|f| match h.as_ref().and_then(|h| h.get(f)) {
+                Some(v) => Frame::Bulk(v.clone()),
+                None => Frame::Null,
+            })
+            .collect(),
+    )
+}
+
+/// `HGETDEL key FIELDS numfields field [field ...]`
+pub(super) fn hgetdel(s: &mut Store, a: &Args) -> Frame {
+    tri!(lookup(s, &a[1], Value::as_hash_mut));
+    if !a[2].eq_ignore_ascii_case(b"FIELDS") {
+        return Frame::error(
+            "ERR Mandatory argument FIELDS is missing or not at the right position",
+        );
+    }
+    let n = match parse_i64(&a[3]) {
+        Some(n) if n > 0 => n as u64,
+        _ => return Frame::error("ERR Number of fields must be a positive integer"),
+    };
+    if n != (a.len() - 4) as u64 {
+        return Frame::error("ERR The `numfields` parameter must match the number of arguments");
+    }
+    let fields = &a[4..];
+    let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
+        return field_values(None, fields);
+    };
+    let reply = Frame::Array(
+        fields
+            .iter()
+            .map(|f| h.remove(f).map_or(Frame::Null, Frame::Bulk))
+            .collect(),
+    );
+    s.remove_if_empty(&a[1]);
+    reply
+}
+
+/// Largest field expiry upstream accepts, in Unix milliseconds.
+const MAX_FIELD_EXPIRY_MS: i64 = (1 << 48) - 1;
+
+/// `HGETEX key [EX s|PX ms|EXAT ts|PXAT ms-ts|PERSIST] FIELDS numfields field ...`
+///
+/// Fields don't carry their own expiry here: an expiry that has already
+/// passed deletes the fields after reading them (as upstream); a future one
+/// on an existing field is refused.
+pub(super) fn hgetex(s: &mut Store, a: &Args) -> Frame {
+    tri!(lookup(s, &a[1], Value::as_hash_mut));
+    let mut fields: Option<&Args> = None;
+    let mut expiry: Option<Option<i64>> = None; // Some(None) = PERSIST
+    let mut i = 2;
+    while i < a.len() {
+        let opt = a[i].to_ascii_uppercase();
+        match opt.as_slice() {
+            b"FIELDS" => {
+                if fields.is_some() {
+                    return Frame::error("ERR FIELDS keyword specified multiple times");
+                }
+                let n = match a.get(i + 1).and_then(|n| parse_i64(n)) {
+                    Some(n) if n > 0 => n as u64,
+                    _ => return Frame::error("ERR invalid number of fields"),
+                };
+                let start = i + 2;
+                if n > (a.len() - start) as u64 {
+                    return Frame::error("ERR wrong number of arguments");
+                }
+                let end = start + n as usize;
+                fields = Some(&a[start..end]);
+                i = end;
+                continue;
+            }
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" | b"PERSIST" => {
+                if expiry.is_some() {
+                    return Frame::error(
+                        "ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified",
+                    );
+                }
+                if opt == b"PERSIST" {
+                    expiry = Some(None);
+                } else {
+                    let Some(n) = a.get(i + 1).and_then(|n| parse_i64(n)) else {
+                        return not_integer();
+                    };
+                    if n < 0 {
+                        return Frame::error("ERR invalid expire time, must be >= 0");
+                    }
+                    let now = crate::clock::unix_now().as_millis() as i64;
+                    let at = match opt.as_slice() {
+                        b"EX" => n.checked_mul(1000).and_then(|ms| ms.checked_add(now)),
+                        b"PX" => n.checked_add(now),
+                        b"EXAT" => n.checked_mul(1000),
+                        _ => Some(n),
+                    };
+                    match at {
+                        Some(at) if at <= MAX_FIELD_EXPIRY_MS => expiry = Some(Some(at)),
+                        _ => return Frame::error("ERR invalid expire time in 'hgetex' command"),
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                return Frame::error(format!(
+                    "ERR unknown argument: {}",
+                    String::from_utf8_lossy(&a[i])
+                ));
+            }
+        }
+        i += 1;
+    }
+    let Some(fields) = fields else {
+        return Frame::error("ERR missing FIELDS argument");
+    };
+    let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
+        return field_values(None, fields);
+    };
+    let at = match expiry {
+        Some(Some(at)) => at,
+        _ => return field_values(Some(h), fields),
+    };
+    let now = crate::clock::unix_now().as_millis() as i64;
+    if at > now {
+        if fields.iter().any(|f| h.contains_key(f)) {
+            return Frame::error("ERR hash field expiration is not supported");
+        }
+        return field_values(Some(h), fields);
+    }
+    let reply = Frame::Array(
+        fields
+            .iter()
+            .map(|f| h.remove(f).map_or(Frame::Null, Frame::Bulk))
+            .collect(),
+    );
+    s.remove_if_empty(&a[1]);
+    reply
+}
+
+/// `HRANDFIELD key [count [WITHVALUES]]`
+pub(super) fn hrandfield(s: &mut Store, a: &Args) -> Frame {
+    let count = tri!(super::zset::parse_rand_count(a, b"WITHVALUES"));
+    let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
+        return match count {
+            None => Frame::Null,
+            Some(_) => Frame::Array(vec![]),
+        };
+    };
+    let all: Vec<(&Vec<u8>, &Vec<u8>)> = h.iter().collect();
+    match count {
+        None => Frame::Bulk(all[super::random_below(all.len())].0.clone()),
+        Some((count, with_values)) => {
+            let mut out = Vec::new();
+            for i in super::zset::random_picks(all.len(), count) {
+                out.push(Frame::Bulk(all[i].0.clone()));
+                if with_values {
+                    out.push(Frame::Bulk(all[i].1.clone()));
+                }
+            }
+            Frame::Array(out)
+        }
+    }
 }

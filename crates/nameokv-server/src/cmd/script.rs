@@ -144,7 +144,11 @@ fn call(
     if NOSCRIPT.contains(&name.as_slice()) {
         return fail("ERR This Redis command is not allowed from script");
     }
-    if limits.read_only && may_write(&name) {
+    // Also refused: commands that may propagate a change (PFCOUNT updates
+    // its cached count, PUBLISH reaches subscribers), as upstream.
+    if limits.read_only
+        && (may_write(&name) || [&b"PFCOUNT"[..], b"PUBLISH"].contains(&name.as_slice()))
+    {
         return fail("ERR Write commands are not allowed from read-only scripts.");
     }
     if !limits.allow_oom && evict::deny_oom(&name) && evict::over_limit(&db.persistence().live) {
