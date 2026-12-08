@@ -6,6 +6,7 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
     fab bench-run --workload getset|"types multi"|all [--servers "redis nameokv"] [--quick] [--allow-busy] [--env "CONNS=50"]
                                        start one workload in the background on hizir
     fab bench-status                   is a run going, last log lines
+    fab bench-stop                     stop a run, restore the CPU governor
     fab bench-fetch                    copy results into bench/compare/results/
     fab bench-uninstall                remove /opt/kvbench and the memtier image
 
@@ -150,3 +151,19 @@ def bench_fetch(ctx):
 def bench_uninstall(ctx):
     c = _conn()
     c.run(f"test -f {SCRIPTS}/uninstall.sh && bash {SCRIPTS}/uninstall.sh || sudo rm -rf {ROOT}")
+
+
+@task
+def bench_stop(ctx):
+    """Stops a run: the chain, run.sh, memtier containers and the server, then
+    puts the CPU governor back (run.sh's own cleanup doesn't run when killed)."""
+    c = _conn()
+    c.run("pkill -f '[k]vbench-run' ; pkill -f '[o]pt/kvbench/scripts/run.sh' ; "
+          "docker ps -q --filter ancestor=$(. /opt/kvbench/scripts/versions.env && echo $MEMTIER_IMAGE) "
+          "| xargs -r docker kill >/dev/null; sleep 1; "
+          f"pkill -f '^{ROOT}/' ; pkill -f '^taskset -c .* {ROOT}/' ; sleep 2; "
+          f"pgrep -fa '[k]vbench-run|{ROOT}/' || echo 'nothing left running'", warn=True)
+    c.run("for p in /sys/devices/system/cpu/cpufreq/policy*; do "
+          "echo powersave | sudo tee $p/scaling_governor >/dev/null; "
+          "echo balance_performance | sudo tee $p/energy_performance_preference >/dev/null; done; "
+          "echo governor: $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)")
