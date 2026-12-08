@@ -9,7 +9,110 @@ on them:
 scripts/bench.sh nameokv=target/release/nameokv-server reference=$(which redis-server)
 ```
 
-## Setup
+## Comparison with Redis, Valkey and Dragonfly (first look, 2026-12-08)
+
+A short run on our benchmark machine, made with
+[bench/compare/](../bench/compare/README.md) (scripts, settings and every
+command line are there; raw CSVs in `bench/compare/results/`). It is a
+first look: one 15-second run per case (the `rate` rows are 3 runs of 60 s),
+and the machine also ran other services. The full run (3 runs of 60 s, the
+whole matrix) is still to do. Treat differences under ~10% as noise.
+
+**Machine.** hizir: AMD Ryzen AI Max+ 395 (16 cores, 32 threads, two CCDs),
+30 GB, Ubuntu 26.04, kernel 7.1, governor `performance`, THP `madvise`. The
+server is pinned to 8 cores of one CCD (`taskset -c 0-7`), memtier_benchmark
+2.6.2 to the other CCD. Client CPU stayed under 60% in every case.
+
+**Servers.** Redis 8.12.2 and Valkey 9.2.1 built from source (jemalloc),
+each with the default single I/O thread and with `io-threads 8`; Dragonfly
+v2.1 with `--proactor_threads=8`; NameoKV 0.1.0 (`38fc9d50`, static musl
+build, 8 Tokio workers). Persistence off unless stated, no `maxmemory`,
+fresh process per workload.
+
+### GET/SET (10:1, 32 B values, 1M keys, 200 connections)
+
+| | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
+|---|---:|---:|---:|---:|---:|---:|
+| ops/s, no pipelining | 163k | 1.02M | 163k | 1.06M | 1.07M | 729k |
+| p99 ms | 1.39 | 0.38 | 1.55 | 0.27 | 0.33 | 0.56 |
+| ops/s, `-P 16` | 1.41M | 3.61M | 1.63M | 3.59M | 5.34M | 0.99M |
+| p99 ms | 4.42 | 1.05 | 3.84 | 1.38 | 1.04 | 6.78 |
+| server CPU, `-P 16` (cores) | 0.9 | 3.2 | 0.9 | 3.5 | 7.9 | 1.3 |
+
+Without pipelining NameoKV reaches about 70% of the multi-threaded servers
+and is 4.5x the single-threaded ones. With pipelining it falls behind even
+single-threaded Redis: it holds the one keyspace lock for a whole pipelined
+batch, so its 8 workers take turns and it uses 1.3 cores. Every pipelined
+case below shows the same 1-1.5 cores.
+
+### Latency at a fixed rate (GET/SET 10:1, no pipelining, 200 connections)
+
+Each server at 50% and 80% of its own peak (3 runs of 60 s, median):
+
+| | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
+|---|---:|---:|---:|---:|---:|---:|
+| peak ops/s | 161k | 1.02M | 167k | 1.06M | 1.08M | 727k |
+| p99 ms at 50% | 0.20 | 0.25 | 0.21 | 0.26 | 0.24 | 0.34 |
+| p99 ms at 80% | 0.21 | 0.29 | 0.22 | 0.30 | 0.29 | 0.57 |
+
+### Data types (ops/s, 200 connections)
+
+| Case | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
+|---|---:|---:|---:|---:|---:|---:|
+| LPUSH+RPOP, 1000 lists | 171k | 1.06M | 170k | 1.02M | 1.08M | 912k |
+| HSET+HGET | 164k | 1.05M | 165k | 1.02M | 1.03M | 515k |
+| ZADD+ZRANGEBYSCORE, one 1M-member key | 152k | 745k | 138k | 467k | 508k | 400k |
+| SADD+SISMEMBER, one key | 166k | 1.03M | 165k | 1.04M | 858k | 855k |
+| MSET 10 keys | 128k | 437k | 127k | 374k | 449k | 129k |
+| EVALSHA (INCR+EXPIRE) | 143k | 773k | 139k | 637k | 839k | 254k |
+| MULTI + 5 commands + EXEC | 166k | 1.02M | 168k | 1.02M | 1.02M | 828k |
+| *with `-P 16`:* | | | | | | |
+| LPUSH+RPOP | 1.45M | 3.49M | 1.41M | 2.55M | 5.13M | 1.47M |
+| HSET+HGET | 1.35M | 3.34M | 1.24M | 2.16M | 4.53M | 632k |
+| ZADD+ZRANGEBYSCORE, one key | 678k | 1.04M | 457k | 540k | 533k | 518k |
+| SADD+SISMEMBER, one key | 1.10M | 3.09M | 1.22M | 3.26M | 1.71M | 1.24M |
+| MSET 10 keys | 395k | 509k | 337k | 400k | 665k | 136k |
+| EVALSHA (INCR+EXPIRE) | 708k | 1.00M | 642k | 790k | 2.32M | 348k |
+| MULTI + 5 commands + EXEC | 1.38M | 3.02M | 1.41M | 2.50M | 3.59M | 1.02M |
+
+Ops/s counts commands (a MULTI/EXEC transaction is 7). NameoKV's weak spots
+even without pipelining: `MSET` (1.8 cores used), Lua (2.7 cores) and
+`HSET`/`HGET` (half the others).
+
+### With AOF (`appendfsync everysec`, SET, 32 B, 200 connections)
+
+| | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
+|---|---:|---:|---:|---:|---:|---:|
+| ops/s | 156k | 811k | 155k | 882k | n/a (no AOF) | 544k |
+| ops/s, `-P 16` | 966k | 1.34M | 1.17M | 2.01M | n/a | 752k |
+
+### Memory per key and startup
+
+| | Redis | Valkey | Dragonfly | NameoKV |
+|---|---:|---:|---:|---:|
+| 10M strings, 32 B values: RSS bytes/key | 106 | 81 | 86 | 126 |
+| 1M hashes of 10×32 B fields: RSS bytes/key | 505 | 511 | 530 | 1,615 |
+| load a 2.4 GB RDB (20M keys), seconds | 7.3 | 8.7 | 6.4 | 9.4 |
+
+The RDB was written by NameoKV (RDB 11): Redis 8.12 writes RDB 17, which
+neither Valkey 9.2 nor NameoKV loads. Small hashes cost NameoKV three times
+as much: the others pack them into one listpack, NameoKV gives every field
+its own table entry.
+
+### What it means for NameoKV
+
+- Unpipelined traffic, the common case for web apps: competitive in most
+  cases, 70-90% of Redis/Valkey with I/O threads and Dragonfly (hashes about
+  50%), and well ahead of single-threaded Redis and Valkey.
+- Pipelined traffic: the single keyspace lock is the limit (1-1.5 cores of
+  8). This is the data the "thread-per-core sharded keyspace" item in
+  TODO.md was waiting for.
+- `MSET`, Lua scripts and hashes are slow even without pipelining; small
+  hashes need a compact encoding.
+
+## Laptop measurements (M3 Max)
+
+### Setup
 
 - Apple M3 Max (14 cores), macOS, 2026-12-08. NameoKV 0.1.0, release build; the reference server 8.6.2 from Homebrew.
 - Each server alone, persistence off (`--save ""`, no AOF), default settings
@@ -19,7 +122,7 @@ scripts/bench.sh nameokv=target/release/nameokv-server reference=$(which redis-s
 - Client and server share the CPU, so absolute numbers are lower than on two
   machines; the comparison is what matters.
 
-## Throughput
+### Throughput
 
 Without pipelining, every connection waits for its reply before sending the
 next command, so throughput is 50 connections divided by the round trip.
@@ -56,7 +159,7 @@ server's tail latency is steadier:
 
 Run to run, these move by about 10%.
 
-## Latency while the keyspace grows
+### Latency while the keyspace grows
 
 One client sets 4M new keys back to back, so the keyspace table doubles
 several times underneath it. NameoKV resizes incrementally (a few slots per
@@ -72,7 +175,7 @@ busy laptop they're scheduler noise rather than resize pauses. On a quieter
 run earlier in development, NameoKV's maximum was 0.25 ms against the
 reference server's 1.1 ms.
 
-## Memory per key
+### Memory per key
 
 `used_memory` growth while adding 1M string keys (`key:1` ... `key:1000000`):
 

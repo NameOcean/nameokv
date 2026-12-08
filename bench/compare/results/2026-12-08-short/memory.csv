@@ -1,0 +1,31 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+memory,redis,strings 32 B rss,1,,,,,,,,106,bytes/key
+memory,redis,strings 32 B used_memory,1,,,,,,,,105,bytes/key
+memory,redis,hashes 10x32 B rss,1,,,,,,,,505,bytes/key
+memory,redis,hashes 10x32 B used_memory,1,,,,,,,,501,bytes/key
+memory,redis,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,redis-io8,strings 32 B rss,1,,,,,,,,107,bytes/key
+memory,redis-io8,strings 32 B used_memory,1,,,,,,,,105,bytes/key
+memory,redis-io8,hashes 10x32 B rss,1,,,,,,,,511,bytes/key
+memory,redis-io8,hashes 10x32 B used_memory,1,,,,,,,,501,bytes/key
+memory,redis-io8,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,valkey,strings 32 B rss,1,,,,,,,,81,bytes/key
+memory,valkey,strings 32 B used_memory,1,,,,,,,,78,bytes/key
+memory,valkey,hashes 10x32 B rss,1,,,,,,,,511,bytes/key
+memory,valkey,hashes 10x32 B used_memory,1,,,,,,,,504,bytes/key
+memory,valkey,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,valkey-io8,strings 32 B rss,1,,,,,,,,81,bytes/key
+memory,valkey-io8,strings 32 B used_memory,1,,,,,,,,78,bytes/key
+memory,valkey-io8,hashes 10x32 B rss,1,,,,,,,,516,bytes/key
+memory,valkey-io8,hashes 10x32 B used_memory,1,,,,,,,,504,bytes/key
+memory,valkey-io8,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,dragonfly,strings 32 B rss,1,,,,,,,,86,bytes/key
+memory,dragonfly,strings 32 B used_memory,1,,,,,,,,85,bytes/key
+memory,dragonfly,hashes 10x32 B rss,1,,,,,,,,530,bytes/key
+memory,dragonfly,hashes 10x32 B used_memory,1,,,,,,,,513,bytes/key
+memory,dragonfly,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,nameokv,strings 32 B rss,1,,,,,,,,126,bytes/key
+memory,nameokv,strings 32 B used_memory,1,,,,,,,,116,bytes/key
+memory,nameokv,hashes 10x32 B rss,1,,,,,,,,1615,bytes/key
+memory,nameokv,hashes 10x32 B used_memory,1,,,,,,,,1490,bytes/key
+memory,nameokv,hashes keys loaded,1,,,,,,,,1000000,keys

@@ -164,16 +164,19 @@ the reference server.
       machine (2.5-6.4 ms, reference 3.5-10.6 ms; p99 equal), so the docs
       now quote p99.
 
-## Next: comparative benchmark (planned 2026-12-08, running)
+## Next: comparative benchmark (planned 2026-12-08, first look done)
 
-Status 2026-12-08: set up on hizir (`bench/compare/`, `fabfile.py`: `fab
-bench-setup`, `bench-run`, `bench-status`, `bench-fetch`). Pinned Redis
-8.12.2, Valkey 9.2.1, Dragonfly v2.1, memtier 2.6.2. Every workload passed a
-smoke test on all six variants; the full chain started 18:57 hizir time (~20
-h). Left: fetch, render, write the "Comparison" section of
-`docs/benchmarks.md`; Pub/Sub fan-out (memtier has no subscriber mode); an
-SVG chart in `render.py`. Found on the way: Redis 8.12 writes RDB 17, which
-NameoKV (reads up to 13) refuses; worth supporting for migrations.
+Status 2026-12-09: set up on hizir (`bench/compare/`, `fabfile.py`: `fab
+bench-setup`, `bench-run`, `bench-status`, `bench-stop`, `bench-fetch`).
+Pinned Redis 8.12.2, Valkey 9.2.1, Dragonfly v2.1, memtier 2.6.2. A short
+run (1 × 15 s per case; `rate` at full length) is in `docs/benchmarks.md`
+("Comparison"). Main finding: with pipelining NameoKV uses 1-1.5 of 8 cores
+(the keyspace lock), unpipelined it reaches 70-90% of the multi-threaded
+servers. The full run (whole matrix, 3 × 60 s, ~20 h) was stopped after
+`rate` and is still to do; then replace the first-look numbers. Also left:
+Pub/Sub fan-out (memtier has no subscriber mode), an SVG chart in
+`render.py`. Found on the way: Redis 8.12 writes RDB 17, which NameoKV
+(reads up to 13) refuses; worth supporting for migrations.
 
 Goal: NameoKV, Redis, Valkey and Dragonfly on one of our machines, under the
 same conditions, with the numbers and the scripts published in

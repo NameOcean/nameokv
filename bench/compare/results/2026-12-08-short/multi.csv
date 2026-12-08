@@ -1,0 +1,13 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+multi,redis,MULTI 5 cmds EXEC P=1,1,166121,1.151,2.159,2.607,26.495,92,7,,
+multi,redis,MULTI 5 cmds EXEC P=16,1,1380738,2.255,4.511,4.799,8.895,92,7,,
+multi,redis-io8,MULTI 5 cmds EXEC P=1,1,1021773,0.191,0.447,1.375,4.127,701,56,,
+multi,redis-io8,MULTI 5 cmds EXEC P=16,1,3015607,1.055,1.215,2.015,25.343,252,26,,
+multi,valkey,MULTI 5 cmds EXEC P=1,1,167696,1.159,1.615,2.527,25.215,92,7,,
+multi,valkey,MULTI 5 cmds EXEC P=16,1,1406548,2.207,4.447,4.735,7.967,92,7,,
+multi,valkey-io8,MULTI 5 cmds EXEC P=1,1,1022133,0.191,0.343,0.855,83.967,790,58,,
+multi,valkey-io8,MULTI 5 cmds EXEC P=16,1,2495402,1.271,1.479,1.783,5.503,768,25,,
+multi,dragonfly,MULTI 5 cmds EXEC P=1,1,1021218,0.159,0.591,1.343,7.839,783,57,,
+multi,dragonfly,MULTI 5 cmds EXEC P=16,1,3594715,0.831,1.503,2.127,7.071,784,36,,
+multi,nameokv,MULTI 5 cmds EXEC P=1,1,827976,0.231,0.503,0.671,4.351,612,47,,
+multi,nameokv,MULTI 5 cmds EXEC P=16,1,1021312,3.103,6.527,7.775,10.175,131,5,,

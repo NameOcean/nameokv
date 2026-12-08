@@ -1,0 +1,12 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+aof,redis,SET AOF everysec size=32 P=1 conns=200,1,155813,1.255,2.431,2.719,17.023,98,7,,
+aof,redis,SET AOF everysec size=32 P=16 conns=200,1,966122,3.199,6.463,13.631,26.879,92,5,,
+aof,redis-io8,SET AOF everysec size=32 P=1 conns=200,1,811359,0.231,0.631,1.463,16.767,605,47,,
+aof,redis-io8,SET AOF everysec size=32 P=16 conns=200,1,1344798,2.335,3.023,17.919,34.559,176,10,,
+aof,valkey,SET AOF everysec size=32 P=1 conns=200,1,155154,1.271,1.623,2.687,16.127,98,7,,
+aof,valkey,SET AOF everysec size=32 P=16 conns=200,1,1172328,2.639,5.311,15.679,25.599,92,6,,
+aof,valkey-io8,SET AOF everysec size=32 P=1 conns=200,1,881566,0.207,0.727,3.343,22.015,752,53,,
+aof,valkey-io8,SET AOF everysec size=32 P=16 conns=200,1,2005249,1.543,2.527,14.207,27.647,446,22,,
+aof,dragonfly,n/a: no AOF,0,,,,,,,,,
+aof,nameokv,SET AOF everysec size=32 P=1 conns=200,1,543778,0.343,0.743,1.055,102.399,502,34,,
+aof,nameokv,SET AOF everysec size=32 P=16 conns=200,1,752405,4.191,9.023,10.751,13.119,125,4,,

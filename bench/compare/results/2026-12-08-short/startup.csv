@@ -1,0 +1,13 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+startup,redis,load 2388 MB RDB with 20000000 keys,1,,,,,,,,7.28,seconds
+startup,redis,keys after load,1,,,,,,,,20000000,keys
+startup,redis-io8,load 2388 MB RDB with 20000000 keys,1,,,,,,,,7.44,seconds
+startup,redis-io8,keys after load,1,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,1,,,,,,,,8.71,seconds
+startup,valkey,keys after load,1,,,,,,,,20000000,keys
+startup,valkey-io8,load 2388 MB RDB with 20000000 keys,1,,,,,,,,8.60,seconds
+startup,valkey-io8,keys after load,1,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,1,,,,,,,,6.35,seconds
+startup,dragonfly,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv,load 2388 MB RDB with 20000000 keys,1,,,,,,,,9.36,seconds
+startup,nameokv,keys after load,1,,,,,,,,20000000,keys
