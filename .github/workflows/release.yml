@@ -44,7 +44,7 @@ jobs:
       matrix:
         include:
           - { target: x86_64-unknown-linux-musl, arch: amd64, run: "" }
-          - { target: aarch64-unknown-linux-musl, arch: arm64, run: qemu-aarch64-static }
+          - { target: aarch64-unknown-linux-musl, arch: arm64, run: qemu-aarch64 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -60,7 +60,7 @@ jobs:
       - run: cargo zigbuild --release --locked --target ${{ matrix.target }} --bin nameokv-server
       - name: Check the binary is static and runs
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static redis-tools >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user redis-tools >/dev/null
           bin=target/${{ matrix.target }}/release/nameokv-server
           file "$bin"
           file "$bin" | grep -q "statically linked"
