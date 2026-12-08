@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 use nameokv_protocol::Frame;
 
 use super::{Args, introspect};
-use crate::config::{Fsync, SavePoint, parse_save_points};
+use crate::conffile::{self, Setting};
+use crate::config::{Config, Fsync, Live, SavePoint, parse_save_points};
 use crate::db::{Db, Keyspace};
 use crate::evict::{Policy, parse_memory};
 use crate::glob::glob_match;
@@ -42,10 +43,12 @@ const NAMES: &[&str] = &[
     "dbfilename",
     "dir",
     "hz",
+    "logfile",
     "maxclients",
     "maxmemory",
     "maxmemory-policy",
     "maxmemory-samples",
+    "pidfile",
     "port",
     "protected-mode",
     "requirepass",
@@ -63,6 +66,8 @@ const IMMUTABLE: &[&str] = &[
     "databases",
     "dbfilename",
     "dir",
+    "logfile",
+    "pidfile",
     "port",
 ];
 
@@ -77,11 +82,15 @@ fn yes_no(b: bool) -> String {
     if b { "yes" } else { "no" }.into()
 }
 
-fn value(db: &Db, name: &str) -> String {
-    let p = db.persistence();
-    let cfg = &p.config;
-    let live = &p.live;
-    let stats = db.stats();
+fn path_or_empty(p: &Option<std::path::PathBuf>) -> String {
+    p.as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+/// A parameter's value from the startup config, the live settings and the
+/// slow log limits.
+fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), name: &str) -> String {
     match canonical(name) {
         "appenddirname" => cfg.appenddirname.clone(),
         "appendfilename" => cfg.appendfilename.clone(),
@@ -93,21 +102,73 @@ fn value(db: &Db, name: &str) -> String {
         "dbfilename" => cfg.dbfilename.clone(),
         "dir" => cfg.dir.display().to_string(),
         "hz" => live.hz().to_string(),
+        "logfile" => path_or_empty(&cfg.logfile),
         "maxclients" => live.maxclients().to_string(),
         "maxmemory" => live.maxmemory().to_string(),
         "maxmemory-policy" => live.maxmemory_policy().as_str().into(),
         "maxmemory-samples" => live.maxmemory_samples().to_string(),
+        "pidfile" => path_or_empty(&cfg.pidfile),
         "port" => cfg.port.to_string(),
         "protected-mode" => yes_no(live.protected_mode()),
         "requirepass" => live.requirepass().unwrap_or_default(),
         "save" => live.save_string(),
-        "slowlog-log-slower-than" => stats
-            .slowlog_slower_than
-            .load(Ordering::Relaxed)
-            .to_string(),
-        "slowlog-max-len" => stats.slowlog_max_len.load(Ordering::Relaxed).to_string(),
+        "slowlog-log-slower-than" => slowlog.0.to_string(),
+        "slowlog-max-len" => slowlog.1.to_string(),
         "timeout" => live.timeout().to_string(),
         _ => String::new(),
+    }
+}
+
+fn value(db: &Db, name: &str) -> String {
+    let p = db.persistence();
+    let stats = db.stats();
+    let slowlog = (
+        stats.slowlog_slower_than.load(Ordering::Relaxed),
+        stats.slowlog_max_len.load(Ordering::Relaxed),
+    );
+    render(&p.config, &p.live, slowlog, name)
+}
+
+/// `CONFIG REWRITE`: puts the current settings back into the config file
+/// the server started from, keeping its comments and other directives.
+fn rewrite(db: &Db) -> Frame {
+    let Some(path) = &db.persistence().config.config_file else {
+        return Frame::error("ERR The server is running without a config file");
+    };
+    let defaults = Config::default();
+    let default_live = Live::new(&defaults);
+    let default_slowlog = (defaults.slowlog_log_slower_than, defaults.slowlog_max_len);
+    let settings: Vec<Setting> = NAMES
+        .iter()
+        .filter(|&&n| canonical(n) == n)
+        .map(|&name| {
+            let v = value(db, name);
+            let lines = match name {
+                "save" if v.is_empty() => vec![vec![String::new()]],
+                "save" => v
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .chunks(2)
+                    .map(|p| p.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+                "bind" => vec![v.split_whitespace().map(String::from).collect()],
+                _ => vec![vec![v.clone()]],
+            };
+            Setting {
+                name,
+                aliases: if name == "busy-reply-threshold" {
+                    &["lua-time-limit"]
+                } else {
+                    &[]
+                },
+                force: v != render(&defaults, &default_live, default_slowlog, name),
+                lines,
+            }
+        })
+        .collect();
+    match conffile::rewrite(path, &settings) {
+        Ok(()) => Frame::ok(),
+        Err(err) => Frame::error(format!("ERR Rewriting config file: {err}")),
     }
 }
 
@@ -277,7 +338,7 @@ pub(super) fn config(a: &Args, db: &Db, ks: &mut Keyspace) -> Frame {
         b"get" => get(db, a),
         b"set" => set(db, a),
         b"resetstat" => resetstat(db, ks),
-        b"rewrite" => Frame::error("ERR The server is running without a config file"),
+        b"rewrite" => rewrite(db),
         _ => Frame::Array(HELP.iter().map(|l| Frame::Simple((*l).into())).collect()),
     }
 }

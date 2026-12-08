@@ -131,7 +131,14 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
             line(format!("hz:{}", live.hz()));
             line(format!("configured_hz:{}", live.hz()));
             line(format!("executable:{exe}"));
-            line("config_file:".into());
+            line(format!(
+                "config_file:{}",
+                p.config
+                    .config_file
+                    .as_ref()
+                    .map(|f| f.display().to_string())
+                    .unwrap_or_default()
+            ));
             line("io_threads_active:0".into());
         }
         "clients" => {

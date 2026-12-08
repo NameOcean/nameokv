@@ -6,6 +6,7 @@ pub mod block;
 pub mod clients;
 pub mod clock;
 pub mod cmd;
+pub mod conffile;
 pub mod config;
 pub mod db;
 pub mod evict;
@@ -23,7 +24,7 @@ pub mod zset;
 
 pub use config::Config;
 pub use db::Db;
-pub use server::serve;
+pub use server::{serve, serve_all};
 
 /// Unit tests count memory too, so `maxmemory` can be exercised.
 #[cfg(test)]

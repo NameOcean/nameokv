@@ -74,9 +74,16 @@ the reference server.
    Checked reply-by-reply against the reference server (2026-12-08). Not
    done: hash field TTLs (`HGETEX` with a future expiry is refused, as
    `HSETEX` already was), `PFDEBUG`/`PFSELFTEST`.
-10. [ ] **Configuration file**: read a `nameokv.conf` with the reference
+10. [x] **Configuration file**: read a `nameokv.conf` with the reference
     server's directive syntax (a documented subset), so existing config
     files work. Command-line flags override it.
+    Done: `nameokv-server [file|-] [--directive value ...]`, quoting and
+    `include` (with globs), multiple `bind` addresses, `pidfile`,
+    `logfile`, `hz` and slow log settings, `CONFIG REWRITE` and
+    `INFO config_file`. The reference server's stock config file starts unchanged
+    (2026-12-08); its tuning directives are accepted and ignored, and the
+    ones we can't honour (`rename-command`, ACL users, unix sockets, TLS,
+    replication, keyspace notifications, `daemonize yes`) stop startup.
 11. [ ] **Data-structure performance**: O(log n) rank and index lookups with
     an order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
     `ZREMRANGEBYRANK`. (Done: the keyspace lock is held across a

@@ -47,6 +47,19 @@ pub struct Config {
     /// How long a script may run before other clients get `BUSY` replies
     /// (and `SCRIPT KILL` becomes possible), in milliseconds.
     pub busy_reply_threshold: u64,
+    /// Background task frequency (reported in `INFO`; 1..=500).
+    pub hz: u64,
+    /// Commands slower than this many microseconds go to the slow log
+    /// (-1 = never, 0 = every command).
+    pub slowlog_log_slower_than: i64,
+    pub slowlog_max_len: usize,
+    /// Where to write the process id at startup (removed on exit).
+    pub pidfile: Option<PathBuf>,
+    /// Where log lines go; `None` = standard error.
+    pub logfile: Option<PathBuf>,
+    /// The config file the server started from, as an absolute path.
+    /// `CONFIG REWRITE` writes to it.
+    pub config_file: Option<PathBuf>,
 }
 
 /// When the append-only file is flushed to disk.
@@ -125,6 +138,12 @@ impl Default for Config {
             maxmemory_policy: crate::evict::Policy::NoEviction,
             maxmemory_samples: 5,
             busy_reply_threshold: 5000,
+            hz: 10,
+            slowlog_log_slower_than: 10_000,
+            slowlog_max_len: 128,
+            pidfile: None,
+            logfile: None,
+            config_file: None,
         }
     }
 }
@@ -211,7 +230,7 @@ impl Live {
             busy_reply_threshold: AtomicU64::new(cfg.busy_reply_threshold),
             save_points: RwLock::new(cfg.save_points.clone()),
             appendfsync: std::sync::atomic::AtomicU8::new(cfg.appendfsync as u8),
-            hz: AtomicU64::new(10),
+            hz: AtomicU64::new(cfg.hz.clamp(1, 500)),
         }
     }
 

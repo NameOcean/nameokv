@@ -698,13 +698,21 @@ impl Db {
     }
 
     pub fn with_config(config: Config) -> Self {
+        let stats = crate::stats::Stats::default();
+        stats.slowlog_slower_than.store(
+            config.slowlog_log_slower_than,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        stats
+            .slowlog_max_len
+            .store(config.slowlog_max_len, std::sync::atomic::Ordering::Relaxed);
         Db {
             inner: Arc::new(Mutex::new(Keyspace::new(config.databases))),
             persistence: Arc::new(Persistence::new(config)),
             hub: Arc::default(),
             scripting: Arc::default(),
             script_control: Arc::default(),
-            stats: Arc::default(),
+            stats: Arc::new(stats),
         }
     }
 

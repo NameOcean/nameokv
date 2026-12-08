@@ -24,9 +24,23 @@ const BATCH_COMMANDS: usize = 128;
 
 /// Accepts connections forever, serving each on its own task.
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
+    serve_all(vec![listener], db).await
+}
+
+/// [`serve`] on several listeners at once (one per `bind` address).
+pub async fn serve_all(listeners: Vec<TcpListener>, db: Db) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
     spawn_autosaver(db.clone());
     spawn_stats_sampler(db.clone());
+    let mut loops = tokio::task::JoinSet::new();
+    for listener in listeners {
+        loops.spawn(accept_loop(listener, db.clone()));
+    }
+    while loops.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn accept_loop(listener: TcpListener, db: Db) {
     loop {
         let (socket, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
