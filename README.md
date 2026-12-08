@@ -131,7 +131,7 @@ Per key, NameoKV currently uses more memory than the reference server (about 295
 - Scripts sent with `EVAL` are cached for `EVALSHA`; past 500 of them, the oldest are forgotten, as upstream. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`.
 - After `--busy-reply-threshold` (alias `--lua-time-limit`, default 5000 ms), other clients get `BUSY`. `SCRIPT KILL` then stops a script that hasn't written anything. Otherwise `UNKILLABLE` is returned, and only `SHUTDOWN NOSAVE` remains.
 
-Not supported: `FUNCTION`/`FCALL`, `SCRIPT DEBUG`, and `redis.setresp(3)`. Throughput matches the reference server without pipelining. Heavily pipelined `EVAL` from many clients runs at about half its rate, because scripts move between CPU cores; thread-per-core sharding is on the roadmap.
+Not supported: `FUNCTION`/`FCALL`, `SCRIPT DEBUG`, and `redis.setresp(3)`. Without pipelining, `EVAL` throughput is above the reference server's. Heavily pipelined `EVAL` from many clients reaches about 85-90% of its rate (measured 2026-12-08), because scripts move between CPU cores; thread-per-core sharding is on the roadmap.
 
 ## Pub/Sub
 
@@ -166,7 +166,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `MEMORY` `COMMAND` `CONFIG GET\|SET\|RESETSTAT\|REWRITE` `SLOWLOG` `TIME` |
 
-Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
+Pipelining and inline commands are supported. A connection keeps the keyspace lock across its pipelined commands (giving it up every 128 commands so others get a turn), so pipelined load from many clients costs one lock handoff per batch rather than per command. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 
 ## Roadmap
 

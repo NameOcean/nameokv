@@ -735,12 +735,132 @@ impl Db {
         }
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, Keyspace> {
+    fn lock_raw(&self) -> MutexGuard<'_, Keyspace> {
         // Commands don't leave the map half-updated if they panic, so a
         // poisoned lock is still safe to keep using.
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The keyspace, waiting for it if need be. Inside a [`Batch`] on this
+    /// thread, the first call takes the lock and later calls reuse it.
+    pub fn lock(&self) -> KsGuard<'_> {
+        let me = Arc::as_ptr(&self.inner);
+        let lent = HELD.with_borrow_mut(|held| {
+            let held = held.as_mut().filter(|h| h.owner == me && !h.lent)?;
+            let guard = match &mut held.guard {
+                Some(guard) => guard,
+                none => none.insert(unbound(self.lock_raw())),
+            };
+            held.lent = true;
+            Some(&mut **guard as *mut Keyspace)
+        });
+        match lent {
+            // SAFETY: the guard stays in the slot while lent (`lent` stops
+            // a second loan and `Batch::release` from dropping it), so
+            // this is the only reference to the locked keyspace.
+            Some(ks) => KsGuard::Lent(unsafe { &mut *ks }),
+            None => KsGuard::Own(self.lock_raw()),
+        }
+    }
+
+    /// Lets this thread keep the keyspace lock from one command to the
+    /// next, so a pipelined batch takes it once instead of once per
+    /// command. The lock is taken on first use and given up when the batch
+    /// ends or on [`Batch::release`]. Never hold one across an `.await`.
+    pub fn batch(&self) -> Batch<'_> {
+        HELD.with_borrow_mut(|held| {
+            debug_assert!(held.is_none(), "batches don't nest");
+            *held = Some(Held {
+                owner: Arc::as_ptr(&self.inner),
+                guard: None,
+                lent: false,
+            });
+        });
+        Batch { _db: self }
+    }
+}
+
+/// Lets a guard live in the [`HELD`] slot.
+fn unbound(guard: MutexGuard<'_, Keyspace>) -> MutexGuard<'static, Keyspace> {
+    // SAFETY: the slot is only filled inside a `Batch`, which borrows the
+    // `Db` and empties the slot when it ends, so the mutex outlives it.
+    unsafe { std::mem::transmute(guard) }
+}
+
+/// The keyspace lock a [`Batch`] holds on this thread.
+struct Held {
+    owner: *const Mutex<Keyspace>,
+    guard: Option<MutexGuard<'static, Keyspace>>,
+    /// A [`KsGuard::Lent`] is out.
+    lent: bool,
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// See [`Db::batch`].
+pub struct Batch<'a> {
+    _db: &'a Db,
+}
+
+impl Batch<'_> {
+    /// Gives up the lock (if taken) so other connections get a turn; the
+    /// next [`Db::lock`] takes it again.
+    pub fn release(&self) {
+        let guard = HELD.with_borrow_mut(|held| {
+            let held = held.as_mut()?;
+            assert!(!held.lent, "keyspace released while in use");
+            held.guard.take()
+        });
+        drop(guard);
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        let held = HELD.with_borrow_mut(Option::take);
+        drop(held);
+    }
+}
+
+/// The locked keyspace: a lock of its own, or the one a [`Batch`] holds.
+pub enum KsGuard<'a> {
+    Own(MutexGuard<'a, Keyspace>),
+    Lent(&'a mut Keyspace),
+}
+
+impl std::ops::Deref for KsGuard<'_> {
+    type Target = Keyspace;
+    fn deref(&self) -> &Keyspace {
+        match self {
+            KsGuard::Own(g) => g,
+            KsGuard::Lent(ks) => ks,
+        }
+    }
+}
+
+impl std::ops::DerefMut for KsGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Keyspace {
+        match self {
+            KsGuard::Own(g) => g,
+            KsGuard::Lent(ks) => ks,
+        }
+    }
+}
+
+impl Drop for KsGuard<'_> {
+    fn drop(&mut self) {
+        if let KsGuard::Lent(_) = self {
+            // `try_with`: the thread may be tearing down its locals.
+            let _ = HELD.try_with(|held| {
+                if let Some(h) = held.borrow_mut().as_mut() {
+                    h.lent = false;
+                }
+            });
+        }
     }
 }
 
@@ -791,5 +911,34 @@ mod tests {
         st.set_expiry(b"k", Some(future));
         st.remove(b"k");
         assert_eq!(st.expiring_count(), 0);
+    }
+
+    /// Inside a batch the lock is taken once and lent to each `lock()`;
+    /// other threads get it when the batch releases it or ends.
+    #[test]
+    fn batch_keeps_the_lock_between_commands() {
+        let db = Db::new();
+        let other = Db::new();
+        let batch = db.batch();
+        db.lock().evicted = 1;
+        assert_eq!(db.lock().evicted, 1);
+        // A different Db is unaffected by this batch.
+        assert!(other.try_lock().is_some());
+        // Held between the two `lock()` calls, not just during them.
+        let probe = db.clone();
+        let held = std::thread::spawn(move || probe.try_lock().is_none());
+        assert!(held.join().unwrap());
+        batch.release();
+        let probe = db.clone();
+        let free = std::thread::spawn(move || probe.try_lock().is_some());
+        assert!(free.join().unwrap());
+        // Taken again on next use, given up when the batch ends.
+        db.lock().evicted += 1;
+        drop(batch);
+        let probe = db.clone();
+        let after = std::thread::spawn(move || probe.lock().evicted);
+        assert_eq!(after.join().unwrap(), 2);
+        // Without a batch, each lock() is its own.
+        assert_eq!(db.lock().evicted, 2);
     }
 }

@@ -19,6 +19,9 @@ use crate::pubsub::{Client, Inbox, Push, QUEUE_LIMIT_BYTES};
 
 const READ_CHUNK: usize = 16 * 1024;
 
+/// Most commands one connection runs per turn on the keyspace lock.
+const BATCH_COMMANDS: usize = 128;
+
 /// Accepts connections forever, serving each on its own task.
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
@@ -421,12 +424,23 @@ enum After {
 /// Runs every complete command in `input` (pipelining), appending replies to
 /// `output`, until the input runs out, a command closes the connection or a
 /// command blocks.
+///
+/// The keyspace lock is kept from one command to the next (handing it over
+/// between connections is what costs under pipelined load), but given up
+/// every [`BATCH_COMMANDS`] commands so a long pipeline can't starve the
+/// others.
 fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut Client) -> After {
+    let batch = db.batch();
     let mut consumed = 0;
+    let mut ran = 0;
     let mut after = After::Continue;
     while consumed < input.len() {
         match parse(&input[consumed..]) {
             Ok(Some((frame, used))) => {
+                ran += 1;
+                if ran % BATCH_COMMANDS == 0 {
+                    batch.release();
+                }
                 if let Some(mode) = db.hub().clients.paused() {
                     if cmd::held_by_pause(mode, &frame, client) {
                         after = After::Paused;

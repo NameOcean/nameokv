@@ -57,9 +57,8 @@ the reference server.
    errorstats, keyspace, commandstats), `SLOWLOG`, `CONFIG SET|RESETSTAT`
    for runtime-safe settings. (Not done: `COMMAND` key specs and doc text,
    per-key flags in `GETKEYSANDFLAGS`.) Per-command statistics cost ~7-9%
-   of pipelined throughput with 50 clients, because they lengthen the gap
-   between keyspace-lock acquisitions; holding the lock across a pipelined
-   batch should more than win it back (see item 11).
+   of pipelined throughput with 50 clients; holding the keyspace lock
+   across a pipelined batch (done 2026-12-08) more than won it back.
 9. [ ] **Remaining common commands**:
    - Sorted sets: `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`,
      `ZREMRANGEBYLEX`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZUNION`,
@@ -73,8 +72,8 @@ the reference server.
     files work. Command-line flags override it.
 11. [ ] **Data-structure performance**: O(log n) rank and index lookups with
     an order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
-    `ZREMRANGEBYRANK`. Holding the keyspace lock across a pipelined batch
-    of commands (instead of once per command) to cut lock handoffs.
+    `ZREMRANGEBYRANK`. (Done: the keyspace lock is held across a
+    pipelined batch, up to 128 commands, instead of taken per command.)
     Cursor indexes for large hashes, sets and sorted sets,
     so `HSCAN`/`SSCAN`/`ZSCAN` don't walk the whole collection each call.
     Incremental rehashing of the keyspace and scan index, to avoid pauses
