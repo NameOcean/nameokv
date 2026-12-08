@@ -55,13 +55,20 @@ log() { echo "[$(date +%T)] $*" >&2; }
 # --- machine state -----------------------------------------------------------
 
 busy_check() {
-  local vms load
-  vms=$(pgrep -fa 'qemu-system|quickemu' | grep -v pgrep || true)
-  load=$(cut -d' ' -f1 /proc/loadavg)
-  if [[ -n $vms || ${load%.*} -ge 4 ]] && [[ ${ALLOW_BUSY:-} != 1 ]]; then
-    echo "machine is busy (load $load${vms:+, a VM is running}); stop it or set ALLOW_BUSY=1" >&2
-    exit 1
-  fi
+  # The previous workload of a chain leaves the load average high for a
+  # minute or two, so wait up to 5 minutes for it to drop below 4.
+  local vms load end=$((SECONDS + 300))
+  [[ ${ALLOW_BUSY:-} == 1 ]] && return 0
+  while :; do
+    vms=$(pgrep -a qemu-system || true)
+    load=$(cut -d' ' -f1 /proc/loadavg)
+    [[ -z $vms && ${load%.*} -lt 4 ]] && return 0
+    if [[ -n $vms ]] || ((SECONDS >= end)); then
+      echo "machine is busy (load $load${vms:+, a VM is running}); stop it or set ALLOW_BUSY=1" >&2
+      exit 1
+    fi
+    sleep 10
+  done
 }
 
 GOV_SAVED=()
