@@ -41,10 +41,11 @@ build_redislike() { # build_redislike <name> <version> <url> <sha256>
   fetch "$3" "$4" "$name-$v.tar.gz"
   rm -rf "$ROOT/src/$name-$v"
   tar -xzf "$ROOT/src/$name-$v.tar.gz" -C "$ROOT/src"
-  # Plain build: no TLS, no modules, the default allocator (jemalloc, bundled).
-  make -C "$ROOT/src/$name-$v" -j"$JOBS" >"$ROOT/src/$name-$v.build.log" 2>&1 ||
+  # Core only (src/): no TLS, no modules (Redis 8.12's top-level make builds
+  # them too), the default allocator (jemalloc, bundled).
+  make -C "$ROOT/src/$name-$v/src" -j"$JOBS" >"$ROOT/src/$name-$v.build.log" 2>&1 ||
     { tail -30 "$ROOT/src/$name-$v.build.log" >&2; exit 1; }
-  make -C "$ROOT/src/$name-$v" PREFIX="$dest" install >>"$ROOT/src/$name-$v.build.log" 2>&1
+  make -C "$ROOT/src/$name-$v/src" PREFIX="$dest" install >>"$ROOT/src/$name-$v.build.log" 2>&1
   echo "$name $v: installed in $dest"
 }
 
