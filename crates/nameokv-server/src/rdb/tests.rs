@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use crate::table::{Dict, Members};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -28,11 +30,11 @@ fn sample_store() -> Store {
     );
     s.set(
         b("set"),
-        Entry::new(Value::Set(Box::new(HashSet::from([b("x"), b("y")])))),
+        Entry::new(Value::Set(Box::new(Members::from([b("x"), b("y")])))),
     );
     s.set(
         b("hash"),
-        Entry::new(Value::Hash(Box::new(HashMap::from([
+        Entry::new(Value::Hash(Box::new(Dict::from([
             (b("f"), b("v")),
             (b("n"), b("42")),
         ])))),

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -8,6 +8,7 @@ use crate::glob::glob_match;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
 use crate::scan::{self, ScanIndex};
+use crate::table::{Dict, Members};
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -17,9 +18,9 @@ pub enum Value {
     Str(Bytes),
     // The bigger collections are boxed so every key's map slot stays small
     // (most keys are strings).
-    Hash(Box<HashMap<Bytes, Bytes>>),
+    Hash(Box<Dict>),
     List(VecDeque<Bytes>),
-    Set(Box<HashSet<Bytes>>),
+    Set(Box<Members>),
     ZSet(Box<ZSet>),
 }
 
@@ -52,7 +53,7 @@ impl Value {
         }
     }
 
-    pub fn as_hash_mut(&mut self) -> Option<&mut HashMap<Bytes, Bytes>> {
+    pub fn as_hash_mut(&mut self) -> Option<&mut Dict> {
         match self {
             Value::Hash(v) => Some(v),
             _ => None,
@@ -66,7 +67,7 @@ impl Value {
         }
     }
 
-    pub fn as_set_mut(&mut self) -> Option<&mut HashSet<Bytes>> {
+    pub fn as_set_mut(&mut self) -> Option<&mut Members> {
         match self {
             Value::Set(v) => Some(v),
             _ => None,

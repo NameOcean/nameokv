@@ -7,6 +7,7 @@ use super::{
     syntax_error,
 };
 use crate::db::{Entry, Store, Value};
+use crate::table::Members;
 
 fn new_set() -> Value {
     Value::Set(Box::default())
@@ -22,7 +23,7 @@ pub(super) fn srem(s: &mut Store, a: &Args) -> Frame {
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return Frame::Integer(0);
     };
-    let removed = a[2..].iter().filter(|m| set.remove(*m)).count();
+    let removed = a[2..].iter().filter(|m| set.remove(m)).count();
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -61,11 +62,8 @@ fn parse_count(a: &Args) -> Result<Option<i64>, Frame> {
     }
 }
 
-fn random_member(set: &HashSet<Vec<u8>>) -> Option<Vec<u8>> {
-    if set.is_empty() {
-        return None;
-    }
-    set.iter().nth(random_below(set.len())).cloned()
+fn random_member(set: &Members) -> Option<Vec<u8>> {
+    set.random(random_below(set.len().max(1)) as u64).cloned()
 }
 
 /// `SPOP key [count]`.
@@ -167,7 +165,7 @@ pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>
     }
     let mut iter = sets.into_iter();
     let first = iter.next().unwrap_or_default();
-    let result: HashSet<Vec<u8>> = iter.fold(first, |mut acc, other| {
+    let result: Members = iter.fold(first, |mut acc, other| {
         match op {
             Op::Inter => acc.retain(|m| other.contains(m)),
             Op::Union => acc.extend(other),
@@ -220,7 +218,7 @@ pub(super) fn sintercard(s: &mut Store, a: &Args) -> Frame {
             None => return Frame::Integer(0),
         }
     }
-    sets.sort_by_key(HashSet::len);
+    sets.sort_by_key(|s| s.len());
     let (head, rest) = sets.split_first().expect("at least one key");
     let mut count = 0usize;
     for m in head.iter() {

@@ -25,43 +25,6 @@ pub fn random_u64() -> u64 {
     RandomState::new().hash_one(std::time::Instant::now())
 }
 
-/// Collections at most this big are returned in one call, as the reference
-/// server does for its compact encodings.
-const SMALL: usize = 128;
-
-/// One call of an unindexed scan: walks all of `items` and keeps those in
-/// the hash range starting at `cursor`. The range is sized so a scan takes
-/// about 32 calls (or fewer, bigger ones for a large `count`). Returns the
-/// kept items and the next cursor (0 when the scan is complete).
-pub fn scan_range<T>(
-    items: impl Iterator<Item = T>,
-    hash_of: impl Fn(&T) -> u64,
-    len: usize,
-    cursor: u64,
-    count: usize,
-) -> (Vec<T>, u64) {
-    let batch = count.max(len / 32).max(SMALL);
-    let ranges = (len / batch).max(1).next_power_of_two() as u64;
-    let shift = 64 - ranges.trailing_zeros();
-    // End of the range holding `cursor`; ranges are hash prefixes, so this
-    // works even if `len` (and so the range size) changed since the cursor
-    // was issued.
-    let end = if shift == 64 {
-        None
-    } else {
-        ((cursor >> shift) + 1)
-            .checked_shl(shift)
-            .filter(|&e| e != 0)
-    };
-    let kept = items
-        .filter(|item| {
-            let h = hash_of(item);
-            h >= cursor && end.is_none_or(|end| h < end)
-        })
-        .collect();
-    (kept, end.unwrap_or(0))
-}
-
 /// The bucket of hash `h` among `2^bits`.
 fn slot_of(h: u64, bits: u32) -> usize {
     if bits == 0 {
@@ -235,32 +198,6 @@ mod tests {
         for i in 0..1000 {
             assert!(seen.contains(&key(i).to_vec()), "missed key:{i}");
         }
-    }
-
-    #[test]
-    fn range_scan_covers_everything_as_size_changes() {
-        let items: Vec<Vec<u8>> = (0..5000).map(|i| key(i).to_vec()).collect();
-        let mut seen = HashSet::new();
-        let mut cursor = 0;
-        let mut len = items.len();
-        loop {
-            let (got, next) = scan_range(items.iter(), |k| hash(k), len, cursor, 10);
-            seen.extend(got.into_iter().cloned());
-            cursor = next;
-            // Pretend the collection's size swings around between calls.
-            len = if len > 4000 { 300 } else { 90_000 };
-            if cursor == 0 {
-                break;
-            }
-        }
-        assert_eq!(seen.len(), items.len());
-    }
-
-    #[test]
-    fn small_collections_come_back_in_one_call() {
-        let items: Vec<Vec<u8>> = (0..100).map(|i| key(i).to_vec()).collect();
-        let (got, next) = scan_range(items.iter(), |k| hash(k), items.len(), 0, 10);
-        assert_eq!((got.len(), next), (100, 0));
     }
 
     #[test]

@@ -63,20 +63,20 @@ pub fn usage(key: &[u8], entry: &Entry, samples: usize) -> usize {
             l.capacity() * size_of::<Bytes>() + sampled(l.len(), &mut l.iter().map(Vec::capacity))
         }
         Value::Set(set) => {
-            set.capacity() * (size_of::<Bytes>() + 1)
-                + sampled(set.len(), &mut set.iter().map(Vec::capacity))
+            set.table_bytes() + sampled(set.len(), &mut set.iter().map(Vec::capacity))
         }
         Value::Hash(h) => {
-            h.capacity() * (2 * size_of::<Bytes>() + 1)
+            h.table_bytes()
                 + sampled(
                     h.len(),
                     &mut h.iter().map(|(k, v)| k.capacity() + v.capacity()),
                 )
         }
         Value::ZSet(z) => {
-            // A member lives in the score map and in the ordered tree.
-            let per = size_of::<(Bytes, f64)>() + 1 + size_of::<(f64, Bytes)>() + 16;
-            z.len() * per + sampled(z.len(), &mut z.iter().map(|(m, _)| 2 * m.len()))
+            // A tree entry, an index entry (both pointing at one shared
+            // copy of the member) and the shared copy's header.
+            let per = 24 + 24 * 8 / 7 + 1 + 16;
+            z.len() * per + sampled(z.len(), &mut z.iter().map(|(m, _)| m.len()))
         }
     };
     total

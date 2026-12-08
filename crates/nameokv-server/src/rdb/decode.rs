@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::packed::{self, Item};
 use super::*;
 use crate::clock::{instant_from_unix, unix_now};
 use crate::db::{Entry, Keyspace, MAX_DATABASES, Value};
+use crate::table::{Dict, Members};
 use crate::zset::ZSet;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -116,7 +117,7 @@ impl<'a> Reader<'a> {
             }
             TYPE_SET => {
                 let n = self.count()?;
-                let mut set = HashSet::with_capacity(n.min(1 << 16));
+                let mut set = Members::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
                     set.insert(self.string()?);
                 }
@@ -141,7 +142,7 @@ impl<'a> Reader<'a> {
             }
             TYPE_HASH => {
                 let n = self.count()?;
-                let mut hash = HashMap::with_capacity(n.min(1 << 16));
+                let mut hash = Dict::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
                     let field = self.string()?;
                     hash.insert(field, self.string()?);

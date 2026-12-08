@@ -1,10 +1,9 @@
 //! Sorted set: members with `f64` scores, ordered by (score, member).
 
-use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::sync::Arc;
 
-use hashbrown::HashTable;
+use crate::table::Table;
 
 /// A score range end: value plus whether it is exclusive (`(1.5`).
 #[derive(Debug, Clone, Copy)]
@@ -230,16 +229,14 @@ impl Kids {
 #[derive(Debug, Clone)]
 pub struct ZSet {
     root: Kids,
-    index: HashTable<(Arc<[u8]>, f64)>,
-    hasher: RandomState,
+    index: Table<(Arc<[u8]>, f64)>,
 }
 
 impl Default for ZSet {
     fn default() -> Self {
         ZSet {
             root: Kids::Leaf(Vec::new()),
-            index: HashTable::new(),
-            hasher: RandomState::new(),
+            index: Table::default(),
         }
     }
 }
@@ -316,10 +313,6 @@ impl ZSet {
         e
     }
 
-    fn hash(&self, member: &[u8]) -> u64 {
-        self.hasher.hash_one(member)
-    }
-
     pub fn len(&self) -> usize {
         self.index.len()
     }
@@ -329,9 +322,7 @@ impl ZSet {
     }
 
     pub fn score(&self, member: &[u8]) -> Option<f64> {
-        self.index
-            .find(self.hash(member), |(m, _)| **m == *member)
-            .map(|(_, s)| *s)
+        self.index.get(member).map(|(_, s)| *s)
     }
 
     /// Inserts or updates a member. Returns true if it was new.
@@ -344,44 +335,50 @@ impl ZSet {
         debug_assert!(!score.is_nan());
         // Treat -0 and 0 as the same score.
         let score = if score == 0.0 { 0.0 } else { score };
-        let hash = self.hash(member);
-        let hasher = &self.hasher;
-        match self.index.entry(
-            hash,
-            |(m, _)| **m == *member,
-            |(m, _)| hasher.hash_one(&**m),
-        ) {
-            hashbrown::hash_table::Entry::Occupied(mut o) => {
-                let old = o.get().1;
-                if old != score {
-                    o.get_mut().1 = score;
-                    let mut e = self.root.remove(old, member);
-                    e.score = score;
-                    // The root can't shrink here: the entry goes straight
-                    // back in.
-                    self.tree_insert(e);
-                }
-                false
+        if let Some(entry) = self.index.get_mut(member) {
+            let old = entry.1;
+            if old != score {
+                entry.1 = score;
+                let mut e = self.root.remove(old, member);
+                e.score = score;
+                // The root can't shrink here: the entry goes straight
+                // back in.
+                self.tree_insert(e);
             }
-            hashbrown::hash_table::Entry::Vacant(v) => {
-                let member: Arc<[u8]> = member.into();
-                v.insert((member.clone(), score));
-                self.tree_insert(Entry { score, member });
-                true
-            }
+            return false;
         }
+        let member: Arc<[u8]> = member.into();
+        self.index.push_new((member.clone(), score));
+        self.tree_insert(Entry { score, member });
+        true
     }
 
     pub fn remove(&mut self, member: &[u8]) -> bool {
-        let hash = self.hash(member);
-        match self.index.find_entry(hash, |(m, _)| **m == *member) {
-            Ok(o) => {
-                let ((_, score), _) = o.remove();
+        match self.index.remove(member) {
+            Some((_, score)) => {
                 self.tree_remove(score, member);
                 true
             }
-            Err(_) => false,
+            None => false,
         }
+    }
+
+    /// One ZSCAN call; see [`Table::scan`].
+    pub fn scan(&self, cursor: u64, count: usize) -> (Vec<(&[u8], f64)>, u64) {
+        let (items, next) = self.index.scan(cursor, count);
+        (items.into_iter().map(|(m, s)| (&m[..], *s)).collect(), next)
+    }
+
+    /// Member `i` of `0..len` in storage order (not score order), for
+    /// random picks.
+    pub fn at(&self, i: usize) -> (&[u8], f64) {
+        let (m, s) = self.index.at(i);
+        (m, *s)
+    }
+
+    /// A random member, given a random number.
+    pub fn random(&self, r: u64) -> Option<(&[u8], f64)> {
+        self.index.random(r).map(|(m, s)| (&m[..], *s))
     }
 
     /// 0-based position in ascending order.

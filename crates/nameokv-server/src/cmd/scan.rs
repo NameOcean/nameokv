@@ -5,7 +5,6 @@ use nameokv_protocol::Frame;
 use super::{Args, fmt_f64, lookup, not_integer, parse_i64, syntax_error};
 use crate::db::{Store, Value};
 use crate::glob::glob_match;
-use crate::scan::{hash, scan_range};
 
 struct Options<'a> {
     cursor: u64,
@@ -86,7 +85,7 @@ pub(super) fn hscan(s: &mut Store, a: &Args) -> Frame {
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return reply(0, vec![]);
     };
-    let (pairs, next) = scan_range(h.iter(), |(f, _)| hash(f), h.len(), o.cursor, o.count);
+    let (pairs, next) = h.scan(o.cursor, o.count);
     let mut items = Vec::new();
     for (field, value) in pairs.into_iter().filter(|(f, _)| matches(o.pattern, f)) {
         items.push(Frame::Bulk(field.clone()));
@@ -102,7 +101,7 @@ pub(super) fn sscan(s: &mut Store, a: &Args) -> Frame {
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return reply(0, vec![]);
     };
-    let (members, next) = scan_range(set.iter(), |m| hash(m), set.len(), o.cursor, o.count);
+    let (members, next) = set.scan(o.cursor, o.count);
     let items = members
         .into_iter()
         .filter(|m| matches(o.pattern, m))
@@ -116,7 +115,7 @@ pub(super) fn zscan(s: &mut Store, a: &Args) -> Frame {
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return reply(0, vec![]);
     };
-    let (members, next) = scan_range(z.iter(), |(m, _)| hash(m), z.len(), o.cursor, o.count);
+    let (members, next) = z.scan(o.cursor, o.count);
     let mut items = Vec::new();
     for (member, score) in members.into_iter().filter(|(m, _)| matches(o.pattern, m)) {
         items.push(Frame::Bulk(member.to_vec()));

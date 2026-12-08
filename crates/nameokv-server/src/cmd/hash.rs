@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use nameokv_protocol::Frame;
 
 use super::{
@@ -7,6 +5,7 @@ use super::{
     syntax_error, wrong_args,
 };
 use crate::db::{Store, Value};
+use crate::table::Dict;
 
 fn new_hash() -> Value {
     Value::Hash(Box::default())
@@ -115,7 +114,7 @@ pub(super) fn hdel(s: &mut Store, a: &Args) -> Frame {
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return Frame::Integer(0);
     };
-    let removed = a[2..].iter().filter(|f| h.remove(*f).is_some()).count();
+    let removed = a[2..].iter().filter(|f| h.remove(f).is_some()).count();
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -197,7 +196,7 @@ pub(super) fn hincrbyfloat(s: &mut Store, a: &Args) -> Frame {
     Frame::Bulk(bytes)
 }
 
-fn field_values(h: Option<&mut HashMap<Vec<u8>, Vec<u8>>>, fields: &Args) -> Frame {
+fn field_values(h: Option<&mut Dict>, fields: &Args) -> Frame {
     Frame::Array(
         fields
             .iter()
@@ -345,15 +344,15 @@ pub(super) fn hrandfield(s: &mut Store, a: &Args) -> Frame {
             Some(_) => Frame::Array(vec![]),
         };
     };
-    let all: Vec<(&Vec<u8>, &Vec<u8>)> = h.iter().collect();
     match count {
-        None => Frame::Bulk(all[super::random_below(all.len())].0.clone()),
+        None => Frame::Bulk(h.at(super::random_below(h.len())).0.clone()),
         Some((count, with_values)) => {
             let mut out = Vec::new();
-            for i in super::zset::random_picks(all.len(), count) {
-                out.push(Frame::Bulk(all[i].0.clone()));
+            for i in super::zset::random_picks(h.len(), count) {
+                let (field, value) = h.at(i);
+                out.push(Frame::Bulk(field.clone()));
                 if with_values {
-                    out.push(Frame::Bulk(all[i].1.clone()));
+                    out.push(Frame::Bulk(value.clone()));
                 }
             }
             Frame::Array(out)

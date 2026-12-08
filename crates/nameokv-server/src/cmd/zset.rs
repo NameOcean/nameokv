@@ -674,6 +674,19 @@ pub(super) fn random_picks(len: usize, count: i64) -> Vec<usize> {
         // The whole collection, last first (as upstream).
         return (0..len).rev().collect();
     }
+    if n * 4 < len {
+        // Few picks from many: draw until `n` distinct, without an
+        // index array the size of the collection.
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let i = random_below(len);
+            if seen.insert(i) {
+                out.push(i);
+            }
+        }
+        return out;
+    }
     // Partial Fisher-Yates over the indexes.
     let mut idx: Vec<usize> = (0..len).collect();
     for i in 0..n {
@@ -693,15 +706,22 @@ pub(super) fn zrandmember(s: &mut Store, a: &Args) -> Frame {
             Some(_) => Frame::Array(vec![]),
         };
     };
-    let all: Vec<(&[u8], f64)> = z.iter().collect();
     match count {
-        None => Frame::Bulk(all[random_below(all.len())].0.to_vec()),
+        None => Frame::Bulk(z.at(random_below(z.len())).0.to_vec()),
+        // The whole set: last first in score order, as upstream.
+        Some((count, with_scores)) if count >= z.len() as i64 => members_reply(
+            z.iter().rev().map(|(m, sc)| (m.to_vec(), sc)).collect(),
+            with_scores,
+        ),
         Some((count, with_scores)) => {
-            let picks = random_picks(all.len(), count);
+            let picks = random_picks(z.len(), count);
             members_reply(
                 picks
                     .into_iter()
-                    .map(|i| (all[i].0.to_vec(), all[i].1))
+                    .map(|i| {
+                        let (m, score) = z.at(i);
+                        (m.to_vec(), score)
+                    })
                     .collect(),
                 with_scores,
             )
