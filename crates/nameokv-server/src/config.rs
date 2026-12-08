@@ -35,6 +35,11 @@ pub struct Config {
     pub maxclients: usize,
     /// Close clients idle for this many seconds (0 = never).
     pub timeout: u64,
+    /// Memory limit in bytes (0 = none).
+    pub maxmemory: u64,
+    pub maxmemory_policy: crate::evict::Policy,
+    /// Keys sampled per database when looking for LRU/LFU candidates.
+    pub maxmemory_samples: usize,
 }
 
 /// When the append-only file is flushed to disk.
@@ -101,6 +106,9 @@ impl Default for Config {
             protected_mode: true,
             maxclients: 10_000,
             timeout: 0,
+            maxmemory: 0,
+            maxmemory_policy: crate::evict::Policy::NoEviction,
+            maxmemory_samples: 5,
         }
     }
 }

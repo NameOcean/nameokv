@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use nameokv_protocol::Frame;
 
 use super::{
@@ -9,7 +7,7 @@ use super::{
 use crate::db::{Store, Value};
 
 fn new_hash() -> Value {
-    Value::Hash(HashMap::new())
+    Value::Hash(Box::default())
 }
 
 /// `HSET key field value [field value ...]`; `HMSET` replies OK instead of a count.

@@ -1,10 +1,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use nameokv_server::alloc::Counting;
 use nameokv_server::config::{DEFAULT_SAVE, Fsync, parse_save_points, validate_file_name};
 use nameokv_server::db::MAX_DATABASES;
+use nameokv_server::evict::{self, Policy, parse_memory};
 use nameokv_server::{Config, Db, VERSION, persist, serve};
 use tokio::net::TcpListener;
+
+/// Counts heap bytes for `maxmemory` and `INFO memory`.
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 const USAGE: &str = "\
 Usage: nameokv-server [options]
@@ -25,6 +31,11 @@ Usage: nameokv-server [options]
                         (default yes)
   --maxclients <n>      most clients connected at once (default 10000)
   --timeout <secs>      close clients idle this long, 0 = never (default 0)
+  --maxmemory <bytes>   memory limit, e.g. 100mb or 2gb (default 0 = none)
+  --maxmemory-policy <p>  what to do at the limit: noeviction (default),
+                        allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu,
+                        allkeys-random, volatile-random, volatile-ttl
+  --maxmemory-samples <n>  keys sampled per eviction (default 5)
   --version             print version
   --help                print this help";
 
@@ -78,6 +89,17 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.maxclients = match v.parse::<usize>() {
                     Ok(n) if n >= 1 => n,
                     _ => return Err(format!("invalid --maxclients: {v}")),
+                };
+            }
+            "--maxmemory" => cfg.maxmemory = parse_memory(&value("--maxmemory")?)?,
+            "--maxmemory-policy" => {
+                cfg.maxmemory_policy = Policy::parse(&value("--maxmemory-policy")?)?
+            }
+            "--maxmemory-samples" => {
+                let v = value("--maxmemory-samples")?;
+                cfg.maxmemory_samples = match v.parse::<usize>() {
+                    Ok(n) if (1..=64).contains(&n) => n,
+                    _ => return Err(format!("--maxmemory-samples must be 1..=64, not {v}")),
                 };
             }
             "--timeout" => {
@@ -154,6 +176,7 @@ async fn main() -> ExitCode {
         cfg.save_string()
     };
     let rdb_path = cfg.rdb_path();
+    evict::set_lfu(cfg.maxmemory_policy.is_lfu());
     let db = Db::with_config(cfg);
 
     // Refuse to start on data we can't read rather than silently starting

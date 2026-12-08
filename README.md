@@ -73,7 +73,7 @@ Tested by killing the server with `kill -9` while 50 clients write: every acknow
 
 - `SCAN` uses a small index of the keyspace (about 40 bytes per key), so each call does work in proportion to `COUNT`, not to the number of keys.
 - `HSCAN`, `SSCAN` and `ZSCAN` return collections of up to 128 elements in one call, like the reference server's compact encodings. Larger collections take about 32 calls, and each call walks the whole collection, so very large collections cost more per call than in the reference server.
-- `OBJECT ENCODING` reports the encoding the reference server would use at its default limits; `OBJECT IDLETIME` is always 0 until access times are tracked.
+- `OBJECT ENCODING` reports the encoding the reference server would use at its default limits. `OBJECT IDLETIME` (and `OBJECT FREQ` under an LFU policy) report real access data.
 
 ## Transactions
 
@@ -95,6 +95,18 @@ Any successful write command on a watched key counts as a change, even one that 
 - `INFO` reports `connected_clients`, `maxclients` and `blocked_clients`; `CONFIG GET` shows the settings.
 
 Only the `default` user exists, as with `requirepass` upstream; ACL users are planned after the MVP. Pass `--requirepass` from a file or secret store rather than typing it where shell history keeps it: until the configuration file arrives, it is visible in the process list.
+
+## Memory limits
+
+`--maxmemory 2gb` caps memory; `--maxmemory-policy` says what happens at the cap. All the reference server's policies are there: `noeviction` (default), `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random` and `volatile-ttl`.
+
+- Memory is measured with a counting allocator: every heap byte the server holds, like `used_memory` upstream. The count is sharded per thread, so it costs no measurable throughput.
+- Over the limit, keys are evicted before the next command runs. LRU and LFU sample `--maxmemory-samples` keys (default 5) per database into a pool of the best 16 candidates, as upstream does; `volatile-ttl` is exact. An eviction is a `DEL`, so the AOF records it and `WATCH` sees it.
+- If nothing can be evicted (`noeviction`, or no keys with a TTL for `volatile-*`), commands that can grow memory get `OOM command not allowed when used memory > 'maxmemory'.`. Reads and deletes still work. A queued one fails the transaction.
+- Every key carries an LRU clock (100 ms resolution) or an LFU counter (logarithmic, decaying once a minute). Reads and writes update it; `OBJECT` doesn't.
+- `INFO` reports `used_memory`, `used_memory_peak`, `maxmemory`, `maxmemory_policy` and `evicted_keys`. `MEMORY USAGE key [SAMPLES n]` estimates one key; `MEMORY STATS|DOCTOR|PURGE|MALLOC-STATS|HELP` exist.
+
+Per key, NameoKV currently uses more memory than the reference server (about 295 bytes against 176 for a 100-byte string value), so the same `maxmemory` holds fewer keys. Making the keyspace more compact is on the roadmap.
 
 ## Blocking commands
 
@@ -128,7 +140,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2` (AUTH/SETNAME) `CLIENT ID\|SETNAME\|GETNAME` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
-| Server | `INFO` `COMMAND` (stub) `CONFIG GET` |
+| Server | `INFO` `MEMORY` `COMMAND` (stub) `CONFIG GET` |
 
 Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 

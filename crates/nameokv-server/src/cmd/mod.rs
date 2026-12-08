@@ -14,6 +14,7 @@ mod blocking;
 mod hash;
 mod keys;
 mod list;
+mod memory;
 mod multi;
 mod persistence;
 mod pubsub;
@@ -67,6 +68,9 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     }
     if !client.authenticated && !auth::NO_AUTH.contains(&name.as_slice()) {
         return Outcome::Reply(auth::refuse(&name, &args));
+    }
+    if let Some(reply) = enforce_maxmemory(&name, db, client) {
+        return Outcome::Reply(reply);
     }
     // Inside MULTI, everything but the transaction commands is queued (as
     // typed: relative expiries are resolved when EXEC runs them).
@@ -129,6 +133,43 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     outcome
 }
 
+/// Above `maxmemory`, evicts keys per the policy. If that can't bring
+/// memory under the limit, commands that may grow it are refused with
+/// `OOM` (a queued one fails its transaction; an `EXEC` holding one is
+/// discarded).
+fn enforce_maxmemory(name: &[u8], db: &Db, client: &mut Client) -> Option<Frame> {
+    let cfg = &db.persistence().config;
+    if !crate::evict::over_limit(cfg) {
+        return None;
+    }
+    let freed = memory::make_room(&mut db.lock(), db, |_| crate::evict::over_limit(cfg));
+    if freed {
+        return None;
+    }
+    let queuing = client.tx.queued.is_some();
+    if name == b"EXEC" && queuing {
+        let denied = client.tx.queued.as_ref().is_some_and(|q| {
+            q.iter()
+                .any(|c| crate::evict::deny_oom(&c[0].to_ascii_uppercase()))
+        });
+        if denied {
+            multi::discard(db, client);
+            return Some(Frame::error(
+                "EXECABORT Transaction discarded because of: OOM command not allowed when used \
+                 memory > 'maxmemory'.",
+            ));
+        }
+        return None;
+    }
+    if !crate::evict::deny_oom(name) {
+        return None;
+    }
+    if queuing {
+        client.tx.failed = true;
+    }
+    Some(memory::oom())
+}
+
 /// Cleans up after a connection closes.
 pub fn disconnect(db: &Db, client: &mut Client) {
     multi::clear(db, client);
@@ -171,6 +212,7 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         b"SWAPDB" => Some(arity(a, 3, 3, |a| keys::swapdb(ks, a))),
         b"FLUSHALL" => Some(arity(a, 1, 2, |_| { ks.clear(); Frame::ok() })),
         b"INFO" => Some(server::info(ks, p, db.hub().connected.load(std::sync::atomic::Ordering::Relaxed))),
+        b"MEMORY" => Some(arity(a, 2, ANY, |a| memory::memory(ks, current, a))),
         b"SAVE" => Some(arity(a, 1, 1, |_| persistence::save(ks, p))),
         b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(ks, p))),
         b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(ks, p, a))),

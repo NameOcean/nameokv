@@ -132,7 +132,7 @@ fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&[u8], &Entry)>) -> io::Re
                 w.byte(TYPE_SET)?;
                 w.string(key)?;
                 w.len(set.len() as u64)?;
-                for member in set {
+                for member in set.iter() {
                     w.string(member)?;
                 }
             }
@@ -140,7 +140,7 @@ fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&[u8], &Entry)>) -> io::Re
                 w.byte(TYPE_HASH)?;
                 w.string(key)?;
                 w.len(hash.len() as u64)?;
-                for (field, value) in hash {
+                for (field, value) in hash.iter() {
                     w.string(field)?;
                     w.string(value)?;
                 }

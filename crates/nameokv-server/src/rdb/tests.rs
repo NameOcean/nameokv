@@ -28,20 +28,20 @@ fn sample_store() -> Store {
     );
     s.set(
         b("set"),
-        Entry::new(Value::Set(HashSet::from([b("x"), b("y")]))),
+        Entry::new(Value::Set(Box::new(HashSet::from([b("x"), b("y")])))),
     );
     s.set(
         b("hash"),
-        Entry::new(Value::Hash(HashMap::from([
+        Entry::new(Value::Hash(Box::new(HashMap::from([
             (b("f"), b("v")),
             (b("n"), b("42")),
-        ]))),
+        ])))),
     );
     let mut z = ZSet::default();
     z.insert(b("lo"), f64::NEG_INFINITY);
     z.insert(b("mid"), 1.5);
     z.insert(b("hi"), f64::INFINITY);
-    s.set(b("zset"), Entry::new(Value::ZSet(z)));
+    s.set(b("zset"), Entry::new(Value::ZSet(Box::new(z))));
     s
 }
 

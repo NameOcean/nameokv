@@ -60,7 +60,7 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
     match a[1].to_ascii_uppercase().as_slice() {
         b"GET" => {
             let yes_no = |b: bool| if b { "yes" } else { "no" }.to_string();
-            let values: [(&str, String); 14] = [
+            let values: [(&str, String); 17] = [
                 ("appenddirname", cfg.appenddirname.clone()),
                 ("appendfilename", cfg.appendfilename.clone()),
                 ("appendfsync", cfg.appendfsync.as_str().into()),
@@ -73,6 +73,9 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
                 ("dbfilename", cfg.dbfilename.clone()),
                 ("dir", cfg.dir.display().to_string()),
                 ("maxclients", cfg.maxclients.to_string()),
+                ("maxmemory", cfg.maxmemory.to_string()),
+                ("maxmemory-policy", cfg.maxmemory_policy.as_str().into()),
+                ("maxmemory-samples", cfg.maxmemory_samples.to_string()),
                 ("port", cfg.port.to_string()),
                 ("protected-mode", yes_no(cfg.protected_mode)),
                 ("requirepass", cfg.requirepass.clone().unwrap_or_default()),
@@ -104,6 +107,9 @@ fn ok_err(ok: bool) -> &'static str {
 }
 
 pub(super) fn info(ks: &Keyspace, p: &Persistence, connected: usize) -> Frame {
+    use crate::alloc::human;
+    let used = crate::alloc::used_memory() as u64;
+    let peak = crate::alloc::peak_memory() as u64;
     let aof = p.aof();
     let (base, incr) = aof.map_or((0, 0), |a| a.sizes());
     let text = format!(
@@ -116,6 +122,19 @@ pub(super) fn info(ks: &Keyspace, p: &Persistence, connected: usize) -> Frame {
          connected_clients:{}\r\n\
          maxclients:{}\r\n\
          blocked_clients:{}\r\n\
+         \r\n\
+         # Memory\r\n\
+         used_memory:{used}\r\n\
+         used_memory_human:{}\r\n\
+         used_memory_peak:{peak}\r\n\
+         used_memory_peak_human:{}\r\n\
+         maxmemory:{}\r\n\
+         maxmemory_human:{}\r\n\
+         maxmemory_policy:{}\r\n\
+         mem_allocator:libc\r\n\
+         \r\n\
+         # Stats\r\n\
+         evicted_keys:{}\r\n\
          \r\n\
          # Persistence\r\n\
          loading:0\r\n\
@@ -134,6 +153,12 @@ pub(super) fn info(ks: &Keyspace, p: &Persistence, connected: usize) -> Frame {
         connected,
         p.config.maxclients,
         ks.blocked_count(),
+        human(used),
+        human(peak),
+        p.config.maxmemory,
+        human(p.config.maxmemory),
+        p.config.maxmemory_policy.as_str(),
+        ks.evicted,
         p.dirty.load(Ordering::Relaxed),
         p.bgsave_in_progress.load(Ordering::Relaxed) as u8,
         p.last_save.load(Ordering::Relaxed),

@@ -1350,3 +1350,162 @@ fn auth_without_a_password() {
         Frame::error("WRONGPASS invalid username-password pair or user is disabled.")
     );
 }
+
+fn memory_db(policy: crate::evict::Policy, maxmemory: u64) -> Db {
+    Db::with_config(crate::config::Config {
+        maxmemory,
+        maxmemory_policy: policy,
+        ..crate::config::Config::in_memory()
+    })
+}
+
+#[test]
+fn deny_oom_commands_are_known() {
+    for name in crate::evict::DENY_OOM {
+        assert!(
+            table::arity_of(name).is_some(),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+}
+
+#[test]
+fn over_the_limit_without_eviction_refuses_growing_writes() {
+    use crate::evict::Policy;
+    // One byte: always over the limit.
+    let db = memory_db(Policy::NoEviction, 1);
+    let (mut c, _i) = Client::new(db.hub().clone());
+    let oom = Frame::error("OOM command not allowed when used memory > 'maxmemory'.");
+    assert_eq!(run_as(&db, &mut c, &["SET", "k", "v"]), oom);
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), Frame::Null);
+    assert_eq!(run_as(&db, &mut c, &["DEL", "k"]), Frame::Integer(0));
+    run_as(&db, &mut c, &["MULTI"]);
+    assert_eq!(run_as(&db, &mut c, &["LPUSH", "l", "x"]), oom);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::error("EXECABORT Transaction discarded because of previous errors.")
+    );
+    // Queued before memory ran out: EXEC itself is refused.
+    let unlimited = memory_db(Policy::NoEviction, 0);
+    let (mut c2, _i2) = Client::new(unlimited.hub().clone());
+    run_as(&unlimited, &mut c2, &["MULTI"]);
+    run_as(&unlimited, &mut c2, &["SET", "a", "1"]);
+    std::mem::swap(&mut c, &mut c2);
+    assert!(matches!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Error(e) if e.starts_with("EXECABORT Transaction discarded because of: OOM")
+    ));
+}
+
+#[test]
+fn eviction_policies_pick_the_right_keys() {
+    use crate::evict::Policy;
+    let fill = |db: &Db| {
+        for i in 0..50 {
+            run(db, &["SET", &format!("plain:{i}"), "v"]);
+            run(
+                db,
+                &[
+                    "SET",
+                    &format!("ttl:{i}"),
+                    "v",
+                    "EX",
+                    &format!("{}", 1000 + i),
+                ],
+            );
+        }
+    };
+    let evict_down_to = |db: &Db, keep: usize| {
+        let mut ks = db.lock();
+        memory::make_room(&mut ks, db, |ks| ks.len() > keep)
+    };
+
+    // volatile-* only touch keys with a TTL, and give up when none is left.
+    for policy in [
+        Policy::VolatileLru,
+        Policy::VolatileRandom,
+        Policy::VolatileTtl,
+        Policy::VolatileLfu,
+    ] {
+        let db = memory_db(policy, 0);
+        fill(&db);
+        assert!(evict_down_to(&db, 60), "{policy:?}");
+        assert_eq!(run(&db, &["DBSIZE"]), Frame::Integer(60));
+        assert!(!evict_down_to(&db, 10), "{policy:?}");
+        assert_eq!(run(&db, &["DBSIZE"]), Frame::Integer(50), "{policy:?}");
+        assert_eq!(db.lock().evicted, 50);
+    }
+
+    // volatile-ttl evicts the soonest deadlines first.
+    let db = memory_db(Policy::VolatileTtl, 0);
+    fill(&db);
+    evict_down_to(&db, 90);
+    assert_eq!(run(&db, &["EXISTS", "ttl:9"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["EXISTS", "ttl:10"]), Frame::Integer(1));
+
+    // allkeys-* may take any key; noeviction takes none.
+    for policy in [
+        Policy::AllKeysLru,
+        Policy::AllKeysRandom,
+        Policy::AllKeysLfu,
+    ] {
+        let db = memory_db(policy, 0);
+        fill(&db);
+        run(&db, &["SELECT", "3"]);
+        assert!(evict_down_to(&db, 0), "{policy:?}");
+    }
+    let db = memory_db(Policy::NoEviction, 0);
+    fill(&db);
+    assert!(!evict_down_to(&db, 0));
+}
+
+#[test]
+fn evictions_are_logged_as_deletes_and_wake_watchers() {
+    use crate::evict::Policy;
+    let db = memory_db(Policy::AllKeysRandom, 0);
+    let (mut c, _i) = Client::new(db.hub().clone());
+    run_as(&db, &mut c, &["SET", "w", "1"]);
+    run_as(&db, &mut c, &["WATCH", "w"]);
+    {
+        let mut ks = db.lock();
+        memory::make_room(&mut ks, &db, |ks| !ks.is_empty());
+    }
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "w", "2"]);
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
+}
+
+#[test]
+fn memory_and_object_introspection() {
+    let db = Db::new();
+    run(&db, &["SET", "s", "hello"]);
+    run(&db, &["RPUSH", "l", "a", "b", "c"]);
+    let Frame::Integer(small) = run(&db, &["MEMORY", "USAGE", "s"]) else {
+        panic!()
+    };
+    run(&db, &["SET", "big", &"x".repeat(10_000)]);
+    let Frame::Integer(big) = run(&db, &["MEMORY", "USAGE", "big", "SAMPLES", "0"]) else {
+        panic!()
+    };
+    assert!(small > 20 && small < 500, "{small}");
+    assert!(big > 10_000 && big < 11_000, "{big}");
+    assert!(matches!(run(&db, &["MEMORY", "USAGE", "l"]), Frame::Integer(n) if n > 0));
+    assert_eq!(run(&db, &["MEMORY", "USAGE", "nokey"]), Frame::Null);
+    assert_eq!(
+        run(&db, &["MEMORY", "USAGE", "s", "SAMPLES", "-1"]),
+        syntax_error()
+    );
+    assert_eq!(run(&db, &["MEMORY", "USAGE", "s", "FOO"]), syntax_error());
+    assert_eq!(
+        run(&db, &["MEMORY", "FOO"]),
+        Frame::error("ERR unknown subcommand 'FOO'. Try MEMORY HELP.")
+    );
+    assert_eq!(run(&db, &["OBJECT", "IDLETIME", "s"]), Frame::Integer(0));
+    let Frame::Bulk(info) = run(&db, &["INFO"]) else {
+        panic!()
+    };
+    let info = String::from_utf8(info).unwrap();
+    assert!(info.contains("maxmemory_policy:noeviction\r\n"), "{info}");
+    assert!(info.contains("evicted_keys:0\r\n"));
+}

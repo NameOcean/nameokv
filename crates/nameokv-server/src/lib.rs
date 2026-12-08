@@ -1,11 +1,13 @@
 //! NameoKV server library: keyspace, command dispatch and the TCP accept loop.
 
+pub mod alloc;
 pub mod aof;
 pub mod block;
 pub mod clock;
 pub mod cmd;
 pub mod config;
 pub mod db;
+pub mod evict;
 pub mod glob;
 pub mod persist;
 pub mod pubsub;
@@ -18,5 +20,10 @@ pub mod zset;
 pub use config::Config;
 pub use db::Db;
 pub use server::serve;
+
+/// Unit tests count memory too, so `maxmemory` can be exercised.
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: alloc::Counting = alloc::Counting;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

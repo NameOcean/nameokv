@@ -38,7 +38,7 @@ the reference server.
 5. [x] **Authentication and safety**: `requirepass`, `AUTH [user] pass`,
    `HELLO … AUTH`, and protected mode (refuse remote clients when no
    password is set). Also `maxclients` and the idle client `timeout`.
-6. [ ] **Memory limits**: `maxmemory` with the eviction policies
+6. [x] **Memory limits**: `maxmemory` with the eviction policies
    `noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-lfu`,
    `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl`.
    Memory usage is tracked approximately. `OOM` errors are returned under
@@ -69,7 +69,10 @@ the reference server.
     `ZREMRANGEBYRANK`. Cursor indexes for large hashes, sets and sorted sets,
     so `HSCAN`/`SSCAN`/`ZSCAN` don't walk the whole collection each call.
     Incremental rehashing of the keyspace and scan index, to avoid pauses
-    when they double at millions of keys.
+    (and a one-off spike past `maxmemory`) when they double at millions of
+    keys. A more compact keyspace: about 295 bytes per small string key
+    against the reference server's 176 (slot size, separate scan index,
+    `Arc` key header).
 12. [ ] **Compatibility testing**: a CI matrix running real client test
     suites or smoke tests (redis-py, ioredis, node-redis, go-redis, Jedis),
     plus Celery, Sidekiq and BullMQ end-to-end jobs. Also fuzzing of the RESP

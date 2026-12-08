@@ -1,0 +1,153 @@
+//! `maxmemory` enforcement and the `MEMORY` command.
+
+use std::mem::size_of;
+use std::sync::Arc;
+use std::time::Instant;
+
+use nameokv_protocol::Frame;
+
+use super::{Args, bulk_array, parse_i64, run_locked, syntax_error};
+use crate::db::{Bytes, Db, Entry, Keyspace, Value};
+use crate::evict;
+use crate::pubsub::Client;
+
+pub(super) fn oom() -> Frame {
+    Frame::error("OOM command not allowed when used memory > 'maxmemory'.")
+}
+
+/// Evicts keys until memory is under the limit or `over` says so. Each
+/// eviction is a `DEL`, so the AOF, `WATCH` and replicas-to-be see it.
+/// Returns false if the limit couldn't be met.
+pub(super) fn make_room(
+    ks: &mut Keyspace,
+    db: &Db,
+    mut over: impl FnMut(&Keyspace) -> bool,
+) -> bool {
+    let cfg = &db.persistence().config;
+    let mut helper: Option<(Client, crate::pubsub::Inbox)> = None;
+    while over(ks) {
+        let Some((d, key)) = evict::pick(ks, cfg.maxmemory_policy, cfg.maxmemory_samples) else {
+            return false;
+        };
+        let (client, _) = helper.get_or_insert_with(|| Client::new(db.hub().clone()));
+        client.db = d;
+        run_locked(b"DEL", &[b"DEL".to_vec(), key], ks, db, client);
+        ks.evicted += 1;
+    }
+    true
+}
+
+/// Approximate heap bytes of one key: the map slot, the scan index entry,
+/// the expiry index entry if any, and the value. Collections are
+/// estimated from `samples` elements (0 = all), like the reference server.
+pub fn usage(key: &[u8], entry: &Entry, samples: usize) -> usize {
+    const ARC_HEADER: usize = 2 * size_of::<usize>();
+    let mut total = size_of::<(Arc<[u8]>, Entry)>() + 1 // map slot + control byte
+        + ARC_HEADER + key.len()
+        + size_of::<(u64, Arc<[u8]>)>(); // scan index
+    if entry.expires_at().is_some() {
+        total += size_of::<(Instant, Vec<u8>)>() + key.len() + 2 * size_of::<usize>();
+    }
+    let sampled = |len: usize, sizes: &mut dyn Iterator<Item = usize>| -> usize {
+        let take = if samples == 0 { len } else { samples.min(len) };
+        if take == 0 {
+            return 0;
+        }
+        let sum: usize = sizes.take(take).sum();
+        sum * len / take
+    };
+    total += match &entry.value {
+        Value::Str(s) => s.capacity(),
+        Value::List(l) => {
+            l.capacity() * size_of::<Bytes>() + sampled(l.len(), &mut l.iter().map(Vec::capacity))
+        }
+        Value::Set(set) => {
+            set.capacity() * (size_of::<Bytes>() + 1)
+                + sampled(set.len(), &mut set.iter().map(Vec::capacity))
+        }
+        Value::Hash(h) => {
+            h.capacity() * (2 * size_of::<Bytes>() + 1)
+                + sampled(
+                    h.len(),
+                    &mut h.iter().map(|(k, v)| k.capacity() + v.capacity()),
+                )
+        }
+        Value::ZSet(z) => {
+            // A member lives in the score map and in the ordered tree.
+            let per = size_of::<(Bytes, f64)>() + 1 + size_of::<(f64, Bytes)>() + 16;
+            z.len() * per + sampled(z.len(), &mut z.iter().map(|(m, _)| 2 * m.len()))
+        }
+    };
+    total
+}
+
+const HELP: &[&str] = &[
+    "MEMORY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "DOCTOR",
+    "    Return memory problems reports.",
+    "MALLOC-STATS",
+    "    Return internal statistics report from the memory allocator.",
+    "PURGE",
+    "    Attempt to purge dirty pages for reclamation by the allocator.",
+    "STATS",
+    "    Return information about the memory usage of the server.",
+    "USAGE <key> [SAMPLES <count>]",
+    "    Return memory in bytes used by <key> and its value. Nested values are",
+    "    sampled up to <count> times (default: 5, 0 means sample all).",
+    "HELP",
+    "    Print this help.",
+];
+
+pub(super) fn memory(ks: &mut Keyspace, current: usize, a: &Args) -> Frame {
+    let sub = a[1].to_ascii_uppercase();
+    match (sub.as_slice(), a.len()) {
+        (b"HELP", 2) => bulk_array(
+            HELP.iter()
+                .map(|l| l.as_bytes().to_vec())
+                .collect::<Vec<_>>(),
+        ),
+        (b"USAGE", 3..) => {
+            let samples = match &a[3..] {
+                [] => 5,
+                [opt, n] if opt.eq_ignore_ascii_case(b"SAMPLES") => match parse_i64(n) {
+                    Some(n) if n >= 0 => n as usize,
+                    Some(_) => return syntax_error(),
+                    None => return Frame::error("ERR value is not an integer or out of range"),
+                },
+                _ => return syntax_error(),
+            };
+            match ks.db(current).get_untouched(&a[2]) {
+                Some(entry) => Frame::Integer(usage(&a[2], entry, samples) as i64),
+                None => Frame::Null,
+            }
+        }
+        (b"DOCTOR", 2) => Frame::bulk(
+            "No problems detected. (NameoKV tracks memory with a counting allocator; \
+             see INFO memory.)",
+        ),
+        (b"MALLOC-STATS", 2) => Frame::bulk("Stats not supported for the current allocator"),
+        (b"PURGE", 2) => Frame::ok(),
+        (b"STATS", 2) => {
+            let used = crate::alloc::used_memory() as i64;
+            let peak = crate::alloc::peak_memory() as i64;
+            Frame::Array(vec![
+                Frame::bulk("peak.allocated"),
+                Frame::Integer(peak),
+                Frame::bulk("total.allocated"),
+                Frame::Integer(used),
+                Frame::bulk("keys.count"),
+                Frame::Integer(ks.len() as i64),
+            ])
+        }
+        (b"HELP" | b"USAGE" | b"DOCTOR" | b"MALLOC-STATS" | b"PURGE" | b"STATS", _) => {
+            Frame::error(format!(
+                "ERR wrong number of arguments for 'memory|{}' command",
+                String::from_utf8_lossy(&a[1]).to_lowercase()
+            ))
+        }
+        _ => Frame::error(format!(
+            "ERR unknown subcommand '{}'. Try MEMORY HELP.",
+            String::from_utf8_lossy(&a[1])
+        )),
+    }
+}

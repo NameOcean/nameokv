@@ -8,7 +8,7 @@ use super::{
 use crate::db::{Entry, Store, Value};
 
 fn new_set() -> Value {
-    Value::Set(HashSet::new())
+    Value::Set(Box::default())
 }
 
 pub(super) fn sadd(s: &mut Store, a: &Args) -> Frame {
@@ -182,7 +182,7 @@ pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>
             if len == 0 {
                 s.remove(dest);
             } else {
-                s.set(dest.clone(), Entry::new(Value::Set(result)));
+                s.set(dest.clone(), Entry::new(Value::Set(Box::new(result))));
             }
             Frame::Integer(len as i64)
         }

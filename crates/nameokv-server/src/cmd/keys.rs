@@ -268,14 +268,24 @@ pub(super) fn object(s: &mut Store, a: &Args) -> Frame {
             String::from_utf8_lossy(&a[1])
         ));
     }
-    let Some(entry) = s.get(&a[2]) else {
+    let Some(entry) = s.get_untouched(&a[2]) else {
         return Frame::Null;
     };
+    let now = std::time::Instant::now();
     match sub.as_slice() {
         b"ENCODING" => Frame::bulk(encoding(&entry.value)),
         b"REFCOUNT" => Frame::Integer(1),
-        // Access times are not tracked yet (they arrive with maxmemory).
-        b"IDLETIME" => Frame::Integer(0),
+        b"IDLETIME" if !crate::evict::lfu() => {
+            Frame::Integer(crate::evict::idle_seconds(entry.access(), now) as i64)
+        }
+        b"IDLETIME" => Frame::error(
+            "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that \
+             when switching between policies at runtime LRU and LFU data will take some time to \
+             adjust.",
+        ),
+        b"FREQ" if crate::evict::lfu() => {
+            Frame::Integer(i64::from(crate::evict::frequency(entry.access(), now)))
+        }
         _ => Frame::error(
             "ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
              Please note that when switching between policies at runtime LRU and LFU data \

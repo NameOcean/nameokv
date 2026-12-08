@@ -15,10 +15,12 @@ pub type Bytes = Vec<u8>;
 #[derive(Debug, Clone)]
 pub enum Value {
     Str(Bytes),
-    Hash(HashMap<Bytes, Bytes>),
+    // The bigger collections are boxed so every key's map slot stays small
+    // (most keys are strings).
+    Hash(Box<HashMap<Bytes, Bytes>>),
     List(VecDeque<Bytes>),
-    Set(HashSet<Bytes>),
-    ZSet(ZSet),
+    Set(Box<HashSet<Bytes>>),
+    ZSet(Box<ZSet>),
 }
 
 impl Value {
@@ -85,6 +87,8 @@ pub struct Entry {
     // Private so every TTL change goes through `Store`, which keeps the
     // expiry index in sync.
     expires_at: Option<Instant>,
+    /// LRU clock or LFU counter (see `evict`); 0 until stored.
+    access: u32,
 }
 
 impl Entry {
@@ -92,11 +96,21 @@ impl Entry {
         Entry {
             value,
             expires_at: None,
+            access: 0,
         }
     }
 
     pub fn with_expiry(value: Value, expires_at: Option<Instant>) -> Self {
-        Entry { value, expires_at }
+        Entry {
+            value,
+            expires_at,
+            access: 0,
+        }
+    }
+
+    /// The access stamp used by eviction and `OBJECT IDLETIME|FREQ`.
+    pub fn access(&self) -> u32 {
+        self.access
     }
 
     pub fn expires_at(&self) -> Option<Instant> {
@@ -129,9 +143,21 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    /// Returns the live entry for `key`, deleting it first if it has expired.
+    /// Returns the live entry for `key`, deleting it first if it has
+    /// expired, and records the access for eviction.
     pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let now = Instant::now();
+        let entry = self.live(key, now)?;
+        entry.access = crate::evict::on_access(entry.access, now);
+        Some(entry)
+    }
+
+    /// Like `get`, without counting as an access (`OBJECT`).
+    pub fn get_untouched(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        self.live(key, Instant::now())
+    }
+
+    fn live(&mut self, key: &[u8], now: Instant) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.is_expired(now)) {
             self.remove(key);
             return None;
@@ -139,15 +165,47 @@ impl Store {
         self.map.get_mut(key)
     }
 
+    /// The entry for `key`, even if expired, without side effects.
+    pub fn peek(&self, key: &[u8]) -> Option<&Entry> {
+        self.map.get(key)
+    }
+
+    /// A key picked using the random number `r` (possibly expired).
+    pub fn sample_key(&self, r: u64) -> Option<Vec<u8>> {
+        self.index.random(r).map(|k| k.to_vec())
+    }
+
+    /// A key with a TTL, picked using the random number `r`: the first
+    /// deadline at or after a random point between the soonest and the
+    /// latest one.
+    pub fn sample_volatile(&self, r: u64) -> Option<Vec<u8>> {
+        let (first, _) = self.expiries.first()?;
+        let (last, _) = self.expiries.last()?;
+        let span = last.saturating_duration_since(*first);
+        let at = *first + span.mul_f64((r >> 11) as f64 / (1u64 << 53) as f64);
+        self.expiries
+            .range((at, Vec::new())..)
+            .next()
+            .or_else(|| self.expiries.last())
+            .map(|(_, k)| k.clone())
+    }
+
+    /// The key with the soonest deadline.
+    pub fn soonest_expiry(&self) -> Option<(Instant, Vec<u8>)> {
+        self.expiries.first().cloned()
+    }
+
     pub fn contains(&mut self, key: &[u8]) -> bool {
         self.get(key).is_some()
     }
 
     /// Inserts or replaces `key`, including its TTL.
-    pub fn set(&mut self, key: Vec<u8>, entry: Entry) {
+    pub fn set(&mut self, key: Vec<u8>, mut entry: Entry) {
         if let Some(at) = entry.expires_at {
             self.expiries.insert((at, key.clone()));
         }
+        let old_access = self.map.get(&key[..]).map(|e| e.access);
+        entry.access = crate::evict::on_store(entry.access, old_access, Instant::now());
         match self.map.get_mut(&key[..]) {
             Some(old) => {
                 if let Some(old_at) = old.expires_at {
@@ -169,6 +227,11 @@ impl Store {
     fn unlink(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         self.index.remove(scan::hash(key), key);
+        // Give memory back once the table is mostly empty (it never
+        // shrinks by itself), so evicting or deleting keys frees it.
+        if self.map.capacity() > 64 && self.map.len() * 4 < self.map.capacity() {
+            self.map.shrink_to(self.map.len() * 2);
+        }
         Some(entry)
     }
 
@@ -247,7 +310,7 @@ impl Store {
     }
 
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.map = HashMap::new();
         self.expiries.clear();
         self.index.clear();
     }
@@ -322,6 +385,12 @@ pub struct Keyspace {
     /// Keys with waiters that were written to since the last time blocked
     /// clients were served.
     ready: VecDeque<(usize, Vec<u8>)>,
+    /// Eviction candidates `(score, db, key)`, best last.
+    pub evict_pool: Vec<(u64, usize, Vec<u8>)>,
+    /// Where the random policies look first next time.
+    pub next_evict_db: usize,
+    /// Keys evicted since startup.
+    pub evicted: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -373,7 +442,14 @@ impl Keyspace {
             blocked_on: HashMap::new(),
             next_waiter: 0,
             ready: VecDeque::new(),
+            evict_pool: Vec::new(),
+            next_evict_db: 0,
+            evicted: 0,
         }
+    }
+
+    pub fn dbs_len(&self) -> usize {
+        self.dbs.len()
     }
 
     /// Registers a blocked client; returns its id.

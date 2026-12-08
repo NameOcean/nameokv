@@ -76,6 +76,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("LREM", 4, 4),
     ("LSET", 4, 4),
     ("LTRIM", 4, 4),
+    ("MEMORY", 2, ANY),
     ("MGET", 2, ANY),
     ("MOVE", 3, 3),
     ("MSET", 3, ANY),

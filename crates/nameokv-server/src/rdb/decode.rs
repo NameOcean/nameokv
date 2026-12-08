@@ -120,7 +120,7 @@ impl<'a> Reader<'a> {
                 for _ in 0..n {
                     set.insert(self.string()?);
                 }
-                Value::Set(set)
+                Value::Set(Box::new(set))
             }
             TYPE_ZSET | TYPE_ZSET_2 => {
                 let n = self.count()?;
@@ -137,7 +137,7 @@ impl<'a> Reader<'a> {
                     }
                     z.insert(member, score);
                 }
-                Value::ZSet(z)
+                Value::ZSet(Box::new(z))
             }
             TYPE_HASH => {
                 let n = self.count()?;
@@ -146,26 +146,28 @@ impl<'a> Reader<'a> {
                     let field = self.string()?;
                     hash.insert(field, self.string()?);
                 }
-                Value::Hash(hash)
+                Value::Hash(Box::new(hash))
             }
             TYPE_SET_INTSET => {
                 let blob = self.string()?;
                 let ints = packed::intset(&blob).ok_or(RdbError::Corrupt("bad intset"))?;
-                Value::Set(
+                Value::Set(Box::new(
                     ints.into_iter()
                         .map(|n| n.to_string().into_bytes())
                         .collect(),
-                )
+                ))
             }
             TYPE_LIST_ZIPLIST => Value::List(self.packed(packed::ziplist)?.into()),
-            TYPE_SET_LISTPACK => Value::Set(self.packed(packed::listpack)?.into_iter().collect()),
+            TYPE_SET_LISTPACK => Value::Set(Box::new(
+                self.packed(packed::listpack)?.into_iter().collect(),
+            )),
             TYPE_HASH_ZIPLIST | TYPE_HASH_LISTPACK => {
                 let decode = if kind == TYPE_HASH_ZIPLIST {
                     packed::ziplist
                 } else {
                     packed::listpack
                 };
-                Value::Hash(pairs(self.packed(decode)?)?.into_iter().collect())
+                Value::Hash(Box::new(pairs(self.packed(decode)?)?.into_iter().collect()))
             }
             TYPE_ZSET_ZIPLIST | TYPE_ZSET_LISTPACK => {
                 let decode = if kind == TYPE_ZSET_ZIPLIST {
@@ -177,7 +179,7 @@ impl<'a> Reader<'a> {
                 for (member, score) in pairs(self.packed(decode)?)? {
                     z.insert(member, parse_score(&score)?);
                 }
-                Value::ZSet(z)
+                Value::ZSet(Box::new(z))
             }
             TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
                 let nodes = self.count()?;

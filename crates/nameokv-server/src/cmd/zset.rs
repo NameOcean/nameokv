@@ -5,10 +5,10 @@ use super::{
     parse_f64, parse_i64, syntax_error,
 };
 use crate::db::{Store, Value};
-use crate::zset::{Bound, ZSet};
+use crate::zset::Bound;
 
 fn new_zset() -> Value {
-    Value::ZSet(ZSet::default())
+    Value::ZSet(Box::default())
 }
 
 fn score_reply(score: f64) -> Frame {
