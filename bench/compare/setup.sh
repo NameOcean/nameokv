@@ -85,7 +85,7 @@ EOF
   echo "memory: $(free -g | awk '/^Mem:/ {print $2}') GB  thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled)"
   echo "redis: $("$ROOT/redis-$REDIS_VERSION/bin/redis-server" --version)  sha256 $REDIS_SHA256"
   echo "valkey: $("$ROOT/valkey-$VALKEY_VERSION/bin/valkey-server" --version)  sha256 $VALKEY_SHA256"
-  echo "dragonfly: $("$DF/bin/dragonfly" --version 2>&1 | head -1)  sha256 $DRAGONFLY_SHA256"
+  echo "dragonfly: $("$DF/bin/dragonfly" --version 2>&1 | head -1 | sed 's/\x1b\[[0-9;]*m//g')  sha256 $DRAGONFLY_SHA256"
   echo "nameokv: $("$NK/bin/nameokv-server" --version 2>&1 | head -1)  commit $NAMEOKV_COMMIT  sha256 $(sha256sum "$NK/bin/nameokv-server" | cut -d' ' -f1)"
   echo "memtier: $MEMTIER_IMAGE"
 } >"$ROOT/manifest.txt"

@@ -3,7 +3,7 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
 
     fab bench-setup [--run-id ID]      install Redis, Valkey, Dragonfly, NameoKV and memtier
                                        into /opt/kvbench on hizir (idempotent)
-    fab bench-run --workload getset [--servers "redis nameokv"] [--quick] [--allow-busy]
+    fab bench-run --workload getset [--servers "redis nameokv"] [--quick] [--allow-busy] [--env "CONNS=50"]
                                        start one workload in the background on hizir
     fab bench-status                   is a run going, last log lines
     fab bench-fetch                    copy results into bench/compare/results/
@@ -102,11 +102,12 @@ def bench_setup(ctx, run_id=None):
 @task(help={"workload": "getset | rate | types | multi | memory | aof | startup",
             "servers": "space-separated, default all six variants",
             "quick": "smoke test: 1 run of 5 s on small key spaces",
-            "allow-busy": "run although a VM is up or the load is high"})
-def bench_run(ctx, workload, servers="", quick=False, allow_busy=False):
+            "allow-busy": "run although a VM is up or the load is high",
+            "env": 'extra settings for run.sh, e.g. "CONNS=50 SIZES=32"'})
+def bench_run(ctx, workload, servers="", quick=False, allow_busy=False, env=""):
     c = _conn()
     commit = _ship_scripts(c)
-    env = " ".join(x for x in ["QUICK=1" if quick else "", "ALLOW_BUSY=1" if allow_busy else ""] if x)
+    env = " ".join(x for x in ["QUICK=1" if quick else "", "ALLOW_BUSY=1" if allow_busy else "", env] if x)
     if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
         raise SystemExit("a benchmark is already running: fab bench-status")
     logf = f"{ROOT}/logs/{workload}-$(date +%F-%H%M%S).log"
