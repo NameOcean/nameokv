@@ -7,6 +7,9 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
                                        start one workload in the background on hizir
     fab bench-status                   is a run going, last log lines
     fab bench-stop                     stop a run, restore the CPU governor
+    fab bench-build                    build HEAD on hizir as the `nameokv-dev` variant
+    fab bench-profile --variant nameokv-dev --args "--pipeline=16 -t 10 -c 20"
+                                       perf profile under a memtier load
     fab bench-fetch                    copy results into bench/compare/results/
     fab bench-uninstall                remove /opt/kvbench and the memtier image
 
@@ -167,3 +170,34 @@ def bench_stop(ctx):
           "echo powersave | sudo tee $p/scaling_governor >/dev/null; "
           "echo balance_performance | sudo tee $p/energy_performance_preference >/dev/null; done; "
           "echo governor: $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)")
+
+
+@task
+def bench_build(ctx):
+    """Builds HEAD on hizir (builder image: static musl, cargo-zigbuild, frame
+    pointers) and installs it as the `nameokv-dev` variant of run.sh."""
+    c = _conn()
+    if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
+        raise SystemExit("a benchmark is running: fab bench-status")
+    if _local("git", "status", "--porcelain", "crates", "Cargo.toml", "Cargo.lock"):
+        raise SystemExit("uncommitted server changes: commit them first")
+    commit = _ship_scripts(c)
+    with tempfile.NamedTemporaryFile(suffix=".tar") as tar:
+        subprocess.run(["git", "archive", "-o", tar.name, "HEAD"], check=True)
+        c.put(tar.name, f"{ROOT}/src.tar")
+    c.run(f"rm -rf {ROOT}/build/src && mkdir -p {ROOT}/build/src {ROOT}/build/target "
+          f"&& tar -xf {ROOT}/src.tar -C {ROOT}/build/src && rm {ROOT}/src.tar")
+    c.run(f"bash {SCRIPTS}/build.sh {commit}")
+
+
+@task(help={"variant": "nameokv | nameokv-dev | redis-io8",
+            "seconds": "how long perf records",
+            "args": "memtier arguments for the load"})
+def bench_profile(ctx, variant="nameokv-dev", seconds=10, args="--ratio=1:10 --pipeline=16 -t 10 -c 20"):
+    c = _conn()
+    if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
+        raise SystemExit("a benchmark is running: fab bench-status")
+    _ship_scripts(c)
+    r = c.run(f"bash {SCRIPTS}/profile.sh {variant} {seconds} {args}")
+    out = r.stdout.strip().splitlines()[-1].split(": ", 1)[1]
+    c.run(f"head -60 {out}/report-self.txt")

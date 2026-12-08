@@ -118,9 +118,12 @@ start_server() { # start_server <variant> <dir> [extra args...]
     dragonfly)
       cmd=("$DRAGONFLY_BIN" "${common[@]}" --proactor_threads="$THREADS" --dbfilename=
         --version_check=false --logtostderr "$@") ;;
-    nameokv)
+    nameokv|nameokv-dev)
       # Tokio sizes its worker pool from the CPU affinity mask (taskset).
-      cmd=("$NAMEOKV_BIN" "${common[@]}" --protected-mode no --save "" --appendonly no "$@") ;;
+      # nameokv-dev is the build of `fab bench-build` (work in progress).
+      local nk=$NAMEOKV_BIN
+      [[ $v == nameokv-dev ]] && nk=${NAMEOKV_DEV_BIN:?run fab bench-build first}
+      cmd=("$nk" "${common[@]}" --protected-mode no --save "" --appendonly no "$@") ;;
     *) echo "unknown server $v" >&2; exit 1 ;;
   esac
   taskset -c "$SERVER_CPUS" "${cmd[@]}" >"$OUT/server-$v.log" 2>&1 &
