@@ -125,7 +125,10 @@ fn start() -> Instant {
 
 /// LRU clock: 100 ms ticks since startup, 31 bits (wraps after ~6 years).
 fn ticks(now: Instant) -> u32 {
-    (now.saturating_duration_since(start()).as_millis() / TICK_MS) as u32 & !STAMPED
+    // Not `as_millis()`: its u128 division showed up in profiles.
+    let d = now.saturating_duration_since(start());
+    let ms = d.as_secs() * 1000 + u64::from(d.subsec_millis());
+    (ms / TICK_MS as u64) as u32 & !STAMPED
 }
 
 fn minutes(now: Instant) -> u16 {

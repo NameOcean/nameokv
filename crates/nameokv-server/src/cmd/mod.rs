@@ -36,8 +36,6 @@ mod zset;
 #[cfg(test)]
 mod tests;
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::sync::atomic::Ordering;
 
 use nameokv_protocol::Frame;
@@ -931,7 +929,7 @@ fn index_range(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
 /// A random number in `0..n` (`n > 0`). Not cryptographic; good enough for
 /// SPOP/SRANDMEMBER.
 fn random_below(n: usize) -> usize {
-    (RandomState::new().hash_one(0u8) % n as u64) as usize
+    (crate::scan::random_u64() % n as u64) as usize
 }
 
 // ---- typed key access -------------------------------------------------------

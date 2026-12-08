@@ -380,6 +380,18 @@ impl<T: Keyed> Table<T> {
         self.find(key).map(|i| self.entries.get_mut(i))
     }
 
+    /// Where `key`'s entry is, for [`Table::at_mut`]: one lookup for code
+    /// that decides between reading an entry and removing it.
+    pub fn index_of(&self, key: &[u8]) -> Option<usize> {
+        self.find(key)
+    }
+
+    /// The entry at an index from [`Table::index_of`], valid until the
+    /// table next changes.
+    pub fn at_mut(&mut self, i: usize) -> &mut T {
+        self.entries.get_mut(i)
+    }
+
     pub fn contains(&self, key: &[u8]) -> bool {
         self.find(key).is_some()
     }

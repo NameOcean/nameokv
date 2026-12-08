@@ -195,25 +195,23 @@ impl Store {
         let now = Instant::now();
         let flags = crate::stats::flags();
         let counting = flags & crate::stats::COUNT_READS != 0;
-        if self.entry(key).is_some_and(|e| e.is_expired(now)) {
+        // One lookup on the common path; the expired case looks up again.
+        let Some(i) = self.map.index_of(key) else {
+            self.misses += counting as u64;
+            return None;
+        };
+        if self.map.at_mut(i).1.is_expired(now) {
             self.remove(key);
             self.expired += 1;
             self.misses += counting as u64;
             return None;
         }
-        match self.map.get_mut(key).map(|(_, e)| e) {
-            Some(entry) => {
-                self.hits += counting as u64;
-                if flags & crate::stats::NO_TOUCH == 0 {
-                    entry.access = crate::evict::on_access(entry.access, now);
-                }
-                Some(entry)
-            }
-            None => {
-                self.misses += counting as u64;
-                None
-            }
+        self.hits += counting as u64;
+        let entry = &mut self.map.at_mut(i).1;
+        if flags & crate::stats::NO_TOUCH == 0 {
+            entry.access = crate::evict::on_access(entry.access, now);
         }
+        Some(entry)
     }
 
     /// Like `get`, without counting as an access (`OBJECT`).
