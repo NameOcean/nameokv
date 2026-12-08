@@ -465,3 +465,45 @@ fn scripts_are_logged_as_their_effects() {
     assert_eq!(get(&mut ks, "b").as_deref(), Some("2"));
     assert_eq!(get(&mut ks, "c").as_deref(), Some("3"));
 }
+
+#[test]
+fn upgrades_a_single_file_aof() {
+    // Plain commands, as written by servers before 7.0.
+    let tmp = TempDir::new("legacy");
+    let aof_dir = tmp.0.join("appendonlydir");
+    fs::write(
+        tmp.0.join("appendonly.aof"),
+        "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$4\r\nINCR\r\n$1\r\na\r\n",
+    )
+    .unwrap();
+    assert!(upgrade_legacy(&tmp.0, &aof_dir, "appendonly.aof").unwrap());
+    assert!(!tmp.0.join("appendonly.aof").exists());
+    // Already upgraded: nothing more to do.
+    assert!(!upgrade_legacy(&tmp.0, &aof_dir, "appendonly.aof").unwrap());
+
+    let (mut ks, report) = load(&aof_dir, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(get(&mut ks, "a").as_deref(), Some("2"));
+    assert_eq!(report.commands, 2);
+
+    // New writes go to an incremental file after the old base.
+    let aof = Aof::open_or_create(&aof_dir, "appendonly.aof", Fsync::Always, &ks).unwrap();
+    aof.feed(0, &cmd(&["SET", "b", "x"]));
+    aof.flush().unwrap();
+    let (mut ks, _) = load(&aof_dir, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(get(&mut ks, "a").as_deref(), Some("2"));
+    assert_eq!(get(&mut ks, "b").as_deref(), Some("x"));
+
+    // With an RDB preamble (aof-use-rdb-preamble yes).
+    let tmp = TempDir::new("legacy-rdb");
+    let mut seed = Store::default();
+    seed.set(b"k".to_vec(), Entry::new(Value::Str(b"v".to_vec())));
+    let mut bytes = Vec::new();
+    crate::rdb::write(&Keyspace::from(seed), &mut bytes).unwrap();
+    bytes.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\nm\r\n$1\r\nn\r\n");
+    fs::write(tmp.0.join("appendonly.aof"), bytes).unwrap();
+    let aof_dir = tmp.0.join("appendonlydir");
+    assert!(upgrade_legacy(&tmp.0, &aof_dir, "appendonly.aof").unwrap());
+    let (mut ks, _) = load(&aof_dir, "appendonly.aof", 16).unwrap().unwrap();
+    assert_eq!(get(&mut ks, "k").as_deref(), Some("v"));
+    assert_eq!(get(&mut ks, "m").as_deref(), Some("n"));
+}

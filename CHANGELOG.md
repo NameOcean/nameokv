@@ -38,9 +38,13 @@ The first release, still unreleased. Everything below is new.
   syntax; the stock file of the reference server loads unchanged.
 - **Performance:** sorted sets on a counted B+tree (O(log n) ranks), one
   hash-ordered table for the keyspace, hashes and sets, with incremental
-  resizing (worst-case pause 0.25 ms while growing to 4M keys).
+  resizing, so a growing table never stalls a write (see docs/benchmarks.md).
 - **Packaging:** static Linux binaries (x86_64, aarch64; mimalloc
   underneath), macOS binaries, a container image, a systemd unit.
+- **Upgrades:** a single-file AOF from before 7.0 is moved into the
+  multi-part layout on first start, as the reference server does.
+- **Documentation:** a command compatibility table, a migration guide, a
+  configuration reference and a benchmarks page in `docs/`.
 - **Testing:** client suites in CI (redis-py, Celery, ioredis, node-redis,
   go-redis, Jedis, Sidekiq), fuzzing of the RESP parser and RDB/AOF loaders,
   a soak test.

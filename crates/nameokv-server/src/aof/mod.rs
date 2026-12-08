@@ -76,6 +76,38 @@ pub struct Aof {
     write_failing: AtomicBool,
 }
 
+/// Moves a single-file AOF from before the multi-part layout (`<dir>/<basename>`,
+/// written by servers before 7.0) into `aof_dir` as the base of a new
+/// manifest, as the reference server does on upgrade. Does nothing (and
+/// returns false) if `aof_dir` already has a manifest or there is no such
+/// file. The file keeps its name, so the base may be RDB-prefixed or plain
+/// commands; the loader tells them apart.
+pub fn upgrade_legacy(root: &Path, aof_dir: &Path, basename: &str) -> io::Result<bool> {
+    let legacy = root.join(basename);
+    if manifest_path(aof_dir, basename).exists() || !legacy.is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(aof_dir)?;
+    let target = aof_dir.join(basename);
+    if target.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        ));
+    }
+    fs::rename(&legacy, &target)?;
+    let manifest = Manifest {
+        base: Some(FileInfo {
+            name: basename.to_string(),
+            seq: 1,
+            kind: Kind::Base,
+        }),
+        ..Manifest::default()
+    };
+    manifest.persist(&manifest_path(aof_dir, basename))?;
+    Ok(true)
+}
+
 fn manifest_path(dir: &Path, basename: &str) -> PathBuf {
     dir.join(format!("{basename}.manifest"))
 }

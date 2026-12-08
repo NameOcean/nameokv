@@ -148,6 +148,18 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
 
     if cfg.appendonly {
         let dir = cfg.aof_dir();
+        if aof::upgrade_legacy(&cfg.dir, &dir, &cfg.appendfilename).map_err(|e| {
+            format!(
+                "could not upgrade {}: {e}",
+                cfg.dir.join(&cfg.appendfilename).display()
+            )
+        })? {
+            report.lines.push(format!(
+                "Moved the single-file AOF {} into {} (multi-part layout)",
+                cfg.appendfilename,
+                dir.display()
+            ));
+        }
         let start = Instant::now();
         if let Some((ks, r)) = aof::load(&dir, &cfg.appendfilename, cfg.databases)? {
             report.lines.push(format!(

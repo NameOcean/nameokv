@@ -13,6 +13,14 @@ It is a clean-room implementation: written from the protocol and documented comm
 - **Multi-core by design:** the goal is a thread-per-core architecture instead of a single event loop.
 - **Truly open source:** BSD-3-Clause, forever. NameOcean builds and sponsors it as part of giving back to open source.
 
+## Documentation
+
+- [Command compatibility](docs/commands.md): every command, supported, partial or missing
+- [Migrating to NameoKV](docs/migration.md): moving an RDB, an AOF or live keys across, and back
+- [Configuration reference](docs/configuration.md): every directive, defaults, `CONFIG SET`
+- [Benchmarks](docs/benchmarks.md): throughput, latency and memory against the reference server
+- [Changelog](CHANGELOG.md)
+
 ## Install
 
 Each release on GitHub carries static Linux binaries (x86_64 and aarch64,
@@ -70,7 +78,7 @@ With a config file (the reference server's syntax; existing config files work):
 nameokv-server /etc/nameokv.conf --port 6380   # options after the file win
 ```
 
-See [Configuration file](#configuration-file). Options:
+See [Configuration file](#configuration-file) and the [configuration reference](docs/configuration.md). Options:
 
 | Flag | Default | |
 |---|---|---|
@@ -126,6 +134,7 @@ Verified against Redis 8.6: an AOF written by Redis (with an RDB or AOF-format b
 - After a crash mid-write, the incomplete last command is cut off with a warning. Corruption anywhere else stops startup.
 - If the log can't be written, write commands are refused (`MISCONF`) until it recovers, so nothing is acknowledged that isn't logged.
 - With AOF enabled it takes precedence over `dump.rdb` at startup. Turning AOF on for existing data creates the log from the loaded snapshot.
+- A single-file `appendonly.aof` from servers before 7.0 is moved into `appendonlydir` with a manifest on the first start, as the reference server does when it upgrades.
 
 Tested by killing the server with `kill -9` while 50 clients write: every acknowledged write survives, with `always` and with `everysec`. Rewrites under load lose nothing either.
 
@@ -156,7 +165,7 @@ Any successful write command on a watched key counts as a change, even one that 
 - `--timeout <secs>` (default 0, off): idle clients are closed. Subscribers and blocked clients are left alone.
 - `INFO` reports `connected_clients`, `maxclients` and `blocked_clients`; `CONFIG GET` shows the settings and `CONFIG SET` changes them at runtime.
 
-Only the `default` user exists, as with `requirepass` upstream; ACL users are planned after the MVP. Pass `--requirepass` from a file or secret store rather than typing it where shell history keeps it: until the configuration file arrives, it is visible in the process list.
+Only the `default` user exists, as with `requirepass` upstream; ACL users are planned after the MVP. Put `requirepass` in the config file (readable only by the server) rather than on the command line, where the process list shows it.
 
 ## Memory limits
 
@@ -168,9 +177,9 @@ Only the `default` user exists, as with `requirepass` upstream; ACL users are pl
 - Every key carries an LRU clock (100 ms resolution) or an LFU counter (logarithmic, decaying once a minute). Reads and writes update it; `OBJECT` doesn't.
 - `INFO` reports `used_memory`, `used_memory_peak`, `maxmemory`, `maxmemory_policy` and `evicted_keys`. `MEMORY USAGE key [SAMPLES n]` estimates one key; `MEMORY STATS|DOCTOR|PURGE|MALLOC-STATS|HELP` exist.
 
-Per key, NameoKV uses somewhat more memory than the reference server (about 200 bytes against 158 for a 100-byte string value, 90 against 62 for a tiny one), so the same `maxmemory` holds a little fewer keys.
+Per key, NameoKV uses somewhat more memory than the reference server (about 180–200 bytes against 158 for a 100-byte string value, 90–107 against 62 for a tiny one; see [benchmarks](docs/benchmarks.md#memory-per-key)), so the same `maxmemory` holds a little fewer keys.
 
-The keyspace, hashes and sets grow and shrink incrementally: a resize moves a few slots on each write instead of all at once, so there is no pause and no one-off memory spike when a table doubles at millions of keys (worst-case `SET` latency while growing to 4M keys: 0.25 ms).
+The keyspace, hashes and sets grow and shrink incrementally: a resize moves a few slots on each write instead of all at once, so there is no pause and no one-off memory spike when a table doubles at millions of keys (p99 `SET` latency while growing to 4M keys: 0.06 ms, the same as the reference server).
 
 ## Blocking commands
 
@@ -218,6 +227,8 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`).
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `timeout`, `maxclients`, `protected-mode`, `requirepass`, `busy-reply-threshold` (`lua-time-limit`), `save`, `appendfsync`, `slowlog-*` and `hz` at runtime; every pair is validated before any is applied. Listen address, data paths and `databases` are immutable. `CONFIG RESETSTAT` resets the counters; `CONFIG REWRITE` updates the config file (an error when the server started without one).
 
 ## Supported commands (v0.1)
+
+Every command of the reference server, with what NameoKV does with it: [docs/commands.md](docs/commands.md).
 
 | Group | Commands |
 |---|---|
@@ -273,6 +284,7 @@ crates/
 compat/               client library and job queue suites (compat/run.sh)
 fuzz/                 cargo-fuzz targets and seed files
 packaging/            config files and the systemd unit
+docs/                 compatibility table, migration guide, configuration, benchmarks
 scripts/              soak test, command table generator
 ```
 
