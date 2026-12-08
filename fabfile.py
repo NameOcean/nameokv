@@ -3,7 +3,7 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
 
     fab bench-setup [--run-id ID]      install Redis, Valkey, Dragonfly, NameoKV and memtier
                                        into /opt/kvbench on hizir (idempotent)
-    fab bench-run --workload getset [--servers "redis nameokv"] [--quick] [--allow-busy] [--env "CONNS=50"]
+    fab bench-run --workload getset|"types multi"|all [--servers "redis nameokv"] [--quick] [--allow-busy] [--env "CONNS=50"]
                                        start one workload in the background on hizir
     fab bench-status                   is a run going, last log lines
     fab bench-fetch                    copy results into bench/compare/results/
@@ -99,21 +99,31 @@ def bench_setup(ctx, run_id=None):
           f"&& rm {ROOT}/nameokv-server.incoming")
 
 
-@task(help={"workload": "getset | rate | types | multi | memory | aof | startup",
+ALL = "rate types multi memory aof startup getset"  # short ones first, getset (~13 h) last
+
+
+@task(help={"workload": 'getset | rate | types | multi | memory | aof | startup, several in quotes, or "all"',
             "servers": "space-separated, default all six variants",
             "quick": "smoke test: 1 run of 5 s on small key spaces",
             "allow-busy": "run although a VM is up or the load is high",
             "env": 'extra settings for run.sh, e.g. "CONNS=50 SIZES=32"'})
 def bench_run(ctx, workload, servers="", quick=False, allow_busy=False, env=""):
     c = _conn()
-    commit = _ship_scripts(c)
-    env = " ".join(x for x in ["QUICK=1" if quick else "", "ALLOW_BUSY=1" if allow_busy else "", env] if x)
+    # Before shipping: replacing the scripts under a running run.sh breaks it.
     if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
         raise SystemExit("a benchmark is already running: fab bench-status")
-    logf = f"{ROOT}/logs/{workload}-$(date +%F-%H%M%S).log"
+    commit = _ship_scripts(c)
+    env = " ".join(x for x in ["QUICK=1" if quick else "", "ALLOW_BUSY=1" if allow_busy else "", env] if x)
+    workloads = ALL if workload == "all" else workload
+    name = "all" if workload == "all" else workloads.replace(" ", "+")
+    logf = f"{ROOT}/logs/{name}-$(date +%F-%H%M%S).log"
+    # One results directory for the whole chain, even past midnight. A failed
+    # workload doesn't stop the ones after it.
+    loop = (f"for w in {workloads}; do bash {SCRIPTS}/run.sh $w {servers} || echo \"FAILED: $w\"; done; "
+            f"echo ALL DONE")
     # setsid -f forks the run off this SSH session, so the command returns at once.
-    c.run(f"mkdir -p {ROOT}/logs && cd {ROOT} && {env} setsid -f bash -c "
-          f"'exec -a kvbench-run bash {SCRIPTS}/run.sh {workload} {servers}' "
+    c.run(f"mkdir -p {ROOT}/logs && cd {ROOT} && DATE=$(date +%F) {env} setsid -f "
+          f"bash -c 'exec -a kvbench-run bash -c \"$0\"' '{loop}' "
           f"> {logf} 2>&1 < /dev/null; sleep 2; ls -t {ROOT}/logs | head -1")
     print(f"started {workload} (scripts {commit[:12]}); follow with: fab bench-status")
 
