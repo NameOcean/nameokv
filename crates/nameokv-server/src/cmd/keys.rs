@@ -4,27 +4,27 @@ use nameokv_protocol::Frame;
 
 use super::{Args, bulk_array, not_integer, parse_i64, syntax_error};
 use crate::clock::{deadline_in, instant_from_unix, instant_to_unix_ms, unix_now};
-use crate::db::{Entry, Keyspace, Store, Value};
+use crate::db::{Entry, Keys, Keyspace, Value};
 
-pub(super) fn del(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn del(s: &mut dyn Keys, a: &Args) -> Frame {
     Frame::Integer(a[1..].iter().filter(|k| s.remove(k)).count() as i64)
 }
 
-pub(super) fn exists(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn exists(s: &mut dyn Keys, a: &Args) -> Frame {
     Frame::Integer(a[1..].iter().filter(|k| s.contains(k)).count() as i64)
 }
 
-pub(super) fn type_of(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn type_of(s: &mut dyn Keys, a: &Args) -> Frame {
     let name = s.get(&a[1]).map_or("none", |e| e.value.type_name());
     Frame::Simple(name.into())
 }
 
-pub(super) fn keys(s: &mut Store, a: &Args) -> Frame {
-    bulk_array(s.keys(&a[1]))
+pub(super) fn keys(s: &mut dyn Keys, a: &Args) -> Frame {
+    bulk_array(s.store().keys(&a[1]))
 }
 
 /// `EXPIRE`/`PEXPIRE`; `unit_ms` is 1000 for seconds and 1 for milliseconds.
-pub(super) fn expire(s: &mut Store, a: &Args, unit_ms: i64) -> Frame {
+pub(super) fn expire(s: &mut dyn Keys, a: &Args, unit_ms: i64) -> Frame {
     let Some(n) = parse_i64(&a[2]) else {
         return not_integer();
     };
@@ -39,7 +39,7 @@ pub(super) fn expire(s: &mut Store, a: &Args, unit_ms: i64) -> Frame {
 }
 
 /// `TTL`/`PTTL`: -2 if missing, -1 if no TTL, otherwise time left.
-pub(super) fn ttl(s: &mut Store, a: &Args, unit_ms: u128) -> Frame {
+pub(super) fn ttl(s: &mut dyn Keys, a: &Args, unit_ms: u128) -> Frame {
     match s.get(&a[1]) {
         None => Frame::Integer(-2),
         Some(e) => match e.expires_at() {
@@ -53,7 +53,7 @@ pub(super) fn ttl(s: &mut Store, a: &Args, unit_ms: u128) -> Frame {
     }
 }
 
-pub(super) fn persist(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn persist(s: &mut dyn Keys, a: &Args) -> Frame {
     let had_ttl = s.get(&a[1]).is_some_and(|e| e.expires_at().is_some());
     if had_ttl {
         s.set_expiry(&a[1], None);
@@ -62,7 +62,7 @@ pub(super) fn persist(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `EXPIREAT`/`PEXPIREAT`: absolute Unix deadline; `unit_ms` as for `expire`.
-pub(super) fn expire_at(s: &mut Store, a: &Args, unit_ms: i64) -> Frame {
+pub(super) fn expire_at(s: &mut dyn Keys, a: &Args, unit_ms: i64) -> Frame {
     let Some(n) = parse_i64(&a[2]) else {
         return not_integer();
     };
@@ -77,7 +77,7 @@ pub(super) fn expire_at(s: &mut Store, a: &Args, unit_ms: i64) -> Frame {
 }
 
 /// `EXPIRETIME`/`PEXPIRETIME`: the absolute deadline, -1 without TTL, -2 if missing.
-pub(super) fn expire_time(s: &mut Store, a: &Args, unit_ms: u64) -> Frame {
+pub(super) fn expire_time(s: &mut dyn Keys, a: &Args, unit_ms: u64) -> Frame {
     match s.get(&a[1]) {
         None => Frame::Integer(-2),
         Some(e) => match e.expires_at() {
@@ -88,7 +88,7 @@ pub(super) fn expire_time(s: &mut Store, a: &Args, unit_ms: u64) -> Frame {
 }
 
 /// `RENAME src dst` / `RENAMENX src dst`. The value keeps its TTL.
-pub(super) fn rename(s: &mut Store, a: &Args, nx: bool) -> Frame {
+pub(super) fn rename(s: &mut dyn Keys, a: &Args, nx: bool) -> Frame {
     let (src, dst) = (&a[1], &a[2]);
     if !s.contains(src) {
         return Frame::error("ERR no such key");
@@ -105,7 +105,7 @@ pub(super) fn rename(s: &mut Store, a: &Args, nx: bool) -> Frame {
 }
 
 /// `COPY src dst [DB 0] [REPLACE]`. There is a single database.
-pub(super) fn copy(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn copy(s: &mut dyn Keys, a: &Args) -> Frame {
     let mut replace = false;
     let mut i = 3;
     while i < a.len() {
@@ -235,7 +235,7 @@ fn encoding(value: &Value) -> &'static str {
 }
 
 /// `OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ|HELP`.
-pub(super) fn object(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn object(s: &mut dyn Keys, a: &Args) -> Frame {
     let sub = a[1].to_ascii_uppercase();
     if sub == b"HELP" {
         return bulk_array(
@@ -295,7 +295,7 @@ pub(super) fn object(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `DUMP key`
-pub(super) fn dump(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn dump(s: &mut dyn Keys, a: &Args) -> Frame {
     match s.get(&a[1]) {
         Some(entry) => Frame::Bulk(crate::rdb::dump(&entry.value)),
         None => Frame::Null,
@@ -304,7 +304,7 @@ pub(super) fn dump(s: &mut Store, a: &Args) -> Frame {
 
 /// `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds]
 /// [FREQ frequency]`
-pub(super) fn restore(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn restore(s: &mut dyn Keys, a: &Args) -> Frame {
     let (mut replace, mut absttl) = (false, false);
     let (mut idle, mut freq): (Option<u64>, Option<u8>) = (None, None);
     let mut i = 4;

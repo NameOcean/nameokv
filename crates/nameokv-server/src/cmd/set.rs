@@ -6,20 +6,20 @@ use super::{
     Args, bulk_array, lookup, lookup_or_create, not_integer, not_positive, parse_i64, random_below,
     syntax_error,
 };
-use crate::db::{Entry, Store, Value};
+use crate::db::{Entry, Keys, Value};
 use crate::table::Members;
 
 fn new_set() -> Value {
     Value::Set(Box::default())
 }
 
-pub(super) fn sadd(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn sadd(s: &mut dyn Keys, a: &Args) -> Frame {
     let set = tri!(lookup_or_create(s, &a[1], Value::as_set_mut, new_set));
     let added = a[2..].iter().filter(|m| set.insert((*m).clone())).count();
     Frame::Integer(added as i64)
 }
 
-pub(super) fn srem(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn srem(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return Frame::Integer(0);
     };
@@ -33,19 +33,19 @@ fn set_reply(members: impl IntoIterator<Item = Vec<u8>>) -> Frame {
     Frame::Set(members.into_iter().map(Frame::Bulk).collect())
 }
 
-pub(super) fn smembers(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn smembers(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_set_mut)) {
         Some(set) => set_reply(set.iter().cloned()),
         None => set_reply([]),
     }
 }
 
-pub(super) fn sismember(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn sismember(s: &mut dyn Keys, a: &Args) -> Frame {
     let found = tri!(lookup(s, &a[1], Value::as_set_mut)).is_some_and(|set| set.contains(&a[2]));
     Frame::Integer(found as i64)
 }
 
-pub(super) fn smismember(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn smismember(s: &mut dyn Keys, a: &Args) -> Frame {
     let set = tri!(lookup(s, &a[1], Value::as_set_mut));
     Frame::Array(
         a[2..]
@@ -55,7 +55,7 @@ pub(super) fn smismember(s: &mut Store, a: &Args) -> Frame {
     )
 }
 
-pub(super) fn scard(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn scard(s: &mut dyn Keys, a: &Args) -> Frame {
     let len = tri!(lookup(s, &a[1], Value::as_set_mut)).map_or(0, |set| set.len());
     Frame::Integer(len as i64)
 }
@@ -72,7 +72,7 @@ fn random_member(set: &Members) -> Option<Vec<u8>> {
 }
 
 /// `SPOP key [count]`.
-pub(super) fn spop(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn spop(s: &mut dyn Keys, a: &Args) -> Frame {
     let count = tri!(parse_count(a));
     if count.is_some_and(|n| n < 0) {
         return not_positive();
@@ -107,7 +107,7 @@ pub(super) fn spop(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `SRANDMEMBER key [count]`: negative count may repeat members.
-pub(super) fn srandmember(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn srandmember(s: &mut dyn Keys, a: &Args) -> Frame {
     let count = tri!(parse_count(a));
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return if count.is_some() {
@@ -135,7 +135,7 @@ pub(super) fn srandmember(s: &mut Store, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn smove(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn smove(s: &mut dyn Keys, a: &Args) -> Frame {
     let (src, dst, member) = (&a[1], &a[2], &a[3]);
     tri!(lookup(s, dst, Value::as_set_mut));
     let Some(source) = tri!(lookup(s, src, Value::as_set_mut)) else {
@@ -158,7 +158,7 @@ pub(super) enum Op {
 }
 
 /// `SINTER`/`SUNION`/`SDIFF`, and their `STORE` forms when `dest` is given.
-pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>) -> Frame {
+pub(super) fn combine(s: &mut dyn Keys, keys: &Args, op: Op, dest: Option<&Vec<u8>>) -> Frame {
     // Missing keys count as empty sets; any non-set key is an error.
     let mut sets = Vec::with_capacity(keys.len());
     for key in keys {
@@ -194,7 +194,7 @@ pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>
 }
 
 /// `SINTERCARD numkeys key [key ...] [LIMIT limit]`
-pub(super) fn sintercard(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn sintercard(s: &mut dyn Keys, a: &Args) -> Frame {
     let n = match parse_i64(&a[1]) {
         Some(n) if n > 0 => n as u64,
         _ => return Frame::error("ERR numkeys should be greater than 0"),

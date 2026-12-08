@@ -7,16 +7,16 @@ use super::{
     wrong_type,
 };
 use crate::clock::{deadline_in, instant_from_unix};
-use crate::db::{Entry, Store, Value};
+use crate::db::{Entry, Keys, Value};
 
-pub(super) fn get(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn get(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
         Some(v) => Frame::Bulk(v.clone()),
         None => Frame::Null,
     }
 }
 
-pub(super) fn mget(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn mget(s: &mut dyn Keys, a: &Args) -> Frame {
     // MGET never fails: non-string keys read as nil.
     Frame::Array(
         a[1..]
@@ -29,7 +29,7 @@ pub(super) fn mget(s: &mut Store, a: &Args) -> Frame {
     )
 }
 
-pub(super) fn mset(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn mset(s: &mut dyn Keys, a: &Args) -> Frame {
     if a.len() % 2 == 0 {
         return wrong_args(&a[0]);
     }
@@ -39,7 +39,7 @@ pub(super) fn mset(s: &mut Store, a: &Args) -> Frame {
     Frame::ok()
 }
 
-pub(super) fn append(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn append(s: &mut dyn Keys, a: &Args) -> Frame {
     let (key, extra) = (&a[1], &a[2]);
     match tri!(lookup(s, key, Value::as_str_mut)) {
         Some(bytes) => {
@@ -53,12 +53,12 @@ pub(super) fn append(s: &mut Store, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn strlen(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn strlen(s: &mut dyn Keys, a: &Args) -> Frame {
     let len = tri!(lookup(s, &a[1], Value::as_str_mut)).map_or(0, |v| v.len());
     Frame::Integer(len as i64)
 }
 
-pub(super) fn incrby(s: &mut Store, a: &Args, negate: bool) -> Frame {
+pub(super) fn incrby(s: &mut dyn Keys, a: &Args, negate: bool) -> Frame {
     let delta = parse_i64(&a[2]).and_then(|n| if negate { n.checked_neg() } else { Some(n) });
     match delta {
         Some(n) => incr_by(s, &a[1], n),
@@ -66,7 +66,7 @@ pub(super) fn incrby(s: &mut Store, a: &Args, negate: bool) -> Frame {
     }
 }
 
-pub(super) fn incr_by(s: &mut Store, key: &[u8], delta: i64) -> Frame {
+pub(super) fn incr_by(s: &mut dyn Keys, key: &[u8], delta: i64) -> Frame {
     let current = match tri!(lookup(s, key, Value::as_str_mut)) {
         Some(bytes) => match parse_i64(bytes) {
             Some(n) => n,
@@ -87,7 +87,7 @@ pub(super) fn incr_by(s: &mut Store, key: &[u8], delta: i64) -> Frame {
 }
 
 /// `SET key value [NX|XX] [GET] [EX s|PX ms|EXAT ts|PXAT ts-ms|KEEPTTL]`
-pub(super) fn set(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn set(s: &mut dyn Keys, a: &Args) -> Frame {
     let (key, value) = (&a[1], &a[2]);
     let (mut nx, mut xx, mut get_old, mut keep_ttl) = (false, false, false, false);
     let mut expires_at: Option<Instant> = None;
@@ -159,14 +159,14 @@ pub(super) fn set(s: &mut Store, a: &Args) -> Frame {
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
 
 /// `GETSET key value`: `SET key value GET` under its old name.
-pub(super) fn getset(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn getset(s: &mut dyn Keys, a: &Args) -> Frame {
     set(
         s,
         &[a[0].clone(), a[1].clone(), a[2].clone(), b"GET".to_vec()],
     )
 }
 
-pub(super) fn getdel(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn getdel(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
         Some(v) => {
             let v = std::mem::take(v);
@@ -178,7 +178,7 @@ pub(super) fn getdel(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `GETEX key [EX s|PX ms|EXAT ts|PXAT ts-ms|PERSIST]`
-pub(super) fn getex(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn getex(s: &mut dyn Keys, a: &Args) -> Frame {
     // None: leave the TTL alone; Some(None): PERSIST; Some(Some(t)): set.
     let change: Option<Option<Instant>> = match a.len() {
         2 => None,
@@ -218,7 +218,7 @@ pub(super) fn getex(s: &mut Store, a: &Args) -> Frame {
     Frame::Bulk(v)
 }
 
-pub(super) fn setnx(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn setnx(s: &mut dyn Keys, a: &Args) -> Frame {
     if s.contains(&a[1]) {
         return Frame::Integer(0);
     }
@@ -227,7 +227,7 @@ pub(super) fn setnx(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `SETEX key seconds value` / `PSETEX key ms value`.
-pub(super) fn setex(s: &mut Store, a: &Args, unit_ms: u64) -> Frame {
+pub(super) fn setex(s: &mut dyn Keys, a: &Args, unit_ms: u64) -> Frame {
     let Some(n) = parse_i64(&a[2]) else {
         return not_integer();
     };
@@ -246,7 +246,7 @@ pub(super) fn setex(s: &mut Store, a: &Args, unit_ms: u64) -> Frame {
     Frame::ok()
 }
 
-pub(super) fn msetnx(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn msetnx(s: &mut dyn Keys, a: &Args) -> Frame {
     if a.len() % 2 == 0 {
         return wrong_args(&a[0]);
     }
@@ -259,7 +259,7 @@ pub(super) fn msetnx(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(1)
 }
 
-pub(super) fn setrange(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn setrange(s: &mut dyn Keys, a: &Args) -> Frame {
     let offset = match parse_i64(&a[2]) {
         Some(n) if n >= 0 => n as usize,
         _ => return Frame::error("ERR offset is out of range"),
@@ -287,7 +287,7 @@ pub(super) fn setrange(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(bytes.len() as i64)
 }
 
-pub(super) fn getrange(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn getrange(s: &mut dyn Keys, a: &Args) -> Frame {
     let (Some(start), Some(end)) = (parse_i64(&a[2]), parse_i64(&a[3])) else {
         return not_integer();
     };
@@ -300,7 +300,7 @@ pub(super) fn getrange(s: &mut Store, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn incrbyfloat(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn incrbyfloat(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(delta) = parse_f64(&a[2]) else {
         return not_float();
     };

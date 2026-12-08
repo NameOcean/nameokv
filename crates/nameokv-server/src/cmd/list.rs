@@ -6,7 +6,7 @@ use super::{
     Args, bulk_array, index_range, lookup, lookup_or_create, not_integer, not_positive, parse_i64,
     syntax_error,
 };
-use crate::db::{Store, Value};
+use crate::db::{Keys, Value};
 
 fn new_list() -> Value {
     Value::List(Box::default())
@@ -19,7 +19,7 @@ fn resolve(index: i64, len: usize) -> Option<usize> {
 }
 
 /// `LPUSH`/`RPUSH`, and the `X` variants that only push onto existing lists.
-pub(super) fn push(s: &mut Store, a: &Args, left: bool, only_existing: bool) -> Frame {
+pub(super) fn push(s: &mut dyn Keys, a: &Args, left: bool, only_existing: bool) -> Frame {
     let list = if only_existing {
         match tri!(lookup(s, &a[1], Value::as_list_mut)) {
             Some(list) => list,
@@ -39,7 +39,7 @@ pub(super) fn push(s: &mut Store, a: &Args, left: bool, only_existing: bool) -> 
 }
 
 /// `LPOP`/`RPOP key [count]`.
-pub(super) fn pop(s: &mut Store, a: &Args, left: bool) -> Frame {
+pub(super) fn pop(s: &mut dyn Keys, a: &Args, left: bool) -> Frame {
     let count = match a.get(2) {
         None => None,
         Some(raw) => match parse_i64(raw) {
@@ -70,12 +70,12 @@ pub(super) fn pop(s: &mut Store, a: &Args, left: bool) -> Frame {
     reply
 }
 
-pub(super) fn llen(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn llen(s: &mut dyn Keys, a: &Args) -> Frame {
     let len = tri!(lookup(s, &a[1], Value::as_list_mut)).map_or(0, |l| l.len());
     Frame::Integer(len as i64)
 }
 
-pub(super) fn lindex(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn lindex(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(index) = parse_i64(&a[2]) else {
         return not_integer();
     };
@@ -88,7 +88,7 @@ pub(super) fn lindex(s: &mut Store, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn lset(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn lset(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(index) = parse_i64(&a[2]) else {
         return not_integer();
     };
@@ -111,7 +111,7 @@ fn parse_range(a: &Args) -> Result<(i64, i64), Frame> {
     }
 }
 
-pub(super) fn lrange(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn lrange(s: &mut dyn Keys, a: &Args) -> Frame {
     let (start, stop) = tri!(parse_range(a));
     let Some(list) = tri!(lookup(s, &a[1], Value::as_list_mut)) else {
         return Frame::Array(vec![]);
@@ -122,7 +122,7 @@ pub(super) fn lrange(s: &mut Store, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn ltrim(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn ltrim(s: &mut dyn Keys, a: &Args) -> Frame {
     let (start, stop) = tri!(parse_range(a));
     let Some(list) = tri!(lookup(s, &a[1], Value::as_list_mut)) else {
         return Frame::ok();
@@ -139,7 +139,7 @@ pub(super) fn ltrim(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `LREM key count element`: count > 0 from the head, < 0 from the tail, 0 all.
-pub(super) fn lrem(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn lrem(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(count) = parse_i64(&a[2]) else {
         return not_integer();
     };
@@ -177,7 +177,7 @@ pub(super) fn lrem(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `LINSERT key BEFORE|AFTER pivot element`.
-pub(super) fn linsert(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn linsert(s: &mut dyn Keys, a: &Args) -> Frame {
     let before = match a[2].to_ascii_uppercase().as_slice() {
         b"BEFORE" => true,
         b"AFTER" => false,
@@ -194,7 +194,7 @@ pub(super) fn linsert(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `LPOS key element [RANK rank] [COUNT num] [MAXLEN len]`.
-pub(super) fn lpos(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn lpos(s: &mut dyn Keys, a: &Args) -> Frame {
     let (mut rank, mut count, mut maxlen) = (1i64, None::<usize>, 0usize);
     let mut i = 3;
     while i < a.len() {
@@ -259,7 +259,7 @@ fn parse_side(arg: &[u8]) -> Option<bool> {
 }
 
 /// Pops from one end of `src` and pushes onto one end of `dst` atomically.
-fn move_element(s: &mut Store, src: &[u8], dst: &[u8], from_left: bool, to_left: bool) -> Frame {
+fn move_element(s: &mut dyn Keys, src: &[u8], dst: &[u8], from_left: bool, to_left: bool) -> Frame {
     // Type-check the destination before touching the source.
     tri!(lookup(s, dst, Value::as_list_mut));
     let Some(list) = tri!(lookup(s, src, Value::as_list_mut)) else {
@@ -283,13 +283,13 @@ fn move_element(s: &mut Store, src: &[u8], dst: &[u8], from_left: bool, to_left:
 }
 
 /// `LMOVE source destination LEFT|RIGHT LEFT|RIGHT`.
-pub(super) fn lmove(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn lmove(s: &mut dyn Keys, a: &Args) -> Frame {
     match (parse_side(&a[3]), parse_side(&a[4])) {
         (Some(from), Some(to)) => move_element(s, &a[1], &a[2], from, to),
         _ => syntax_error(),
     }
 }
 
-pub(super) fn rpoplpush(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn rpoplpush(s: &mut dyn Keys, a: &Args) -> Frame {
     move_element(s, &a[1], &a[2], false, true)
 }

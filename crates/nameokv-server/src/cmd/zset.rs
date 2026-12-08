@@ -6,7 +6,7 @@ use super::{
     Args, index_range, lookup, lookup_or_create, not_float, not_integer, not_positive, parse_f64,
     parse_i64, random_below, syntax_error, wrong_type,
 };
-use crate::db::{Entry, Store, Value};
+use crate::db::{Entry, Keys, Value};
 use crate::zset::{Bound, LexBound, ZSet};
 
 fn new_zset() -> Value {
@@ -36,7 +36,7 @@ fn bad_lex_bound() -> Frame {
 }
 
 /// `ZADD key [NX|XX] [GT|LT] [CH] [INCR] score member [score member ...]`
-pub(super) fn zadd(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zadd(s: &mut dyn Keys, a: &Args) -> Frame {
     let (mut nx, mut xx, mut gt, mut lt, mut ch, mut incr) =
         (false, false, false, false, false, false);
     let mut i = 2;
@@ -112,7 +112,7 @@ pub(super) fn zadd(s: &mut Store, a: &Args) -> Frame {
     }
 }
 
-pub(super) fn zincrby(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zincrby(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(delta) = parse_f64(&a[2]) else {
         return not_float();
     };
@@ -126,14 +126,14 @@ pub(super) fn zincrby(s: &mut Store, a: &Args) -> Frame {
     score_reply(new)
 }
 
-pub(super) fn zscore(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zscore(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_zset_mut)).and_then(|z| z.score(&a[2])) {
         Some(score) => score_reply(score),
         None => Frame::Null,
     }
 }
 
-pub(super) fn zmscore(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zmscore(s: &mut dyn Keys, a: &Args) -> Frame {
     let z = tri!(lookup(s, &a[1], Value::as_zset_mut));
     Frame::Array(
         a[2..]
@@ -146,7 +146,7 @@ pub(super) fn zmscore(s: &mut Store, a: &Args) -> Frame {
     )
 }
 
-pub(super) fn zrem(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zrem(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return Frame::Integer(0);
     };
@@ -155,12 +155,12 @@ pub(super) fn zrem(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(removed as i64)
 }
 
-pub(super) fn zcard(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zcard(s: &mut dyn Keys, a: &Args) -> Frame {
     let len = tri!(lookup(s, &a[1], Value::as_zset_mut)).map_or(0, |z| z.len());
     Frame::Integer(len as i64)
 }
 
-pub(super) fn zcount(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zcount(s: &mut dyn Keys, a: &Args) -> Frame {
     let (Some(min), Some(max)) = (parse_bound(&a[2]), parse_bound(&a[3])) else {
         return bad_bound();
     };
@@ -170,7 +170,7 @@ pub(super) fn zcount(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `ZRANK`/`ZREVRANK key member [WITHSCORE]`.
-pub(super) fn zrank(s: &mut Store, a: &Args, rev: bool) -> Frame {
+pub(super) fn zrank(s: &mut dyn Keys, a: &Args, rev: bool) -> Frame {
     let with_score = match a.get(3) {
         None => false,
         Some(opt) if opt.eq_ignore_ascii_case(b"WITHSCORE") => true,
@@ -261,7 +261,7 @@ enum Range {
 }
 
 /// The members (with scores) a range query selects, in reply order.
-fn select(s: &mut Store, key: &[u8], q: &RangeQuery) -> Result<Vec<(Vec<u8>, f64)>, Frame> {
+fn select(s: &mut dyn Keys, key: &[u8], q: &RangeQuery) -> Result<Vec<(Vec<u8>, f64)>, Frame> {
     let by = q.by.unwrap_or(By::Rank);
     let rev = q.rev.unwrap_or(false);
     if q.with_scores && by == By::Lex {
@@ -355,7 +355,11 @@ fn members_reply(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Frame {
 
 /// Replaces `dst` with a sorted set of `items` (deletes it if empty) and
 /// returns the new size.
-fn store_zset(s: &mut Store, dst: &[u8], items: impl IntoIterator<Item = (Vec<u8>, f64)>) -> Frame {
+fn store_zset(
+    s: &mut dyn Keys,
+    dst: &[u8],
+    items: impl IntoIterator<Item = (Vec<u8>, f64)>,
+) -> Frame {
     let mut z = ZSet::default();
     for (m, sc) in items {
         z.insert(m, sc);
@@ -370,14 +374,14 @@ fn store_zset(s: &mut Store, dst: &[u8], items: impl IntoIterator<Item = (Vec<u8
 }
 
 /// `ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]`
-pub(super) fn zrange(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zrange(s: &mut dyn Keys, a: &Args) -> Frame {
     let mut q = RangeQuery::new(&a[2], &a[3], None, None);
     tri!(q.parse_options(&a[4..], false));
     members_reply(tri!(select(s, &a[1], &q)), q.with_scores)
 }
 
 /// `ZRANGESTORE dst src min max [BYSCORE|BYLEX] [REV] [LIMIT offset count]`
-pub(super) fn zrangestore(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zrangestore(s: &mut dyn Keys, a: &Args) -> Frame {
     let mut q = RangeQuery::new(&a[3], &a[4], None, None);
     tri!(q.parse_options(&a[5..], true));
     let items = tri!(select(s, &a[2], &q));
@@ -386,14 +390,14 @@ pub(super) fn zrangestore(s: &mut Store, a: &Args) -> Frame {
 
 /// `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX` and
 /// `ZREVRANGEBYLEX`.
-pub(super) fn zrange_legacy(s: &mut Store, a: &Args, by: By, rev: bool) -> Frame {
+pub(super) fn zrange_legacy(s: &mut dyn Keys, a: &Args, by: By, rev: bool) -> Frame {
     let mut q = RangeQuery::new(&a[2], &a[3], Some(by), Some(rev));
     tri!(q.parse_options(&a[4..], false));
     members_reply(tri!(select(s, &a[1], &q)), q.with_scores)
 }
 
 /// `ZPOPMIN`/`ZPOPMAX key [count]`.
-pub(super) fn zpop(s: &mut Store, a: &Args, max: bool) -> Frame {
+pub(super) fn zpop(s: &mut dyn Keys, a: &Args, max: bool) -> Frame {
     let count = match a.get(2) {
         None => 1,
         Some(raw) => match parse_i64(raw) {
@@ -422,7 +426,7 @@ pub(super) fn zpop(s: &mut Store, a: &Args, max: bool) -> Frame {
     }
 }
 
-pub(super) fn zremrangebyscore(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zremrangebyscore(s: &mut dyn Keys, a: &Args) -> Frame {
     let (Some(min), Some(max)) = (parse_bound(&a[2]), parse_bound(&a[3])) else {
         return bad_bound();
     };
@@ -434,7 +438,7 @@ pub(super) fn zremrangebyscore(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(removed as i64)
 }
 
-pub(super) fn zremrangebyrank(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zremrangebyrank(s: &mut dyn Keys, a: &Args) -> Frame {
     let (Some(start), Some(stop)) = (parse_i64(&a[2]), parse_i64(&a[3])) else {
         return not_integer();
     };
@@ -457,7 +461,7 @@ fn lex_range(a: &Args) -> Result<(LexBound, LexBound), Frame> {
 }
 
 /// `ZLEXCOUNT key min max`
-pub(super) fn zlexcount(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zlexcount(s: &mut dyn Keys, a: &Args) -> Frame {
     let (min, max) = tri!(lex_range(a));
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return Frame::Integer(0);
@@ -466,7 +470,7 @@ pub(super) fn zlexcount(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `ZREMRANGEBYLEX key min max`
-pub(super) fn zremrangebylex(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zremrangebylex(s: &mut dyn Keys, a: &Args) -> Frame {
     let (min, max) = tri!(lex_range(a));
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return Frame::Integer(0);
@@ -507,7 +511,7 @@ fn nan_to_zero(v: f64) -> f64 {
 
 /// An input of `ZUNION` and friends: a sorted set, or a set whose members
 /// all score 1. A missing key is empty.
-fn read_input(s: &mut Store, key: &[u8]) -> Result<HashMap<Vec<u8>, f64>, Frame> {
+fn read_input(s: &mut dyn Keys, key: &[u8]) -> Result<HashMap<Vec<u8>, f64>, Frame> {
     Ok(match s.get(key).map(|e| &e.value) {
         None => HashMap::new(),
         Some(Value::ZSet(z)) => z.iter().map(|(m, sc)| (m.to_vec(), sc)).collect(),
@@ -519,7 +523,7 @@ fn read_input(s: &mut Store, key: &[u8]) -> Result<HashMap<Vec<u8>, f64>, Frame>
 /// `ZUNION|ZINTER|ZDIFF numkeys key ... [WEIGHTS w ...] [AGGREGATE SUM|MIN|MAX]
 /// [WITHSCORES]`, their `STORE` forms (`dst` first, no `WITHSCORES`) and
 /// `ZINTERCARD numkeys key ... [LIMIT limit]`.
-pub(super) fn zsetop(s: &mut Store, a: &Args, op: SetOp, store: bool) -> Frame {
+pub(super) fn zsetop(s: &mut dyn Keys, a: &Args, op: SetOp, store: bool) -> Frame {
     let base = if store { 2 } else { 1 };
     let Some(numkeys) = parse_i64(&a[base]) else {
         return not_integer();
@@ -710,7 +714,7 @@ pub(super) fn random_picks(len: usize, count: i64) -> Vec<usize> {
 }
 
 /// `ZRANDMEMBER key [count [WITHSCORES]]`
-pub(super) fn zrandmember(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zrandmember(s: &mut dyn Keys, a: &Args) -> Frame {
     let count = tri!(parse_rand_count(a, b"WITHSCORES"));
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return match count {

@@ -4,7 +4,7 @@ use super::{
     Args, fmt_f64, lookup, lookup_or_create, not_float, not_integer, parse_f64, parse_i64,
     syntax_error, wrong_args,
 };
-use crate::db::{Store, Value};
+use crate::db::{Keys, Value};
 use crate::table::Dict;
 
 fn new_hash() -> Value {
@@ -12,7 +12,7 @@ fn new_hash() -> Value {
 }
 
 /// `HSET key field value [field value ...]`; `HMSET` replies OK instead of a count.
-pub(super) fn hset(s: &mut Store, a: &Args, legacy: bool) -> Frame {
+pub(super) fn hset(s: &mut dyn Keys, a: &Args, legacy: bool) -> Frame {
     if a.len() % 2 != 0 {
         return wrong_args(&a[0]);
     }
@@ -28,7 +28,7 @@ pub(super) fn hset(s: &mut Store, a: &Args, legacy: bool) -> Frame {
     }
 }
 
-pub(super) fn hsetnx(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hsetnx(s: &mut dyn Keys, a: &Args) -> Frame {
     let h = tri!(lookup_or_create(s, &a[1], Value::as_hash_mut, new_hash));
     if h.contains_key(&a[2]) {
         return Frame::Integer(0);
@@ -42,7 +42,7 @@ pub(super) fn hsetnx(s: &mut Store, a: &Args) -> Frame {
 /// Fields don't carry their own expiry here, so the field-TTL options
 /// (`EX`, `PX`, `EXAT`, `PXAT`) are refused; the forms that don't set one are
 /// what newer servers write to their AOF for `HINCRBYFLOAT`.
-pub(super) fn hsetex(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hsetex(s: &mut dyn Keys, a: &Args) -> Frame {
     let (mut fnx, mut fxx, mut i) = (false, false, 2);
     let pairs = loop {
         let Some(opt) = a.get(i) else {
@@ -90,14 +90,14 @@ pub(super) fn hsetex(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(1)
 }
 
-pub(super) fn hget(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hget(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_hash_mut)).and_then(|h| h.get(&a[2])) {
         Some(v) => Frame::Bulk(v.clone()),
         None => Frame::Null,
     }
 }
 
-pub(super) fn hmget(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hmget(s: &mut dyn Keys, a: &Args) -> Frame {
     let h = tri!(lookup(s, &a[1], Value::as_hash_mut));
     Frame::Array(
         a[2..]
@@ -110,7 +110,7 @@ pub(super) fn hmget(s: &mut Store, a: &Args) -> Frame {
     )
 }
 
-pub(super) fn hdel(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hdel(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return Frame::Integer(0);
     };
@@ -119,17 +119,17 @@ pub(super) fn hdel(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(removed as i64)
 }
 
-pub(super) fn hexists(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hexists(s: &mut dyn Keys, a: &Args) -> Frame {
     let found = tri!(lookup(s, &a[1], Value::as_hash_mut)).is_some_and(|h| h.contains_key(&a[2]));
     Frame::Integer(found as i64)
 }
 
-pub(super) fn hlen(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hlen(s: &mut dyn Keys, a: &Args) -> Frame {
     let len = tri!(lookup(s, &a[1], Value::as_hash_mut)).map_or(0, |h| h.len());
     Frame::Integer(len as i64)
 }
 
-pub(super) fn hstrlen(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hstrlen(s: &mut dyn Keys, a: &Args) -> Frame {
     let len = tri!(lookup(s, &a[1], Value::as_hash_mut))
         .and_then(|h| h.get(&a[2]))
         .map_or(0, |v| v.len());
@@ -137,7 +137,7 @@ pub(super) fn hstrlen(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `HGETALL`, `HKEYS` and `HVALS`.
-pub(super) fn hgetall(s: &mut Store, a: &Args, fields: bool, values: bool) -> Frame {
+pub(super) fn hgetall(s: &mut dyn Keys, a: &Args, fields: bool, values: bool) -> Frame {
     // HGETALL is a map in RESP3.
     let wrap = if fields && values {
         Frame::Map
@@ -159,7 +159,7 @@ pub(super) fn hgetall(s: &mut Store, a: &Args, fields: bool, values: bool) -> Fr
     wrap(out)
 }
 
-pub(super) fn hincrby(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hincrby(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(delta) = parse_i64(&a[3]) else {
         return not_integer();
     };
@@ -178,7 +178,7 @@ pub(super) fn hincrby(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(next)
 }
 
-pub(super) fn hincrbyfloat(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hincrbyfloat(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(delta) = parse_f64(&a[3]) else {
         return not_float();
     };
@@ -215,7 +215,7 @@ fn field_values(h: Option<&mut Dict>, fields: &Args) -> Frame {
 }
 
 /// `HGETDEL key FIELDS numfields field [field ...]`
-pub(super) fn hgetdel(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hgetdel(s: &mut dyn Keys, a: &Args) -> Frame {
     tri!(lookup(s, &a[1], Value::as_hash_mut));
     if !a[2].eq_ignore_ascii_case(b"FIELDS") {
         return Frame::error(
@@ -251,7 +251,7 @@ const MAX_FIELD_EXPIRY_MS: i64 = (1 << 48) - 1;
 /// Fields don't carry their own expiry here: an expiry that has already
 /// passed deletes the fields after reading them (as upstream); a future one
 /// on an existing field is refused.
-pub(super) fn hgetex(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hgetex(s: &mut dyn Keys, a: &Args) -> Frame {
     tri!(lookup(s, &a[1], Value::as_hash_mut));
     let mut fields: Option<&Args> = None;
     let mut expiry: Option<Option<i64>> = None; // Some(None) = PERSIST
@@ -342,7 +342,7 @@ pub(super) fn hgetex(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `HRANDFIELD key [count [WITHVALUES]]`
-pub(super) fn hrandfield(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hrandfield(s: &mut dyn Keys, a: &Args) -> Frame {
     let count = tri!(super::zset::parse_rand_count(a, b"WITHVALUES"));
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return match count {

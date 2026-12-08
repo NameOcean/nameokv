@@ -5,7 +5,7 @@
 use nameokv_protocol::Frame;
 
 use super::{Args, lookup, lookup_or_create, not_integer, parse_i64, syntax_error};
-use crate::db::{Entry, Store, Value};
+use crate::db::{Entry, Keys, Value};
 
 /// Highest bit offset: strings stop at 512 MB.
 const MAX_BIT_OFFSET: i64 = (1 << 32) - 1;
@@ -51,12 +51,12 @@ fn set_bit(bytes: &mut [u8], bit: u64, on: bool) {
 }
 
 /// The string at `key` for reading: `None` if missing.
-fn read<'a>(s: &'a mut Store, key: &[u8]) -> Result<Option<&'a mut Vec<u8>>, Frame> {
+fn read<'a>(s: &'a mut dyn Keys, key: &[u8]) -> Result<Option<&'a mut Vec<u8>>, Frame> {
     lookup(s, key, Value::as_str_mut)
 }
 
 /// `SETBIT key offset value`
-pub(super) fn setbit(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn setbit(s: &mut dyn Keys, a: &Args) -> Frame {
     let bit = tri!(parse_offset(&a[2], None));
     let on = match a[3].as_slice() {
         b"0" => false,
@@ -74,7 +74,7 @@ pub(super) fn setbit(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `GETBIT key offset`
-pub(super) fn getbit(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn getbit(s: &mut dyn Keys, a: &Args) -> Frame {
     let bit = tri!(parse_offset(&a[2], None));
     let bytes = tri!(read(s, &a[1]));
     Frame::Integer(bytes.map_or(0, |b| get_bit(b, bit)) as i64)
@@ -129,7 +129,7 @@ fn count_bits(bytes: &[u8], from: u64, to: u64) -> u64 {
 }
 
 /// `BITCOUNT key [start end [BYTE|BIT]]`
-pub(super) fn bitcount(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn bitcount(s: &mut dyn Keys, a: &Args) -> Frame {
     let range = match a.len() {
         2 => None,
         4 | 5 => {
@@ -149,7 +149,7 @@ pub(super) fn bitcount(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `BITPOS key bit [start [end [BYTE|BIT]]]`
-pub(super) fn bitpos(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn bitpos(s: &mut dyn Keys, a: &Args) -> Frame {
     let want = match a[2].as_slice() {
         b"0" => 0u8,
         b"1" => 1,
@@ -196,7 +196,7 @@ pub(super) fn bitpos(s: &mut Store, a: &Args) -> Frame {
 }
 
 /// `BITOP AND|OR|XOR|NOT|DIFF|DIFF1|ANDOR|ONE destkey key [key ...]`
-pub(super) fn bitop(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn bitop(s: &mut dyn Keys, a: &Args) -> Frame {
     let op = a[1].to_ascii_uppercase();
     let sources = &a[3..];
     match op.as_slice() {
@@ -362,7 +362,7 @@ fn add_signed(value: i64, incr: i64, bits: u32, ow: Overflow) -> (bool, i64) {
 /// `BITFIELD key [GET type offset] [SET type offset value]
 /// [INCRBY type offset increment] [OVERFLOW WRAP|SAT|FAIL] ...` and
 /// `BITFIELD_RO key [GET type offset] ...`.
-pub(super) fn bitfield(s: &mut Store, a: &Args, read_only: bool) -> Frame {
+pub(super) fn bitfield(s: &mut dyn Keys, a: &Args, read_only: bool) -> Frame {
     let mut ops = Vec::new();
     let mut ow = Overflow::Wrap;
     let mut i = 2;

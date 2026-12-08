@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::block::Waiter;
@@ -155,10 +156,11 @@ impl Entry {
     }
 }
 
-/// The keyspace. Expired keys are removed lazily on access and by a
+/// One stripe of a database: the keys whose hash falls in its range (see
+/// [`Store`]). Expired keys are removed lazily on access and by a
 /// background sweeper that walks an index ordered by deadline.
 #[derive(Default, Clone)]
-pub struct Store {
+pub struct Part {
     /// Keys and entries, in a table whose hash order serves SCAN and
     /// RANDOMKEY directly.
     map: Table<(Box<[u8]>, Entry)>,
@@ -171,16 +173,16 @@ pub struct Store {
     pub expired: u64,
 }
 
-impl std::fmt::Debug for Store {
+impl std::fmt::Debug for Part {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Store")
+        f.debug_struct("Part")
             .field("keys", &self.map.len())
             .field("expiring", &self.expiries.len())
             .finish()
     }
 }
 
-impl Store {
+impl Part {
     fn entry(&self, key: &[u8]) -> Option<&Entry> {
         self.map.get(key).map(|(_, e)| e)
     }
@@ -268,10 +270,10 @@ impl Store {
         if let Some(at) = at {
             self.expiries.insert((at, key.clone()));
         }
-        let old_access = self.entry(&key).map(|e| e.access);
-        entry.access = crate::evict::on_store(entry.access, old_access, Instant::now());
-        match self.entry_mut(&key) {
+        match self.map.index_of(&key).map(|i| &mut self.map.at_mut(i).1) {
             Some(old) => {
+                entry.access =
+                    crate::evict::on_store(entry.access, Some(old.access), Instant::now());
                 let old_at = old.expires_at();
                 *old = entry;
                 if let Some(old_at) = old_at {
@@ -280,7 +282,10 @@ impl Store {
                     }
                 }
             }
-            None => self.map.push_new((key.into_boxed_slice(), entry)),
+            None => {
+                entry.access = crate::evict::on_store(entry.access, None, Instant::now());
+                self.map.push_new((key.into_boxed_slice(), entry));
+            }
         }
     }
 
@@ -404,19 +409,416 @@ impl Store {
             .map(|(k, _)| k.to_vec())
     }
 
-    /// Removes up to `budget` keys whose deadline has passed.
-    pub fn sweep_expired(&mut self, budget: usize) {
+    /// Removes up to `budget` keys whose deadline has passed; returns how
+    /// many it removed.
+    pub fn sweep_expired(&mut self, budget: usize) -> usize {
         let now = Instant::now();
-        for _ in 0..budget {
+        for done in 0..budget {
             match self.expiries.first() {
                 Some((at, _)) if *at <= now => {}
-                _ => return,
+                _ => return done,
             }
             if let Some((_, key)) = self.expiries.pop_first() {
                 self.unlink(&key);
                 self.expired += 1;
             }
         }
+        budget
+    }
+}
+
+/// Stripes per database. A key lives in the stripe given by the top bits
+/// of its hash, so each stripe holds one range of the hash space and a
+/// SCAN cursor (a point in that space) still names one place.
+pub const STRIPES: usize = 64;
+/// Bits of the 32-bit table hash (and of a SCAN cursor) below the stripe
+/// number.
+const STRIPE_SHIFT: u32 = 26;
+
+/// The stripe `key` lives in.
+#[inline]
+pub fn stripe_of(key: &[u8]) -> usize {
+    (scan::hash(key) >> (32 + STRIPE_SHIFT)) as usize
+}
+
+/// One stripe: its keys, and the lock that commands running in parallel
+/// (see [`Db::shared`]) take to use them.
+///
+/// The data is reached in two ways. Whoever holds the keyspace
+/// exclusively ([`Db::lock`]) reaches every stripe directly, without
+/// taking stripe locks: nobody else can be inside. Commands that hold the
+/// keyspace shared reach only the stripes whose `lock` they hold, through
+/// [`Store::lock_stripes`]. A `&Store` is only handed out to exclusive
+/// holders and to owned copies (snapshots), which is what makes the
+/// `&self` methods below sound.
+#[derive(Default)]
+struct Stripe {
+    lock: Mutex<()>,
+    part: std::cell::UnsafeCell<Part>,
+}
+
+// SAFETY: see `Stripe`: the part is only reached under the keyspace lock
+// held exclusively, or under this stripe's own lock with the keyspace held
+// shared.
+unsafe impl Sync for Stripe {}
+
+/// One database (`SELECT n`): its keys spread over [`STRIPES`] stripes.
+pub struct Store {
+    stripes: Box<[Stripe]>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Store {
+            stripes: (0..STRIPES).map(|_| Stripe::default()).collect(),
+        }
+    }
+}
+
+impl Clone for Store {
+    fn clone(&self) -> Self {
+        Store {
+            stripes: self
+                .parts()
+                .map(|p| Stripe {
+                    lock: Mutex::new(()),
+                    part: std::cell::UnsafeCell::new(p.clone()),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("keys", &self.len())
+            .field("expiring", &self.expiring_count())
+            .finish()
+    }
+}
+
+impl Store {
+    fn part_mut(&mut self, key: &[u8]) -> &mut Part {
+        self.stripes[stripe_of(key)].part.get_mut()
+    }
+
+    fn part(&self, key: &[u8]) -> &Part {
+        // SAFETY: see `Stripe`.
+        unsafe { &*self.stripes[stripe_of(key)].part.get() }
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        // SAFETY: see `Stripe`.
+        self.stripes.iter().map(|s| unsafe { &*s.part.get() })
+    }
+
+    fn parts_mut(&mut self) -> impl Iterator<Item = &mut Part> {
+        self.stripes.iter_mut().map(|s| s.part.get_mut())
+    }
+
+    /// Locks the stripes in `mask` (bit `i` = stripe `i`), lowest first so
+    /// two commands never wait on each other, for a command running with
+    /// the keyspace held shared.
+    pub fn lock_stripes(&self, mask: u64) -> StripeView<'_> {
+        let mut guards = Vec::new();
+        let mut one = None;
+        let mut bits = mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let g = self.stripes[i]
+                .lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if mask.count_ones() == 1 {
+                one = Some(g);
+            } else {
+                guards.push(g);
+            }
+        }
+        StripeView {
+            store: self,
+            mask,
+            _one: one,
+            _many: guards,
+        }
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        self.part_mut(key).get(key)
+    }
+
+    pub fn get_untouched(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        self.part_mut(key).get_untouched(key)
+    }
+
+    pub fn peek(&self, key: &[u8]) -> Option<&Entry> {
+        self.part(key).peek(key)
+    }
+
+    pub fn contains(&mut self, key: &[u8]) -> bool {
+        self.part_mut(key).contains(key)
+    }
+
+    pub fn set(&mut self, key: Vec<u8>, entry: Entry) {
+        let part = self.stripes[stripe_of(&key)].part.get_mut();
+        part.set(key, entry);
+    }
+
+    pub fn set_expiry(&mut self, key: &[u8], at: Option<Instant>) -> bool {
+        self.part_mut(key).set_expiry(key, at)
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> bool {
+        self.part_mut(key).remove(key)
+    }
+
+    pub fn take(&mut self, key: &[u8]) -> Option<Entry> {
+        self.part_mut(key).take(key)
+    }
+
+    pub fn remove_if_empty(&mut self, key: &[u8]) {
+        self.part_mut(key).remove_if_empty(key)
+    }
+
+    /// A stripe picked at random, weighted by `weight`, using `r`.
+    fn weighted(&self, r: u64, weight: impl Fn(&Part) -> usize) -> Option<usize> {
+        let total: usize = self.parts().map(&weight).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut x = (r % total as u64) as usize;
+        for (i, p) in self.parts().enumerate() {
+            let w = weight(p);
+            if x < w {
+                return Some(i);
+            }
+            x -= w;
+        }
+        None
+    }
+
+    /// A key picked using the random number `r` (possibly expired).
+    pub fn sample_key(&self, r: u64) -> Option<Vec<u8>> {
+        let i = self.weighted(r, Part::len)?;
+        // Different bits of `r` for the pick inside the stripe.
+        self.parts().nth(i)?.sample_key(r.rotate_left(29))
+    }
+
+    /// A key with a TTL, picked using the random number `r` (see
+    /// [`Part::sample_volatile`]).
+    pub fn sample_volatile(&self, r: u64) -> Option<Vec<u8>> {
+        let i = self.weighted(r, Part::expiring_count)?;
+        self.parts().nth(i)?.sample_volatile(r.rotate_left(29))
+    }
+
+    /// The key with the soonest deadline.
+    pub fn soonest_expiry(&self) -> Option<(Instant, Vec<u8>)> {
+        self.parts().filter_map(Part::soonest_expiry).min()
+    }
+
+    /// Every key with its entry, including expired keys not yet swept.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &Entry)> {
+        self.parts().flat_map(Part::entries)
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts().map(Part::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts().all(Part::is_empty)
+    }
+
+    pub fn expiring_count(&self) -> usize {
+        self.parts().map(Part::expiring_count).sum()
+    }
+
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Vec<u8>> {
+        self.parts().flat_map(|p| p.keys(pattern)).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.parts_mut().for_each(Part::clear);
+    }
+
+    /// One SCAN step from `cursor`: live keys from about `count` keys'
+    /// worth of the index, and the next cursor (0 when done). The stripes
+    /// are visited in hash order, so the cursor works as for one table.
+    pub fn scan(&mut self, cursor: u64, count: usize) -> (Vec<Vec<u8>>, u64) {
+        let Ok(mut at) = u32::try_from(cursor) else {
+            return (Vec::new(), 0);
+        };
+        let count = count.max(1);
+        let mut out = Vec::new();
+        let mut i = (at >> STRIPE_SHIFT) as usize;
+        loop {
+            let part = self.stripes[i].part.get_mut();
+            let (keys, next) = part.scan(u64::from(at), count.saturating_sub(out.len()).max(1));
+            out.extend(keys);
+            if next != 0 {
+                return (out, next);
+            }
+            i += 1;
+            if i == STRIPES {
+                return (out, 0);
+            }
+            at = (i as u32) << STRIPE_SHIFT;
+            if out.len() >= count {
+                return (out, u64::from(at));
+            }
+        }
+    }
+
+    /// A random live key, if there is one.
+    pub fn random_key(&mut self) -> Option<Vec<u8>> {
+        let start = self.weighted(scan::random_u64(), Part::len)?;
+        (0..STRIPES).find_map(|k| {
+            self.stripes[(start + k) % STRIPES]
+                .part
+                .get_mut()
+                .random_key()
+        })
+    }
+
+    /// Removes up to `budget` keys whose deadline has passed.
+    pub fn sweep_expired(&mut self, budget: usize) {
+        let mut left = budget;
+        for part in self.parts_mut() {
+            if left == 0 {
+                return;
+            }
+            if part.expiring_count() > 0 {
+                left -= part.sweep_expired(left);
+            }
+        }
+    }
+
+    /// Zeroes the hit, miss and expired counters (`CONFIG RESETSTAT`).
+    pub fn reset_stats(&mut self) {
+        for p in self.parts_mut() {
+            (p.hits, p.misses, p.expired) = (0, 0, 0);
+        }
+    }
+
+    /// Totals of the hit, miss and expired counters.
+    pub fn read_stats(&self) -> (u64, u64, u64) {
+        self.parts().fold((0, 0, 0), |(h, m, e), p| {
+            (h + p.hits, m + p.misses, e + p.expired)
+        })
+    }
+}
+
+/// The stripes a command running with the keyspace held shared has locked
+/// (see [`Store::lock_stripes`]). Commands see it, like a whole [`Store`],
+/// through [`Keys`]; only the per-key methods may be used, and only on keys
+/// in the locked stripes.
+pub struct StripeView<'a> {
+    store: &'a Store,
+    mask: u64,
+    _one: Option<MutexGuard<'a, ()>>,
+    _many: Vec<MutexGuard<'a, ()>>,
+}
+
+impl StripeView<'_> {
+    fn part_mut(&mut self, key: &[u8]) -> &mut Part {
+        let i = stripe_of(key);
+        assert!(
+            self.mask & (1 << i) != 0,
+            "command used a key outside the stripes it locked"
+        );
+        // SAFETY: this view holds stripe `i`'s lock, the keyspace is held
+        // shared (no exclusive holder), and `&mut self` keeps this the only
+        // reference into the part for as long as it lives.
+        unsafe { &mut *self.store.stripes[i].part.get() }
+    }
+}
+
+/// What command code needs from a database: a whole [`Store`] (keyspace
+/// held exclusively) or the locked stripes of a [`StripeView`].
+pub trait Keys {
+    fn get(&mut self, key: &[u8]) -> Option<&mut Entry>;
+    fn get_untouched(&mut self, key: &[u8]) -> Option<&mut Entry>;
+    fn peek(&mut self, key: &[u8]) -> Option<&Entry>;
+    fn contains(&mut self, key: &[u8]) -> bool;
+    fn set(&mut self, key: Vec<u8>, entry: Entry);
+    fn set_expiry(&mut self, key: &[u8], at: Option<Instant>) -> bool;
+    fn remove(&mut self, key: &[u8]) -> bool;
+    fn take(&mut self, key: &[u8]) -> Option<Entry>;
+    fn remove_if_empty(&mut self, key: &[u8]);
+    /// The whole database; `None` in a [`StripeView`]. Commands that need
+    /// it (DBSIZE, KEYS, SCAN, ...) never run on one.
+    fn whole(&mut self) -> Option<&mut Store>;
+
+    fn store(&mut self) -> &mut Store {
+        self.whole().expect("command needs the whole database")
+    }
+}
+
+impl Keys for Store {
+    fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        Store::get(self, key)
+    }
+    fn get_untouched(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        Store::get_untouched(self, key)
+    }
+    fn peek(&mut self, key: &[u8]) -> Option<&Entry> {
+        Store::peek(self, key)
+    }
+    fn contains(&mut self, key: &[u8]) -> bool {
+        Store::contains(self, key)
+    }
+    fn set(&mut self, key: Vec<u8>, entry: Entry) {
+        Store::set(self, key, entry)
+    }
+    fn set_expiry(&mut self, key: &[u8], at: Option<Instant>) -> bool {
+        Store::set_expiry(self, key, at)
+    }
+    fn remove(&mut self, key: &[u8]) -> bool {
+        Store::remove(self, key)
+    }
+    fn take(&mut self, key: &[u8]) -> Option<Entry> {
+        Store::take(self, key)
+    }
+    fn remove_if_empty(&mut self, key: &[u8]) {
+        Store::remove_if_empty(self, key)
+    }
+    fn whole(&mut self) -> Option<&mut Store> {
+        Some(self)
+    }
+}
+
+impl Keys for StripeView<'_> {
+    fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        self.part_mut(key).get(key)
+    }
+    fn get_untouched(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        self.part_mut(key).get_untouched(key)
+    }
+    fn peek(&mut self, key: &[u8]) -> Option<&Entry> {
+        self.part_mut(key).peek(key)
+    }
+    fn contains(&mut self, key: &[u8]) -> bool {
+        self.part_mut(key).contains(key)
+    }
+    fn set(&mut self, key: Vec<u8>, entry: Entry) {
+        self.part_mut(&key).set(key, entry)
+    }
+    fn set_expiry(&mut self, key: &[u8], at: Option<Instant>) -> bool {
+        self.part_mut(key).set_expiry(key, at)
+    }
+    fn remove(&mut self, key: &[u8]) -> bool {
+        self.part_mut(key).remove(key)
+    }
+    fn take(&mut self, key: &[u8]) -> Option<Entry> {
+        self.part_mut(key).take(key)
+    }
+    fn remove_if_empty(&mut self, key: &[u8]) {
+        self.part_mut(key).remove_if_empty(key)
+    }
+    fn whole(&mut self) -> Option<&mut Store> {
+        None
     }
 }
 
@@ -425,9 +827,35 @@ pub const DEFAULT_DATABASES: usize = 16;
 /// Upper bound for `--databases` and for database numbers read from files.
 pub const MAX_DATABASES: usize = 65_536;
 
-/// Every database (`SELECT 0`, `SELECT 1`, ...), behind one lock.
+/// Every database (`SELECT 0`, `SELECT 1`, ...). See [`Db`] for how it is
+/// locked.
 pub struct Keyspace {
     dbs: Vec<Store>,
+    /// WATCHed keys and blocked clients, which writes must signal.
+    signals: Signals,
+    /// Eviction candidates `(score, db, key)`, best last.
+    pub evict_pool: Vec<(u64, usize, Vec<u8>)>,
+    /// Where the random policies look first next time.
+    pub next_evict_db: usize,
+    /// Keys evicted since startup.
+    pub evicted: u64,
+}
+
+/// WATCHed keys and blocked clients. Commands running in parallel (keyspace
+/// held shared) signal their writes here, so it has a lock of its own; the
+/// counters let them skip it when nobody watches or waits.
+#[derive(Default)]
+pub struct Signals {
+    data: Mutex<SignalData>,
+    /// Keys with a watcher, and keys with a blocked client.
+    watched: AtomicUsize,
+    blocking: AtomicUsize,
+    /// Keys written that blocked clients wait on: `ready` is not empty.
+    pending: AtomicBool,
+}
+
+#[derive(Default)]
+struct SignalData {
     /// Keys someone has `WATCH`ed, by (database, key). The version goes up
     /// whenever the key may have been modified.
     watches: HashMap<(usize, Vec<u8>), Watched>,
@@ -439,12 +867,49 @@ pub struct Keyspace {
     /// Keys with waiters that were written to since the last time blocked
     /// clients were served.
     ready: VecDeque<(usize, Vec<u8>)>,
-    /// Eviction candidates `(score, db, key)`, best last.
-    pub evict_pool: Vec<(u64, usize, Vec<u8>)>,
-    /// Where the random policies look first next time.
-    pub next_evict_db: usize,
-    /// Keys evicted since startup.
-    pub evicted: u64,
+}
+
+impl Signals {
+    fn data(&self) -> MutexGuard<'_, SignalData> {
+        self.data.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Updates the counters after `d` changed.
+    fn publish(&self, d: &SignalData) {
+        self.watched.store(d.watches.len(), Ordering::Relaxed);
+        self.blocking.store(d.blocked_on.len(), Ordering::Relaxed);
+        self.pending.store(!d.ready.is_empty(), Ordering::Release);
+    }
+
+    /// Records that `key` in `db` may have changed: for `WATCH`, and so
+    /// clients blocked on it get another chance.
+    pub fn touch(&self, db: usize, key: &[u8]) {
+        if self.watched.load(Ordering::Relaxed) == 0 && self.blocking.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut d = self.data();
+        d.touch(db, key);
+        self.publish(&d);
+    }
+
+    /// Blocked clients may be able to proceed (call `serve_ready`).
+    pub fn pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+}
+
+impl SignalData {
+    fn touch(&mut self, db: usize, key: &[u8]) {
+        if !self.blocked_on.is_empty() && self.blocked_on.contains_key(&(db, key.to_vec())) {
+            self.ready.push_back((db, key.to_vec()));
+        }
+        if self.watches.is_empty() {
+            return;
+        }
+        if let Some(w) = self.watches.get_mut(&(db, key.to_vec())) {
+            w.version += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -490,12 +955,10 @@ impl From<Store> for Keyspace {
 impl Keyspace {
     pub fn new(databases: usize) -> Self {
         Keyspace {
-            dbs: vec![Store::default(); databases.clamp(1, MAX_DATABASES)],
-            watches: HashMap::new(),
-            waiters: HashMap::new(),
-            blocked_on: HashMap::new(),
-            next_waiter: 0,
-            ready: VecDeque::new(),
+            dbs: (0..databases.clamp(1, MAX_DATABASES))
+                .map(|_| Store::default())
+                .collect(),
+            signals: Signals::default(),
             evict_pool: Vec::new(),
             next_evict_db: 0,
             evicted: 0,
@@ -506,42 +969,79 @@ impl Keyspace {
         self.dbs.len()
     }
 
+    fn signal_data(&mut self) -> &mut SignalData {
+        self.signals
+            .data
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The signals, for commands running with the keyspace held shared.
+    pub fn signals(&self) -> &Signals {
+        &self.signals
+    }
+
+    /// Runs `f` on the signal data and updates the counters after.
+    fn with_signals<R>(&mut self, f: impl FnOnce(&mut SignalData) -> R) -> R {
+        let r = f(self.signal_data());
+        let d = self
+            .signals
+            .data
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        self.signals
+            .watched
+            .store(d.watches.len(), Ordering::Relaxed);
+        self.signals
+            .blocking
+            .store(d.blocked_on.len(), Ordering::Relaxed);
+        self.signals
+            .pending
+            .store(!d.ready.is_empty(), Ordering::Release);
+        r
+    }
+
     /// Registers a blocked client; returns its id.
     pub fn add_waiter(&mut self, waiter: Waiter) -> u64 {
-        self.next_waiter += 1;
-        let id = self.next_waiter;
-        for key in &waiter.keys {
-            self.blocked_on
-                .entry((waiter.db, key.clone()))
-                .or_default()
-                .push_back(id);
-        }
-        self.waiters.insert(id, waiter);
-        id
+        self.with_signals(|d| {
+            d.next_waiter += 1;
+            let id = d.next_waiter;
+            for key in &waiter.keys {
+                d.blocked_on
+                    .entry((waiter.db, key.clone()))
+                    .or_default()
+                    .push_back(id);
+            }
+            d.waiters.insert(id, waiter);
+            id
+        })
     }
 
     /// Unregisters a blocked client. Returns it if it was still waiting.
     pub fn remove_waiter(&mut self, id: u64) -> Option<Waiter> {
-        let waiter = self.waiters.remove(&id)?;
-        for key in &waiter.keys {
-            let slot = (waiter.db, key.clone());
-            if let Some(queue) = self.blocked_on.get_mut(&slot) {
-                queue.retain(|&w| w != id);
-                if queue.is_empty() {
-                    self.blocked_on.remove(&slot);
+        self.with_signals(|d| {
+            let waiter = d.waiters.remove(&id)?;
+            for key in &waiter.keys {
+                let slot = (waiter.db, key.clone());
+                if let Some(queue) = d.blocked_on.get_mut(&slot) {
+                    queue.retain(|&w| w != id);
+                    if queue.is_empty() {
+                        d.blocked_on.remove(&slot);
+                    }
                 }
             }
-        }
-        Some(waiter)
+            Some(waiter)
+        })
     }
 
-    pub fn waiter(&self, id: u64) -> Option<&Waiter> {
-        self.waiters.get(&id)
+    pub fn waiter(&mut self, id: u64) -> Option<&Waiter> {
+        self.signal_data().waiters.get(&id)
     }
 
     /// Ids waiting on `key`, oldest first.
-    pub fn waiting_on(&self, db: usize, key: &[u8]) -> Vec<u64> {
-        self.blocked_on
+    pub fn waiting_on(&mut self, db: usize, key: &[u8]) -> Vec<u64> {
+        self.signal_data()
+            .blocked_on
             .get(&(db, key.to_vec()))
             .map(|q| q.iter().copied().collect())
             .unwrap_or_default()
@@ -549,89 +1049,95 @@ impl Keyspace {
 
     /// Keys someone is `WATCH`ing.
     pub fn watched_keys(&self) -> usize {
-        self.watches.len()
+        self.signals.watched.load(Ordering::Relaxed)
     }
 
     /// Keys some blocked client waits on.
     pub fn blocking_keys(&self) -> usize {
-        self.blocked_on.len()
+        self.signals.blocking.load(Ordering::Relaxed)
     }
 
     /// Totals of the keyspace hit/miss and expired counters.
     pub fn read_stats(&self) -> (u64, u64, u64) {
         self.dbs.iter().fold((0, 0, 0), |(h, m, e), s| {
-            (h + s.hits, m + s.misses, e + s.expired)
+            let (sh, sm, se) = s.read_stats();
+            (h + sh, m + sm, e + se)
         })
     }
 
     pub fn blocked_count(&self) -> usize {
-        self.waiters.len()
+        self.signals.data().waiters.len()
     }
 
     /// The next key that may let blocked clients proceed.
     pub fn take_ready(&mut self) -> Option<(usize, Vec<u8>)> {
-        self.ready.pop_front()
-    }
-
-    fn mark_ready(&mut self, db: usize, key: &[u8]) {
-        if !self.blocked_on.is_empty() && self.blocked_on.contains_key(&(db, key.to_vec())) {
-            self.ready.push_back((db, key.to_vec()));
+        if !self.signals.pending() {
+            return None;
         }
+        self.with_signals(|d| d.ready.pop_front())
     }
 
     /// Starts watching `key` in database `db`; returns its current version.
     pub fn watch(&mut self, db: usize, key: &[u8]) -> u64 {
-        let w = self.watches.entry((db, key.to_vec())).or_insert(Watched {
-            watchers: 0,
-            version: 0,
-        });
-        w.watchers += 1;
-        w.version
+        self.with_signals(|d| {
+            let w = d.watches.entry((db, key.to_vec())).or_insert(Watched {
+                watchers: 0,
+                version: 0,
+            });
+            w.watchers += 1;
+            w.version
+        })
     }
 
     /// Stops one watcher of `key`.
     pub fn unwatch(&mut self, db: usize, key: &[u8]) {
-        let id = (db, key.to_vec());
-        if let Some(w) = self.watches.get_mut(&id) {
-            w.watchers -= 1;
-            if w.watchers == 0 {
-                self.watches.remove(&id);
+        self.with_signals(|d| {
+            let id = (db, key.to_vec());
+            if let Some(w) = d.watches.get_mut(&id) {
+                w.watchers -= 1;
+                if w.watchers == 0 {
+                    d.watches.remove(&id);
+                }
             }
-        }
+        })
     }
 
     /// Current version of a watched key (`None` if nobody watches it).
-    pub fn watch_version(&self, db: usize, key: &[u8]) -> Option<u64> {
-        self.watches.get(&(db, key.to_vec())).map(|w| w.version)
+    pub fn watch_version(&mut self, db: usize, key: &[u8]) -> Option<u64> {
+        self.signal_data()
+            .watches
+            .get(&(db, key.to_vec()))
+            .map(|w| w.version)
     }
 
     /// Records that `key` in `db` may have changed: for `WATCH`, and so
     /// clients blocked on it get another chance.
     pub fn touch(&mut self, db: usize, key: &[u8]) {
-        self.mark_ready(db, key);
-        if self.watches.is_empty() {
+        if self.signals.watched.load(Ordering::Relaxed) == 0
+            && self.signals.blocking.load(Ordering::Relaxed) == 0
+        {
             return;
         }
-        if let Some(w) = self.watches.get_mut(&(db, key.to_vec())) {
-            w.version += 1;
-        }
+        self.with_signals(|d| d.touch(db, key));
     }
 
     /// Records that every key of database `db` (or of all databases, with
     /// `None`) may have changed.
     pub fn touch_db(&mut self, db: Option<usize>) {
-        for ((d, _), w) in &mut self.watches {
-            if db.is_none_or(|db| db == *d) {
-                w.version += 1;
+        self.with_signals(|d| {
+            for ((n, _), w) in &mut d.watches {
+                if db.is_none_or(|db| db == *n) {
+                    w.version += 1;
+                }
             }
-        }
-        let blocked: Vec<_> = self
-            .blocked_on
-            .keys()
-            .filter(|(d, _)| db.is_none_or(|db| db == *d))
-            .cloned()
-            .collect();
-        self.ready.extend(blocked);
+            let blocked: Vec<_> = d
+                .blocked_on
+                .keys()
+                .filter(|(n, _)| db.is_none_or(|db| db == *n))
+                .cloned()
+                .collect();
+            d.ready.extend(blocked);
+        })
     }
 
     pub fn databases(&self) -> usize {
@@ -695,10 +1201,22 @@ impl Keyspace {
     }
 }
 
+/// The keyspace behind its lock: held exclusively by commands that need the
+/// whole keyspace, or shared by commands that only touch some keys (each
+/// then locks the stripes of its keys; see [`Store::lock_stripes`]).
+struct World {
+    lock: RwLock<()>,
+    ks: std::cell::UnsafeCell<Keyspace>,
+}
+
+// SAFETY: `ks` is only reached through the guards below, which hold `lock`.
+unsafe impl Sync for World {}
+unsafe impl Send for World {}
+
 /// Shared handle to the keyspace and its persistence state.
 #[derive(Clone)]
 pub struct Db {
-    inner: Arc<Mutex<Keyspace>>,
+    inner: Arc<World>,
     persistence: Arc<Persistence>,
     hub: Arc<Hub>,
     /// The Lua engine, created on first use.
@@ -729,7 +1247,10 @@ impl Db {
             .slowlog_max_len
             .store(config.slowlog_max_len, std::sync::atomic::Ordering::Relaxed);
         Db {
-            inner: Arc::new(Mutex::new(Keyspace::new(config.databases))),
+            inner: Arc::new(World {
+                lock: RwLock::new(()),
+                ks: std::cell::UnsafeCell::new(Keyspace::new(config.databases)),
+            }),
             persistence: Arc::new(Persistence::new(config)),
             hub: Arc::default(),
             scripting: Arc::default(),
@@ -760,143 +1281,91 @@ impl Db {
         &self.persistence
     }
 
-    /// The keyspace if no one holds it, for background work that can wait
-    /// for its next turn. Blocking would tie up a runtime thread for as long
-    /// as a slow script runs.
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, Keyspace>> {
-        match self.inner.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+    /// The whole keyspace, for background work that can wait for its next
+    /// turn: `None` while a script runs (waiting would tie up a runtime
+    /// thread for as long as a slow script runs). Otherwise it waits: under
+    /// load, commands holding the keyspace shared almost always hold it, so
+    /// only trying would starve the work. Holders are short and waiting
+    /// writers keep new shared holders out.
+    pub fn try_lock(&self) -> Option<KsGuard<'_>> {
+        let guard = match self.inner.lock.try_write() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if self.script_control.running() => {
+                return None;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.inner.lock.write().unwrap_or_else(|p| p.into_inner())
+            }
+        };
+        Some(KsGuard {
+            _guard: guard,
+            // SAFETY: the write lock is held for as long as the guard lives.
+            ks: unsafe { &mut *self.inner.ks.get() },
+        })
     }
 
-    fn lock_raw(&self) -> MutexGuard<'_, Keyspace> {
+    /// The whole keyspace, waiting for it if need be.
+    pub fn lock(&self) -> KsGuard<'_> {
         // Commands don't leave the map half-updated if they panic, so a
         // poisoned lock is still safe to keep using.
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// The keyspace, waiting for it if need be. Inside a [`Batch`] on this
-    /// thread, the first call takes the lock and later calls reuse it.
-    pub fn lock(&self) -> KsGuard<'_> {
-        let me = Arc::as_ptr(&self.inner);
-        let lent = HELD.with_borrow_mut(|held| {
-            let held = held.as_mut().filter(|h| h.owner == me && !h.lent)?;
-            let guard = match &mut held.guard {
-                Some(guard) => guard,
-                none => none.insert(unbound(self.lock_raw())),
-            };
-            held.lent = true;
-            Some(&mut **guard as *mut Keyspace)
-        });
-        match lent {
-            // SAFETY: the guard stays in the slot while lent (`lent` stops
-            // a second loan and `Batch::release` from dropping it), so
-            // this is the only reference to the locked keyspace.
-            Some(ks) => KsGuard::Lent(unsafe { &mut *ks }),
-            None => KsGuard::Own(self.lock_raw()),
+        let guard = self.inner.lock.write().unwrap_or_else(|p| p.into_inner());
+        KsGuard {
+            _guard: guard,
+            // SAFETY: the write lock is held for as long as the guard lives.
+            ks: unsafe { &mut *self.inner.ks.get() },
         }
     }
 
-    /// Lets this thread keep the keyspace lock from one command to the
-    /// next, so a pipelined batch takes it once instead of once per
-    /// command. The lock is taken on first use and given up when the batch
-    /// ends or on [`Batch::release`]. Never hold one across an `.await`.
-    pub fn batch(&self) -> Batch<'_> {
-        HELD.with_borrow_mut(|held| {
-            debug_assert!(held.is_none(), "batches don't nest");
-            *held = Some(Held {
-                owner: Arc::as_ptr(&self.inner),
-                guard: None,
-                lent: false,
-            });
-        });
-        Batch { _db: self }
+    /// The keyspace held shared, for a command that only touches some keys:
+    /// others like it run at the same time, each in the stripes it locks.
+    pub fn shared(&self) -> Shared<'_> {
+        Shared {
+            _guard: self.inner.lock.read().unwrap_or_else(|p| p.into_inner()),
+            ks: self.inner.ks.get(),
+        }
     }
 }
 
-/// Lets a guard live in the [`HELD`] slot.
-fn unbound(guard: MutexGuard<'_, Keyspace>) -> MutexGuard<'static, Keyspace> {
-    // SAFETY: the slot is only filled inside a `Batch`, which borrows the
-    // `Db` and empties the slot when it ends, so the mutex outlives it.
-    unsafe { std::mem::transmute(guard) }
-}
-
-/// The keyspace lock a [`Batch`] holds on this thread.
-struct Held {
-    owner: *const Mutex<Keyspace>,
-    guard: Option<MutexGuard<'static, Keyspace>>,
-    /// A [`KsGuard::Lent`] is out.
-    lent: bool,
-}
-
-thread_local! {
-    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
-}
-
-/// See [`Db::batch`].
-pub struct Batch<'a> {
-    _db: &'a Db,
-}
-
-impl Batch<'_> {
-    /// Gives up the lock (if taken) so other connections get a turn; the
-    /// next [`Db::lock`] takes it again.
-    pub fn release(&self) {
-        let guard = HELD.with_borrow_mut(|held| {
-            let held = held.as_mut()?;
-            assert!(!held.lent, "keyspace released while in use");
-            held.guard.take()
-        });
-        drop(guard);
-    }
-}
-
-impl Drop for Batch<'_> {
-    fn drop(&mut self) {
-        let held = HELD.with_borrow_mut(Option::take);
-        drop(held);
-    }
-}
-
-/// The locked keyspace: a lock of its own, or the one a [`Batch`] holds.
-pub enum KsGuard<'a> {
-    Own(MutexGuard<'a, Keyspace>),
-    Lent(&'a mut Keyspace),
+/// The keyspace held exclusively (see [`Db::lock`]).
+pub struct KsGuard<'a> {
+    _guard: RwLockWriteGuard<'a, ()>,
+    ks: &'a mut Keyspace,
 }
 
 impl std::ops::Deref for KsGuard<'_> {
     type Target = Keyspace;
     fn deref(&self) -> &Keyspace {
-        match self {
-            KsGuard::Own(g) => g,
-            KsGuard::Lent(ks) => ks,
-        }
+        self.ks
     }
 }
 
 impl std::ops::DerefMut for KsGuard<'_> {
     fn deref_mut(&mut self) -> &mut Keyspace {
-        match self {
-            KsGuard::Own(g) => g,
-            KsGuard::Lent(ks) => ks,
-        }
+        self.ks
     }
 }
 
-impl Drop for KsGuard<'_> {
-    fn drop(&mut self) {
-        if let KsGuard::Lent(_) = self {
-            // `try_with`: the thread may be tearing down its locals.
-            let _ = HELD.try_with(|held| {
-                if let Some(h) = held.borrow_mut().as_mut() {
-                    h.lent = false;
-                }
-            });
-        }
+/// The keyspace held shared (see [`Db::shared`]). It gives out only what
+/// is safe to use alongside other shared holders: a database's stripes,
+/// locked one by one, and the signals.
+pub struct Shared<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+    ks: *const Keyspace,
+}
+
+impl Shared<'_> {
+    /// Database `index`, if it exists.
+    pub fn store(&self, index: usize) -> Option<&Store> {
+        // SAFETY: the read lock keeps exclusive holders out, so the
+        // database list doesn't change; a `&Store` is only used here to
+        // lock stripes (see `Stripe`).
+        unsafe { (&(*self.ks).dbs).get(index) }
+    }
+
+    pub fn signals(&self) -> &Signals {
+        // SAFETY: as above; `Signals` has its own lock.
+        unsafe { &(*self.ks).signals }
     }
 }
 
@@ -949,32 +1418,61 @@ mod tests {
         assert_eq!(st.expiring_count(), 0);
     }
 
-    /// Inside a batch the lock is taken once and lent to each `lock()`;
-    /// other threads get it when the batch releases it or ends.
+    /// Shared holders run side by side, each in the stripes it locks; an
+    /// exclusive holder waits for them and keeps them out.
     #[test]
-    fn batch_keeps_the_lock_between_commands() {
+    fn shared_and_exclusive() {
         let db = Db::new();
-        let other = Db::new();
-        let batch = db.batch();
-        db.lock().evicted = 1;
-        assert_eq!(db.lock().evicted, 1);
-        // A different Db is unaffected by this batch.
-        assert!(other.try_lock().is_some());
-        // Held between the two `lock()` calls, not just during them.
-        let probe = db.clone();
-        let held = std::thread::spawn(move || probe.try_lock().is_none());
-        assert!(held.join().unwrap());
-        batch.release();
-        let probe = db.clone();
-        let free = std::thread::spawn(move || probe.try_lock().is_some());
-        assert!(free.join().unwrap());
-        // Taken again on next use, given up when the batch ends.
-        db.lock().evicted += 1;
-        drop(batch);
-        let probe = db.clone();
-        let after = std::thread::spawn(move || probe.lock().evicted);
-        assert_eq!(after.join().unwrap(), 2);
-        // Without a batch, each lock() is its own.
-        assert_eq!(db.lock().evicted, 2);
+        let a = b"alpha".to_vec();
+        let b = (0..1000u32)
+            .map(|i| format!("k{i}").into_bytes())
+            .find(|k| stripe_of(k) != stripe_of(&a))
+            .unwrap();
+        {
+            let sh = db.shared();
+            let mut va = sh.store(0).unwrap().lock_stripes(1 << stripe_of(&a));
+            // Another stripe can be locked while this one is held.
+            let probe = db.clone();
+            let kb = b.clone();
+            let other = std::thread::spawn(move || {
+                let sh = probe.shared();
+                let mut vb = sh.store(0).unwrap().lock_stripes(1 << stripe_of(&kb));
+                vb.set(kb, Entry::new(Value::Str(b"2".to_vec())));
+            });
+            other.join().unwrap();
+            va.set(a.clone(), Entry::new(Value::Str(b"1".to_vec())));
+            assert!(db.inner.lock.try_write().is_err());
+        }
+        let mut ks = db.lock();
+        assert_eq!(ks.db(0).len(), 2);
+        assert!(ks.db(0).get(&a).is_some() && ks.db(0).get(&b).is_some());
+    }
+
+    /// A SCAN over the striped store returns every key once per full pass.
+    #[test]
+    fn scan_crosses_stripes() {
+        let mut st = Store::default();
+        for i in 0..5000u32 {
+            st.set(format!("key:{i}").into_bytes(), Entry::new(s("v")));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = 0;
+        loop {
+            let (keys, next) = st.scan(cursor, 10);
+            seen.extend(keys);
+            if next == 0 {
+                break;
+            }
+            assert!(next > cursor);
+            cursor = next;
+        }
+        assert_eq!(seen.len(), 5000);
+        // Small databases come back in one call.
+        let mut small = Store::default();
+        for i in 0..7u32 {
+            small.set(vec![i as u8], Entry::new(s("v")));
+        }
+        let (keys, next) = small.scan(0, 10);
+        assert_eq!((keys.len(), next), (7, 0));
     }
 }

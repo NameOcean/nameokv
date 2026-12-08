@@ -3,7 +3,7 @@
 use nameokv_protocol::Frame;
 
 use super::{Args, fmt_f64, lookup, not_integer, parse_i64, syntax_error};
-use crate::db::{Store, Value};
+use crate::db::{Keys, Value};
 use crate::glob::glob_match;
 
 struct Options<'a> {
@@ -64,9 +64,9 @@ fn matches(pattern: Option<&[u8]>, item: &[u8]) -> bool {
     pattern.is_none_or(|p| glob_match(p, item))
 }
 
-pub(super) fn scan(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn scan(s: &mut dyn Keys, a: &Args) -> Frame {
     let o = tri!(options(a, 1, b"SCAN"));
-    let (keys, next) = s.scan(o.cursor, o.count);
+    let (keys, next) = s.store().scan(o.cursor, o.count);
     let items = keys
         .into_iter()
         .filter(|k| matches(o.pattern, k))
@@ -80,7 +80,7 @@ pub(super) fn scan(s: &mut Store, a: &Args) -> Frame {
     reply(next, items)
 }
 
-pub(super) fn hscan(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn hscan(s: &mut dyn Keys, a: &Args) -> Frame {
     let o = tri!(options(a, 2, b"HSCAN"));
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return reply(0, vec![]);
@@ -96,7 +96,7 @@ pub(super) fn hscan(s: &mut Store, a: &Args) -> Frame {
     reply(next, items)
 }
 
-pub(super) fn sscan(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn sscan(s: &mut dyn Keys, a: &Args) -> Frame {
     let o = tri!(options(a, 2, b"SSCAN"));
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return reply(0, vec![]);
@@ -110,7 +110,7 @@ pub(super) fn sscan(s: &mut Store, a: &Args) -> Frame {
     reply(next, items)
 }
 
-pub(super) fn zscan(s: &mut Store, a: &Args) -> Frame {
+pub(super) fn zscan(s: &mut dyn Keys, a: &Args) -> Frame {
     let o = tri!(options(a, 2, b"ZSCAN"));
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return reply(0, vec![]);
@@ -124,6 +124,6 @@ pub(super) fn zscan(s: &mut Store, a: &Args) -> Frame {
     reply(next, items)
 }
 
-pub(super) fn randomkey(s: &mut Store) -> Frame {
-    s.random_key().map_or(Frame::Null, Frame::Bulk)
+pub(super) fn randomkey(s: &mut dyn Keys) -> Frame {
+    s.store().random_key().map_or(Frame::Null, Frame::Bulk)
 }

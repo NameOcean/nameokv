@@ -187,6 +187,13 @@ fn docs_frame(m: &Meta) -> Frame {
 
 /// The key arguments of a full command line `a` (name first).
 fn keys_of(m: &Meta, a: &Args) -> Vec<usize> {
+    let mut out = Vec::new();
+    for_each_key(m, a, |i| out.push(i));
+    out
+}
+
+/// Calls `f` with the position of each key argument of a call to `m`.
+fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
     let n = a.len() as i64;
     // Commands whose keys are counted by a numkeys argument.
     let numkeys_at = match m.name {
@@ -203,21 +210,39 @@ fn keys_of(m: &Meta, a: &Args) -> Vec<usize> {
             .and_then(|c| std::str::from_utf8(c).ok()?.parse::<usize>().ok())
             .unwrap_or(0);
         let first = at + 1;
-        let dest = m.name.ends_with("store").then_some(1);
-        return dest
-            .into_iter()
-            .chain(first..(first + count).min(a.len()))
-            .collect();
+        if m.name.ends_with("store") {
+            f(1);
+        }
+        (first..(first + count).min(a.len())).for_each(f);
+        return;
     }
     let (first, last, step) = m.keys;
     if first <= 0 || step <= 0 {
-        return Vec::new();
+        return;
     }
     let last = if last < 0 { n + last } else { last.min(n - 1) };
     (first..=last)
         .step_by(step as usize)
-        .map(|i| i as usize)
-        .collect()
+        .for_each(|i| f(i as usize));
+}
+
+/// The stripes (see [`crate::db::Store::lock_stripes`]) holding the keys
+/// of a call, or `None` if the call isn't a known command with the right
+/// number of arguments (it then takes the slow path, which reports that).
+pub(super) fn stripe_mask(name: &[u8], a: &Args) -> Option<u64> {
+    let m = find(name)?;
+    // Container commands (OBJECT, ...) keep their key positions per
+    // subcommand; they are rare, so they take the slow path.
+    if !m.subs.is_empty() || !arity_ok(m, a.len()) {
+        return None;
+    }
+    let mut mask = 0u64;
+    let mut ok = true;
+    for_each_key(m, a, |i| match a.get(i) {
+        Some(k) => mask |= 1 << crate::db::stripe_of(k),
+        None => ok = false,
+    });
+    ok.then_some(mask)
 }
 
 fn arity_ok(m: &Meta, n: usize) -> bool {

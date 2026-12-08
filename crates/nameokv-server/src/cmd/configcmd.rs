@@ -322,9 +322,7 @@ fn resetstat(db: &Db, ks: &mut Keyspace) -> Frame {
     db.stats().reset();
     for i in 0..ks.dbs_len() {
         let s = ks.db(i);
-        s.hits = 0;
-        s.misses = 0;
-        s.expired = 0;
+        s.reset_stats();
     }
     ks.evicted = 0;
     Frame::ok()

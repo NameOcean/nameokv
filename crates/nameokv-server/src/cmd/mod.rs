@@ -40,7 +40,7 @@ use std::sync::atomic::Ordering;
 
 use nameokv_protocol::Frame;
 
-use crate::db::{Db, Entry, Keyspace, Store, Value};
+use crate::db::{Db, Entry, Keys, Keyspace, Value};
 use crate::pubsub::Client;
 
 /// What the connection should do after a command.
@@ -251,6 +251,9 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
             "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
         ));
     }
+    if let Some(reply) = run_shared(&name, a, db, client) {
+        return Outcome::Reply(reply);
+    }
     let mut ks = db.lock();
     let start = std::time::Instant::now();
     let outcome = if blocking::BLOCKING.contains(&name.as_slice()) {
@@ -437,6 +440,121 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
     reply
 }
 
+/// Commands of [`dispatch`] that can't run with the keyspace held shared:
+/// they need the whole database, or more than its keys.
+const NEEDS_WHOLE_DB: &[&[u8]] = &[
+    b"DBSIZE",
+    b"FLUSHDB",
+    b"KEYS",
+    b"SCAN",
+    b"RANDOMKEY",
+    b"WAIT",
+    b"WAITAOF",
+    b"COMMAND",
+];
+
+/// Whether `name` runs in [`dispatch`] (not among the keyspace-wide
+/// commands [`run_locked`] handles itself) on the keys named in its
+/// arguments only.
+fn runs_shared(name: &[u8]) -> bool {
+    !NEEDS_WHOLE_DB.contains(&name)
+        && !KEYSPACE_WIDE.contains(&name)
+        && !blocking::BLOCKING.contains(&name)
+}
+
+/// Commands [`run_locked`] handles itself, before [`dispatch`].
+const KEYSPACE_WIDE: &[&[u8]] = &[
+    b"PUBLISH",
+    b"PUBSUB",
+    b"CLIENT",
+    b"AUTH",
+    b"HELLO",
+    b"SELECT",
+    b"MOVE",
+    b"SWAPDB",
+    b"FLUSHALL",
+    b"INFO",
+    b"SLOWLOG",
+    b"CONFIG",
+    b"MEMORY",
+    b"EVAL",
+    b"EVALSHA",
+    b"EVAL_RO",
+    b"EVALSHA_RO",
+    b"SCRIPT",
+    b"SAVE",
+    b"BGSAVE",
+    b"SHUTDOWN",
+    b"BGREWRITEAOF",
+    b"BLPOP",
+    b"BRPOP",
+    b"BZPOPMIN",
+    b"BZPOPMAX",
+    b"BLMOVE",
+    b"BRPOPLPUSH",
+    b"BLMPOP",
+    b"BZMPOP",
+    b"LMPOP",
+    b"ZMPOP",
+];
+
+/// Runs a command with the keyspace held shared, locking only the stripes
+/// of its keys, so commands on other keys run at the same time. `None` if
+/// the command needs the keyspace exclusively ([`run_locked`]).
+fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
+    if !runs_shared(name) {
+        return None;
+    }
+    let mask = introspect::stripe_mask(name, a)?;
+    let p = db.persistence();
+    let current = client.db;
+    let shared = db.shared();
+    let store = shared.store(current)?;
+    let start = std::time::Instant::now();
+    let mut keys = store.lock_stripes(mask);
+    let reply = dispatch(name, a, &mut keys, p);
+    if is_write(name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
+        p.record_write();
+        let signals = shared.signals();
+        written_keys(name, a, |k| signals.touch(current, k));
+        if let Some(aof) = p.aof() {
+            if let Some(entry) = aof_entry(name, a, &reply) {
+                // Still holding the key's stripe: writes to one key are
+                // logged in the order they ran (other keys' order doesn't
+                // change what replay builds).
+                aof.feed(current, &entry);
+            }
+        }
+    }
+    drop(keys);
+    let pending = shared.signals().pending();
+    drop(shared);
+    if pending {
+        blocking::serve_ready(&mut db.lock(), db);
+    }
+    crate::stats::note_ran(start);
+    Some(reply)
+}
+
+/// Calls `f` with each key a successful write in the current database may
+/// have changed (for the commands [`run_shared`] runs).
+fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
+    match name {
+        b"MSET" | b"MSETNX" => a[1..].iter().step_by(2).for_each(|k| f(k)),
+        b"DEL" | b"UNLINK" => a[1..].iter().for_each(|k| f(k)),
+        b"RENAME" | b"RENAMENX" | b"SMOVE" | b"LMOVE" | b"RPOPLPUSH" => {
+            f(&a[1]);
+            f(&a[2]);
+        }
+        b"COPY" => f(&a[2]),
+        _ => {
+            if let Some(key) = a.get(1) {
+                f(key);
+            }
+        }
+    }
+}
+
 /// Write commands that, called this way, only read: `HGETEX` without an
 /// expiry option and `BITFIELD` with only `GET`s. They aren't counted,
 /// logged or seen by `WATCH` as writes.
@@ -472,18 +590,7 @@ fn touch_written_keys(ks: &mut Keyspace, db: usize, name: &[u8], a: &Args) {
                 ks.touch(n, &a[1]);
             }
         }
-        b"MSET" | b"MSETNX" => a[1..].iter().step_by(2).for_each(|k| ks.touch(db, k)),
-        b"DEL" | b"UNLINK" => a[1..].iter().for_each(|k| ks.touch(db, k)),
-        b"RENAME" | b"RENAMENX" | b"SMOVE" | b"LMOVE" | b"RPOPLPUSH" => {
-            ks.touch(db, &a[1]);
-            ks.touch(db, &a[2]);
-        }
-        b"COPY" => ks.touch(db, &a[2]),
-        _ => {
-            if let Some(key) = a.get(1) {
-                ks.touch(db, key);
-            }
-        }
+        _ => written_keys(name, a, |k| ks.touch(db, k)),
     }
 }
 
@@ -491,7 +598,7 @@ fn touch_written_keys(ks: &mut Keyspace, db: usize, name: &[u8], a: &Args) {
 fn dispatch(
     name: &[u8],
     a: &Args,
-    s: &mut Store,
+    s: &mut dyn Keys,
     p: &std::sync::Arc<crate::persist::Persistence>,
 ) -> Frame {
     use zset::{By, SetOp};
@@ -502,8 +609,8 @@ fn dispatch(
         b"ECHO" => arity(a, 2, 2, |a| Frame::bulk(a[1].clone())),
         b"COMMAND" => introspect::command(a),
         b"TIME" => arity(a, 1, 1, |_| introspect::time()),
-        b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.len() as i64)),
-        b"FLUSHDB" => arity(a, 1, 2, |_| { s.clear(); Frame::ok() }),
+        b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.store().len() as i64)),
+        b"FLUSHDB" => arity(a, 1, 2, |_| { s.store().clear(); Frame::ok() }),
         b"LASTSAVE" => arity(a, 1, 1, |_| persistence::lastsave(p)),
 
         // strings
@@ -938,7 +1045,11 @@ type Pick<T> = fn(&mut Value) -> Option<&mut T>;
 
 /// The value at `key` as type `T`: `Ok(None)` if missing, `WRONGTYPE` if it
 /// holds another type.
-fn lookup<'a, T>(s: &'a mut Store, key: &[u8], pick: Pick<T>) -> Result<Option<&'a mut T>, Frame> {
+fn lookup<'a, T>(
+    s: &'a mut dyn Keys,
+    key: &[u8],
+    pick: Pick<T>,
+) -> Result<Option<&'a mut T>, Frame> {
     match s.get(key) {
         None => Ok(None),
         Some(entry) => pick(&mut entry.value).map(Some).ok_or_else(wrong_type),
@@ -949,7 +1060,7 @@ fn lookup<'a, T>(s: &'a mut Store, key: &[u8], pick: Pick<T>) -> Result<Option<&
 /// Callers must validate their arguments first so a failed command never
 /// leaves an empty collection behind.
 fn lookup_or_create<'a, T>(
-    s: &'a mut Store,
+    s: &'a mut dyn Keys,
     key: &[u8],
     pick: Pick<T>,
     make: fn() -> Value,
