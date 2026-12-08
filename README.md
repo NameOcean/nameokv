@@ -193,6 +193,10 @@ HyperLogLog values use the reference server's string format (sparse and dense en
 
 Pipelining and inline commands are supported. A connection keeps the keyspace lock across its pipelined commands (giving it up every 128 commands so others get a turn), so pipelined load from many clients costs one lock handoff per batch rather than per command. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 
+## Compatibility testing
+
+Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend) end to end. BullMQ and Sidekiq suites run too but can't pass yet (see the roadmap). The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
+
 ## Roadmap
 
 - [x] RESP2 parser/encoder, TCP server, string commands, TTLs
@@ -200,12 +204,14 @@ Pipelining and inline commands are supported. A connection keeps the keyspace lo
 - [x] `SCAN` family
 - [x] Blocking commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BZPOPMIN`, ...)
 - [x] Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT`)
-- [ ] `ZRANGEBYLEX` and the other remaining common commands
-- [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
+- [x] `ZRANGEBYLEX` and the other remaining common commands
+- [x] O(log n) sorted-set rank (counted B+tree), incremental rehashing
+- [x] Client compatibility suites, fuzzing, soak test
 - [x] Pub/Sub
 - [x] RDB snapshots (Redis/Valkey compatible)
 - [x] AOF persistence (Redis/Valkey 7+ multi-part format)
-- [ ] RESP3
+- [ ] RESP3 (required by Sidekiq 7+; node-redis 6 needs `RESP: 2` without it)
+- [ ] Streams (required by BullMQ)
 - [ ] Thread-per-core sharded keyspace
 - [ ] Replication
 
@@ -215,6 +221,9 @@ Pipelining and inline commands are supported. A connection keeps the keyspace lo
 crates/
   nameokv-protocol/   RESP parser and encoder (no dependencies)
   nameokv-server/     the server binary and command implementations
+compat/               client library and job queue suites (compat/run.sh)
+fuzz/                 cargo-fuzz targets and seed files
+scripts/              soak test, command table generator
 ```
 
 ## License

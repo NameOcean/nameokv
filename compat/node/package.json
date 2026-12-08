@@ -1,0 +1,11 @@
+{
+  "name": "nameokv-compat-node",
+  "private": true,
+  "type": "module",
+  "description": "Node.js client suites for NameoKV (run through compat/run.sh)",
+  "dependencies": {
+    "bullmq": "6.7.13",
+    "ioredis": "6.1.1",
+    "redis": "6.4.0"
+  }
+}

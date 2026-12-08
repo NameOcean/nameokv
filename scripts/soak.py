@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Soak test: a mixed workload against one NameoKV process for hours,
+checking that memory stops growing.
+
+    python scripts/soak.py --hours 24 [--bin target/release/nameokv-server]
+
+The workload touches every data type, expiries, MULTI/WATCH, Lua, pub/sub,
+blocking pops, SCAN, short-lived connections, AOF with rewrites and
+BGSAVE, over a fixed range of keys, so the data set has a steady size once
+warm. After a warm-up (the first 20% of the run) the test fails if the
+process's RSS or its own `used_memory` count grows by more than
+--max-growth percent between the first and the last quarter of the
+measured window, if the key count drifts, or if the server stops. Needs
+redis-py (compat/python/requirements.txt).
+"""
+
+import argparse
+import os
+import random
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import redis
+
+KEYS = 20000
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def rss_kb(pid):
+    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+    return int(out.stdout.strip() or 0)
+
+
+def worker(port, stop, errors, seed):
+    rnd = random.Random(seed)
+    r = redis.Redis(port=port, protocol=2)
+    script = r.register_script(
+        "local v = redis.call('incr', KEYS[1]) redis.call('expire', KEYS[1], 30) return v"
+    )
+    ops = 0
+    while not stop.is_set():
+        try:
+            k = rnd.randrange(KEYS)
+            op = rnd.randrange(16)
+            if op == 0:
+                r.set(f"str:{k}", os.urandom(rnd.randrange(1, 512)), ex=rnd.randrange(1, 120))
+            elif op == 1:
+                r.get(f"str:{k}")
+            elif op == 2:
+                p = r.pipeline(transaction=False)
+                p.hset(f"hash:{k % 2000}", f"f{rnd.randrange(300)}", rnd.random())
+                p.hdel(f"hash:{k % 2000}", f"f{rnd.randrange(300)}")
+                p.execute()
+            elif op == 3:
+                key = f"list:{k % 500}"
+                r.rpush(key, *[str(i) for i in range(rnd.randrange(1, 20))])
+                r.ltrim(key, -200, -1)
+            elif op == 4:
+                r.lpop(f"list:{k % 500}", 5)
+            elif op == 5:
+                r.sadd(f"set:{k % 1000}", *[rnd.randrange(5000) for _ in range(5)])
+                r.srem(f"set:{k % 1000}", *[rnd.randrange(5000) for _ in range(5)])
+            elif op == 6:
+                key = f"zset:{k % 300}"
+                r.zadd(key, {f"m{rnd.randrange(2000)}": rnd.random() for _ in range(5)})
+                r.zremrangebyrank(key, 0, -1001)
+                r.zrange(key, 0, 10, withscores=True)
+            elif op == 7:
+                r.zrangebyscore(f"zset:{k % 300}", 0.2, 0.4, start=0, num=20)
+            elif op == 8:
+                script(keys=[f"lua:{k % 1000}"])
+            elif op == 9:
+                with r.pipeline() as p:
+                    key = f"ctr:{k % 100}"
+                    try:
+                        p.watch(key)
+                        v = int(p.get(key) or 0)
+                        p.multi()
+                        p.set(key, v + 1, ex=300)
+                        p.execute()
+                    except redis.WatchError:
+                        pass
+            elif op == 10:
+                r.publish(f"chan:{k % 10}", os.urandom(64))
+            elif op == 11:
+                r.pfadd(f"hll:{k % 50}", *[rnd.randrange(10**6) for _ in range(10)])
+                r.expire(f"hll:{k % 50}", 600)
+            elif op == 12:
+                r.scan(cursor=rnd.randrange(1 << 20) << 40, count=50)
+            elif op == 13:
+                r.setbit(f"bits:{k % 100}", rnd.randrange(100000), 1)
+                r.expire(f"bits:{k % 100}", 600)
+            elif op == 14:
+                c = redis.Redis(port=port, protocol=2)
+                c.client_setname(f"short-{k}")
+                c.ping()
+                c.close()
+            else:
+                r.blpop([f"bq:{k % 20}"], timeout=0.01)
+                r.lpush(f"bq:{rnd.randrange(20)}", "x")
+                r.ltrim(f"bq:{rnd.randrange(20)}", 0, 50)
+            ops += 1
+        except redis.ConnectionError as e:
+            errors.append(f"connection error: {e}")
+            return
+        except redis.ResponseError as e:
+            errors.append(f"unexpected error reply: {e}")
+            return
+    errors.append(("ops", ops))
+
+
+def subscriber(port, stop):
+    r = redis.Redis(port=port, protocol=2)
+    p = r.pubsub()
+    p.psubscribe("chan:*")
+    while not stop.is_set():
+        p.get_message(timeout=0.2)
+    p.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--hours", type=float, default=0.25)
+    ap.add_argument("--bin", default="target/release/nameokv-server")
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--sample", type=float, default=0, help="seconds between samples")
+    ap.add_argument("--max-growth", type=float, default=10.0, help="percent")
+    args = ap.parse_args()
+    duration = args.hours * 3600
+    sample = args.sample or max(5.0, duration / 400)
+
+    port = free_port()
+    data = tempfile.mkdtemp(prefix="nameokv-soak-")
+    server = subprocess.Popen(
+        [args.bin, "--port", str(port), "--dir", data, "--save", "",
+         "--appendonly", "yes", "--auto-aof-rewrite-percentage", "100",
+         "--auto-aof-rewrite-min-size", "16mb"],
+        stdout=open(os.path.join(data, "server.log"), "w"), stderr=subprocess.STDOUT,
+    )
+    r = redis.Redis(port=port, protocol=2)
+    for _ in range(100):
+        try:
+            r.ping()
+            break
+        except redis.ConnectionError:
+            time.sleep(0.05)
+
+    stop = threading.Event()
+    errors = []
+    threads = [threading.Thread(target=worker, args=(port, stop, errors, i)) for i in range(args.workers)]
+    threads.append(threading.Thread(target=subscriber, args=(port, stop)))
+    for t in threads:
+        t.start()
+
+    samples = []  # (elapsed, rss_kb, used_memory, dbsize)
+    start = time.time()
+    last_save = start
+    failed = None
+    print(f"soak: {args.hours} h, port {port}, data in {data}", flush=True)
+    while time.time() - start < duration:
+        time.sleep(sample)
+        if server.poll() is not None:
+            failed = f"server exited with {server.returncode}"
+            break
+        if any(isinstance(e, str) for e in errors):
+            failed = next(e for e in errors if isinstance(e, str))
+            break
+        info = r.info("memory")
+        s = (time.time() - start, rss_kb(server.pid), info["used_memory"], r.dbsize())
+        samples.append(s)
+        print(f"{s[0]:8.0f}s rss={s[1] / 1024:7.1f}MB used={s[2] / 2**20:7.1f}MB keys={s[3]}", flush=True)
+        if time.time() - last_save > 600:
+            r.bgsave()
+            last_save = time.time()
+
+    stop.set()
+    for t in threads:
+        t.join(timeout=10)
+    ops = sum(e[1] for e in errors if isinstance(e, tuple))
+    server.terminate()
+    server.wait(timeout=30)
+
+    if not failed:
+        measured = [s for s in samples if s[0] >= duration * 0.2]
+        if len(measured) < 8:
+            failed = "too few samples; run longer"
+        else:
+            q = len(measured) // 4
+            first, last = measured[:q], measured[-q:]
+            for i, name in ((1, "rss"), (2, "used_memory"), (3, "keys")):
+                a = max(s[i] for s in first)
+                b = max(s[i] for s in last)
+                growth = (b - a) * 100.0 / max(a, 1)
+                print(f"{name}: {a} -> {b} ({growth:+.1f}%)")
+                if growth > args.max_growth:
+                    failed = f"{name} grew {growth:.1f}% after warm-up"
+    print(f"{ops} operations in {time.time() - start:.0f}s")
+    if failed:
+        print(f"soak FAILED: {failed}")
+        sys.exit(1)
+    print("soak passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,16 @@
 //! LZF decompression, used for compressed strings in RDB files.
 
+/// The most output one input byte can produce: a long back reference is 3
+/// bytes and copies at most 7 + 255 + 2 = 264 bytes.
+const MAX_RATIO: usize = 88;
+
 /// Decompresses `input` into exactly `out_len` bytes.
 pub fn decompress(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
+    // The length comes from the file: refuse one the input can't produce
+    // before reserving memory for it.
+    if out_len > input.len().saturating_mul(MAX_RATIO) {
+        return None;
+    }
     let mut out = Vec::with_capacity(out_len);
     let mut ip = 0;
     while ip < input.len() {
@@ -57,5 +66,16 @@ mod tests {
         assert!(decompress(&[5, b'a'], 6).is_none());
         assert!(decompress(&[0x60, 0], 5).is_none());
         assert!(decompress(&[2, b'a', b'b', b'c'], 2).is_none());
+    }
+
+    #[test]
+    fn refuses_impossible_lengths_without_allocating() {
+        // Found by fuzzing: a declared length of exabytes used to be
+        // reserved up front.
+        assert!(decompress(&[0, b'a'], usize::MAX).is_none());
+        assert!(decompress(&[0, b'a', 0xE0, 255, 0], 4 * 88).is_none());
+        // The densest real input still decodes: 'a' + one 264-byte copy.
+        let want = vec![b'a'; 265];
+        assert_eq!(decompress(&[0, b'a', 0xE0, 255, 0], 265).unwrap(), want);
     }
 }

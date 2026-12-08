@@ -1,0 +1,3 @@
+redis==8.2.0
+pytest==9.2.0
+celery[redis]==5.7.0

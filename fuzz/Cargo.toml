@@ -1,0 +1,37 @@
+[package]
+name = "nameokv-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nameokv-protocol = { path = "../crates/nameokv-protocol" }
+nameokv-server = { path = "../crates/nameokv-server" }
+
+# Not part of the main workspace: it needs a nightly toolchain.
+[workspace]
+
+[[bin]]
+name = "resp"
+path = "fuzz_targets/resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdb"
+path = "fuzz_targets/rdb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aof"
+path = "fuzz_targets/aof.rs"
+test = false
+doc = false
+bench = false
