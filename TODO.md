@@ -164,16 +164,172 @@ the reference server.
       machine (2.5-6.4 ms, reference 3.5-10.6 ms; p99 equal), so the docs
       now quote p99.
 
+## Next: comparative benchmark (planned 2026-12-08, not started)
+
+Goal: NameoKV, Redis, Valkey and Dragonfly on one of our machines, under the
+same conditions, with the numbers and the scripts published in
+`docs/benchmarks.md`. The local laptop numbers there (client and server
+sharing a busy machine) are only a first look.
+
+**Machine.** Candidate: hizir (AMD Ryzen AI Max+ 395, 16 cores / 32
+threads, KVM host, not production; see the KB runbook
+`runbooks/macos-vm-hizir.md`). Stop its VMs (the macOS VM) during runs.
+Avoid the Proxmox hosts: proxmox2 runs ~57 CTs, so neighbours make the
+numbers noisy. Confirm the machine with the user before installing
+anything. Better still: two machines on one switch (client and server
+apart), if one is free.
+
+**How it gets installed.** Our rule: SSH is for inspection only, no manual
+changes on servers. So the setup is a script in the repo
+(`bench/compare/setup.sh`: download pinned versions, verify checksums,
+install into `/opt/kvbench/<name>-<version>`, nothing system-wide), run by
+the user or through a `fabfile.py` task if we add one. Decide which at the
+start of the session. Uninstall script too.
+
+**Versions** (pin and record the exact versions and commits):
+- Redis 8.6.x (latest 8.x stable at the time), built from the release
+  tarball or the official package.
+- Valkey: latest stable (9.x at the time of writing), release tarball.
+- Dragonfly: latest release binary (`dragonfly-x86_64` from GitHub
+  releases).
+- NameoKV: the static musl release binary from the release workflow
+  artifact (the build we ship), plus the commit id.
+
+**Same conditions.**
+- Each server alone, one at a time, same port, bound to the private
+  address, no password, persistence off (`save ""`, `appendonly no`;
+  Dragonfly `--dbfilename=` empty), no `maxmemory`.
+- Give every server the same cores with `taskset` (e.g. server on cores
+  0-7, client on 8-15 of the other CCD; check `lscpu -e` for the CCD
+  layout) and the same thread count:
+  Redis/Valkey `io-threads 8` (and a second run with the default 1, the
+  configuration most people use), Dragonfly `--proactor_threads=8`,
+  NameoKV: tokio uses `available_parallelism()`, which follows the
+  `taskset` mask on Linux; add a `threads` directive to NameoKV if that
+  turns out not to hold.
+- `cpupower frequency-set -g performance`; THP set to `madvise` (Redis
+  warns about `always`); note SMT on/off; record kernel version.
+- Fresh server process per workload, warm-up 10 s, run 60 s, 3 runs, report
+  the median and the spread.
+
+**Load generator.** `memtier_benchmark` (multi-threaded, fixed-rate mode,
+HdrHistogram latencies) as the main tool; `redis-benchmark` for the simple
+per-command table so it can be compared with the existing page. Client
+threads and connections high enough that the client is never the
+bottleneck (check client CPU < 80%).
+
+**Workloads.**
+1. GET/SET 10:1 and 1:1, value 32 B and 1 KB, 1M and 10M keys, pipeline 1
+   and 16, 50 / 200 / 1000 connections.
+2. Fixed-rate latency: at 50% and 80% of each server's own peak, report
+   p50 / p99 / p99.9 / max (memtier `--rate-limiting`). This is the fairest
+   latency comparison.
+3. Data types: LPUSH+RPOP (queue), HSET/HGET, ZADD/ZRANGEBYSCORE, SADD/
+   SISMEMBER, MSET 10 keys, a Lua `EVALSHA` doing INCR+EXPIRE (rate
+   limiter).
+4. Pub/Sub fan-out: 1 publisher, 1000 subscribers, messages/s delivered.
+5. Memory: load 10M keys (32 B values) and 1M hashes of 10 fields; report
+   `used_memory` and RSS per key.
+6. Startup: time to load a 2-5 GB RDB (Redis, Valkey, NameoKV; Dragonfly
+   reads RDB too, include it if it loads the same file).
+7. With persistence: AOF `everysec` for Redis/Valkey/NameoKV (Dragonfly has
+   no AOF; mark n/a), SET throughput and p99.
+8. Multi-key and transactions: MULTI/EXEC of 5 commands, where Dragonfly's
+   and NameoKV's multi-threading costs the most.
+
+**Output.** `bench/compare/` in the repo: `setup.sh`, `run.sh` (one
+workload per invocation, CSV out), `render.py` (CSV to Markdown tables and
+an SVG chart), raw CSVs committed under `bench/compare/results/<date>/`.
+A "Comparison" section in `docs/benchmarks.md` with machine, versions,
+configs and every command line, so anyone can rerun it. Report losses as
+plainly as wins.
+
 ## After MVP
 
-- Client-side caching (`CLIENT TRACKING`, invalidation pushes); RESP3 itself is
-  done (2026-12-08)
-- TLS
-- Keyspace notifications
-- Streams (`XADD`, `XREAD`, consumer groups)
-- Full ACL users and permissions
-- Replication (`REPLICAOF`, PSYNC-compatible)
-- Thread-per-core sharded keyspace
-- Hash field TTLs (`HEXPIRE`, `HSETEX EX`)
-- Sharded pub/sub
-- Cluster mode
+Roughly in order of how many users each one unblocks. Every item follows the
+MVP rules: unit tests, TCP test, RDB/AOF round trip, interop against the
+reference server, `docs/commands.md` regenerated.
+
+- **Streams** (biggest gap; BullMQ needs them; 19 commands). Store a stream
+  as a radix tree / B-tree of chunks keyed by the master ID, each chunk a
+  packed run of entries (delta-encoded IDs and fields), plus last ID,
+  entries-added, max-deleted ID and consumer groups (group: last-delivered
+  ID, PEL as a B-tree by ID, consumers with their own PELs). Commands:
+  `XADD` (`NOMKSTREAM`, `MAXLEN`/`MINID` with `~`, `LIMIT`, explicit and
+  `*`/`ms-*` IDs), `XRANGE`, `XREVRANGE`, `XLEN`, `XDEL`, `XTRIM`, `XREAD`
+  (`BLOCK`, `$`, `+`), `XGROUP` (`CREATE … MKSTREAM ENTRIESREAD`,
+  `SETID`, `DESTROY`, `CREATECONSUMER`, `DELCONSUMER`), `XREADGROUP`
+  (`>`, `NOACK`, `BLOCK`), `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,
+  `XINFO STREAM|GROUPS|CONSUMERS`, `XSETID`, and the 8.2 `XACKDEL`/
+  `XDELEX`. Blocking `XREAD`/`XREADGROUP` go through `block.rs` like
+  `BLPOP`. RDB: read types 15/19/21, write type 19 (`STREAM_LISTPACKS_2`,
+  loadable by 7.0+ and inside RDB 11); `DUMP`/`RESTORE`. AOF rewrite emits
+  `XADD` runs, `XSETID`, `XGROUP CREATE`, `XCLAIM` for PEL entries. Then the
+  BullMQ compat suite becomes required in CI.
+- **Hash field TTLs**: per-field expiry in hashes (a side map field->ms plus
+  a min-heap or sorted index per key for active expiry; keys with any
+  field TTL tracked in a per-db set). `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+  `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`,
+  `HPERSIST` (with `NX`/`XX`/`GT`/`LT`), `HSETEX`/`HGETEX` with `EX`/`PX`/
+  `EXAT`/`PXAT`/`KEEPTTL`; `INFO keyspace` `subexpiry=`. RDB types 22-25
+  (read; write 24/25 needs RDB 12 — decide whether to write a newer RDB
+  version when field TTLs exist). AOF logs `HPEXPIREAT` with absolute times.
+- **Client-side caching** (`CLIENT TRACKING`): a tracking table key ->
+  client ids (bounded by `tracking-table-max-keys`, evicting with an
+  invalidation), default mode, `BCAST` with `PREFIX`, `OPTIN`/`OPTOUT` with
+  `CLIENT CACHING`, `NOLOOP`, `REDIRECT` (RESP2 clients receive on a
+  `__redis__:invalidate` subscription), `CLIENT GETREDIR`,
+  `CLIENT TRACKINGINFO`; RESP3 `>invalidate` pushes (the push framing
+  exists since RESP3). Invalidate on every write, expiry, eviction and
+  `FLUSHDB`. node-redis and Lettuce have client caches to test with.
+- **TLS**: rustls; `tls-port`, `tls-cert-file`, `tls-key-file`,
+  `tls-ca-cert-file`, `tls-auth-clients`, `tls-protocols`,
+  `tls-ciphersuites`; reload on `CONFIG SET tls-*`. Today `tls-port` other
+  than 0 stops startup.
+- **Keyspace notifications**: `notify-keyspace-events` flags (`KEA`,
+  `g$lshzxetmnd`), publish `__keyspace@<db>__:<key>` and
+  `__keyevent@<db>__:<event>` from each command's write path, expiry and
+  eviction; `CONFIG SET` at run time. Sidekiq-cron and some session stores
+  use the `Ex` (expired) events. Today a non-empty value stops startup.
+- **ACL users**: users with sha256 passwords, `on`/`off`, command
+  permissions by category (`cmd/meta.rs` already carries ACL categories),
+  key patterns (`~`, `%R~`, `%W~`), channel patterns (`&`), selectors;
+  `ACL SETUSER/GETUSER/DELUSER/LIST/USERS/WHOAMI/CAT/LOG/SAVE/LOAD/
+  GENPASS/DRYRUN`, `aclfile`, `user` directives, `AUTH <user> <pass>`.
+- **Replication** (PSYNC2-compatible): `REPLICAOF`, full sync (send an RDB,
+  then the command stream), replication backlog with replid/offset for
+  partial resync, `REPLCONF ACK`, a real `WAIT`, read-only replicas, `ROLE`,
+  `INFO replication`. Both directions with the reference server: NameoKV
+  as a replica of Redis/Valkey is a zero-downtime migration path.
+- **Thread-per-core sharded keyspace**: today one keyspace lock (held per
+  pipelined batch). Shard keys by hash over N shards, one thread each;
+  multi-key commands, `MULTI`/`EXEC`, Lua and blocking ops need cross-shard
+  coordination (look at Dragonfly's VLL transactions). Decide with the
+  comparative benchmark's data: only worth it if the pipelined numbers
+  show the lock as the limit.
+- **Lower memory per key** (90-107 bytes vs 62 for tiny strings): store
+  small keys and values inline in one allocation, compact TTL and LRU
+  fields, small-encoding for tiny hashes/sets/zsets (listpack-like).
+- **Missing single commands**: `SORT`/`SORT_RO`, `LCS`, `MSETEX`,
+  `DELEX`, `DIGEST`, `GEO*` (on sorted sets with geohash scores, so
+  mostly arithmetic), `FUNCTION`/`FCALL`/`FCALL_RO` (and RDB function
+  aux), `MONITOR`, `LATENCY`, `SHUTDOWN NOW|FORCE|ABORT`, `SCRIPT DEBUG`
+  (probably never), vector sets (`V*`).
+- **Sharded pub/sub**: `SPUBLISH`/`SSUBSCRIBE`/`SUNSUBSCRIBE`,
+  `PUBSUB SHARDCHANNELS|SHARDNUMSUB`; in standalone mode a separate
+  channel namespace, cheap once cluster mode exists.
+- **Cluster mode**: hash slots, `CLUSTER SLOTS|SHARDS|NODES|INFO|MEET|
+  ADDSLOTS|…`, `MOVED`/`ASK` redirects, cluster bus gossip, `ASKING`,
+  `READONLY`, `MIGRATE`/`RESTORE-ASKING`. Last; needs replication first.
+
+### Loose ends from the MVP
+
+- Tag and publish v0.1.0 (release workflow is ready and dry-run tested;
+  waiting for the user's go-ahead; the repo is private, so the release and
+  the ghcr.io image are private too until launch).
+- The macOS release job twice wasn't picked up by GitHub (macOS arm64
+  runner capacity, 2026-12-08); it passed once. If it keeps happening,
+  rerun with `gh run rerun --failed` or move to `macos-15` explicitly.
+- 24-hour soak on our own machine (GitHub-hosted jobs stop at 6 hours).
+- The growth-latency maximum (0.25 ms in item 11) wasn't reproducible on a
+  busy laptop; remeasure on the benchmark machine.
