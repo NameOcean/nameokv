@@ -1360,6 +1360,7 @@ impl Shared<'_> {
         // SAFETY: the read lock keeps exclusive holders out, so the
         // database list doesn't change; a `&Store` is only used here to
         // lock stripes (see `Stripe`).
+        #[allow(clippy::needless_borrow)] // rustc wants it explicit
         unsafe { (&(*self.ks).dbs).get(index) }
     }
 
