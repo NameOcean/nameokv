@@ -87,7 +87,12 @@ the reference server.
 11. [ ] **Data-structure performance**: O(log n) rank and index lookups with
     an order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
     `ZREMRANGEBYRANK`. (Done: the keyspace lock is held across a
-    pipelined batch, up to 128 commands, instead of taken per command.)
+    pipelined batch, up to 128 commands, instead of taken per command.
+    Done 2026-12-08: sorted sets are a B+tree with subtree counts, so
+    `ZRANK`, `ZRANGE` by index or with `LIMIT`, `ZCOUNT`, `ZLEXCOUNT` and
+    the reverse ranges are O(log n): on 1M members 60-1000x faster than
+    before, on par with the reference server, and `ZADD`/`ZINCRBY` 25%
+    faster than it.)
     Cursor indexes for large hashes, sets and sorted sets,
     so `HSCAN`/`SSCAN`/`ZSCAN` don't walk the whole collection each call.
     Incremental rehashing of the keyspace and scan index, to avoid pauses

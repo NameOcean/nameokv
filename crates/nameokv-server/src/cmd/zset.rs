@@ -96,7 +96,7 @@ pub(super) fn zadd(s: &mut Store, a: &Args) -> Frame {
         if skip {
             continue;
         }
-        if z.insert(member.clone(), new) {
+        if z.upsert(member, new) {
             added += 1;
         } else if old != Some(new) {
             changed += 1;
@@ -121,7 +121,7 @@ pub(super) fn zincrby(s: &mut Store, a: &Args) -> Frame {
         s.remove_if_empty(&a[1]);
         return Frame::error("ERR resulting score is not a number (NaN)");
     }
-    z.insert(a[3].clone(), new);
+    z.upsert(&a[3], new);
     score_reply(new)
 }
 
@@ -163,8 +163,8 @@ pub(super) fn zcount(s: &mut Store, a: &Args) -> Frame {
     let (Some(min), Some(max)) = (parse_bound(&a[2]), parse_bound(&a[3])) else {
         return bad_bound();
     };
-    let count = tri!(lookup(s, &a[1], Value::as_zset_mut))
-        .map_or(0, |z| z.range_by_score(min, max).count());
+    let count =
+        tri!(lookup(s, &a[1], Value::as_zset_mut)).map_or(0, |z| z.score_span(min, max).len());
     Frame::Integer(count as i64)
 }
 
@@ -300,29 +300,39 @@ fn select(s: &mut Store, key: &[u8], q: &RangeQuery) -> Result<Vec<(Vec<u8>, f64
     if offset < 0 {
         return Ok(vec![]);
     }
-    let count = usize::try_from(count).unwrap_or(usize::MAX);
-    let it: Box<dyn Iterator<Item = (&[u8], f64)>> = match (&range, rev) {
-        (Range::Rank(start, stop), _) => {
+    // Ascending positions the range covers.
+    let span = match &range {
+        Range::Rank(start, stop) => {
             let Some((from, to)) = index_range(*start, *stop, z.len()) else {
                 return Ok(vec![]);
             };
-            let all: Box<dyn Iterator<Item = (&[u8], f64)>> = if rev {
-                Box::new(z.iter().rev())
+            if rev {
+                z.len() - 1 - to..z.len() - from
             } else {
-                Box::new(z.iter())
-            };
-            Box::new(all.skip(from).take(to - from + 1))
+                from..to + 1
+            }
         }
-        (Range::Score(min, max), false) => Box::new(z.range_by_score(*min, *max)),
-        (Range::Score(min, max), true) => Box::new(z.rev_range_by_score(*min, *max)),
-        (Range::Lex(min, max), false) => Box::new(z.range_by_lex(min, max)),
-        (Range::Lex(min, max), true) => Box::new(z.rev_range_by_lex(min, max)),
+        Range::Score(min, max) => z.score_span(*min, *max),
+        Range::Lex(min, max) => z.lex_span(min, max),
     };
-    Ok(it
-        .skip(offset as usize)
-        .take(count)
-        .map(|(m, sc)| (m.to_vec(), sc))
-        .collect())
+    // LIMIT counts in reply order, so with REV from the end.
+    let skip = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(span.len());
+    let take = usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .min(span.len() - skip);
+    let window = if rev {
+        span.end - skip - take..span.end - skip
+    } else {
+        span.start + skip..span.start + skip + take
+    };
+    let items = z.range(window);
+    Ok(if rev {
+        items.rev().map(|(m, sc)| (m.to_vec(), sc)).collect()
+    } else {
+        items.map(|(m, sc)| (m.to_vec(), sc)).collect()
+    })
 }
 
 fn members_reply(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Frame {
@@ -407,15 +417,9 @@ pub(super) fn zremrangebyscore(s: &mut Store, a: &Args) -> Frame {
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return Frame::Integer(0);
     };
-    let doomed: Vec<Vec<u8>> = z
-        .range_by_score(min, max)
-        .map(|(m, _)| m.to_vec())
-        .collect();
-    for m in &doomed {
-        z.remove(m);
-    }
+    let removed = z.remove_range(z.score_span(min, max));
     s.remove_if_empty(&a[1]);
-    Frame::Integer(doomed.len() as i64)
+    Frame::Integer(removed as i64)
 }
 
 pub(super) fn zremrangebyrank(s: &mut Store, a: &Args) -> Frame {
@@ -428,17 +432,9 @@ pub(super) fn zremrangebyrank(s: &mut Store, a: &Args) -> Frame {
     let Some((from, to)) = index_range(start, stop, z.len()) else {
         return Frame::Integer(0);
     };
-    let doomed: Vec<Vec<u8>> = z
-        .iter()
-        .skip(from)
-        .take(to - from + 1)
-        .map(|(m, _)| m.to_vec())
-        .collect();
-    for m in &doomed {
-        z.remove(m);
-    }
+    let removed = z.remove_range(from..to + 1);
     s.remove_if_empty(&a[1]);
-    Frame::Integer(doomed.len() as i64)
+    Frame::Integer(removed as i64)
 }
 
 fn lex_range(a: &Args) -> Result<(LexBound, LexBound), Frame> {
@@ -454,7 +450,7 @@ pub(super) fn zlexcount(s: &mut Store, a: &Args) -> Frame {
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return Frame::Integer(0);
     };
-    Frame::Integer(z.range_by_lex(&min, &max).count() as i64)
+    Frame::Integer(z.lex_span(&min, &max).len() as i64)
 }
 
 /// `ZREMRANGEBYLEX key min max`
@@ -463,15 +459,9 @@ pub(super) fn zremrangebylex(s: &mut Store, a: &Args) -> Frame {
     let Some(z) = tri!(lookup(s, &a[1], Value::as_zset_mut)) else {
         return Frame::Integer(0);
     };
-    let doomed: Vec<Vec<u8>> = z
-        .range_by_lex(&min, &max)
-        .map(|(m, _)| m.to_vec())
-        .collect();
-    for m in &doomed {
-        z.remove(m);
-    }
+    let removed = z.remove_range(z.lex_span(&min, &max));
     s.remove_if_empty(&a[1]);
-    Frame::Integer(doomed.len() as i64)
+    Frame::Integer(removed as i64)
 }
 
 #[derive(Clone, Copy, PartialEq)]
