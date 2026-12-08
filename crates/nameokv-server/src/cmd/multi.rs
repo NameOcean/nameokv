@@ -86,6 +86,8 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     // it replays all of it or none of it.
     if let Some(aof) = aof {
         aof.feed(client.db, &[b"MULTI".to_vec()]);
+        // Scripts inside must not open a transaction of their own.
+        client.script_multi = Some(true);
     }
     let replies = queued
         .into_iter()
@@ -101,6 +103,7 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
         .collect();
     if let Some(aof) = aof {
         aof.feed(client.db, &[b"EXEC".to_vec()]);
+        client.script_multi = None;
     }
     super::blocking::serve_ready(&mut ks, db);
     Frame::Array(replies)

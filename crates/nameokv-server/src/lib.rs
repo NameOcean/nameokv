@@ -13,6 +13,7 @@ pub mod persist;
 pub mod pubsub;
 pub mod rdb;
 pub mod scan;
+pub mod script;
 pub mod server;
 pub mod tx;
 pub mod zset;

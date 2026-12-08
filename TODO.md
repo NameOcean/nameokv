@@ -44,10 +44,12 @@ the reference server.
    Memory usage is tracked approximately. `OOM` errors are returned under
    `noeviction`. `INFO memory` and `MEMORY USAGE` report it. Required for
    the cache use case.
-7. [ ] **Lua scripting**: `EVAL`, `EVALSHA`, `EVAL_RO`, `SCRIPT
+7. [x] **Lua scripting**: `EVAL`, `EVALSHA`, `EVAL_RO`, `SCRIPT
    LOAD|EXISTS|FLUSH|KILL`, `redis.call`/`pcall`, `redis.sha1hex`, `cjson`
    and the error replies. Scripts run atomically and are logged to the AOF
    as their effects. Redlock, rate limiters, BullMQ and Sidekiq need it.
+   (Also `cmsgpack`, `bit`, `struct`, shebang flags, `BUSY`. Not done:
+   `FUNCTION`/`FCALL`, `SCRIPT DEBUG`, `redis.setresp(3)`.)
 8. [ ] **Client and introspection commands**: `CLIENT SETNAME|GETNAME|LIST|
    KILL|INFO|SETINFO|NO-EVICT|NO-TOUCH|PAUSE|UNPAUSE`, `COMMAND
    COUNT|INFO|DOCS|LIST`, `TIME`, `INFO` sections (server, clients, memory,
@@ -75,7 +77,8 @@ the reference server.
     `Arc` key header).
 12. [ ] **Compatibility testing**: a CI matrix running real client test
     suites or smoke tests (redis-py, ioredis, node-redis, go-redis, Jedis),
-    plus Celery, Sidekiq and BullMQ end-to-end jobs. Also fuzzing of the RESP
+    plus Celery, Sidekiq and BullMQ end-to-end jobs (BullMQ is the heaviest
+    Lua user). Also fuzzing of the RESP
     parser, RDB loader and AOF loader (cargo-fuzz), and a 24-hour soak test
     with memory-leak checks.
 13. [ ] **Packaging and release**: static Linux binaries (x86_64 and

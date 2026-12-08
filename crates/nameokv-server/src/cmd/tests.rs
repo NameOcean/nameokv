@@ -1509,3 +1509,368 @@ fn memory_and_object_introspection() {
     assert!(info.contains("maxmemory_policy:noeviction\r\n"), "{info}");
     assert!(info.contains("evicted_keys:0\r\n"));
 }
+
+/// The error text of a reply, panicking on anything else.
+fn err_text(f: Frame) -> String {
+    match f {
+        Frame::Error(e) => e,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[test]
+fn eval_converts_replies_both_ways() {
+    let db = Db::new();
+    assert_eq!(run(&db, &["EVAL", "return 1", "0"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["EVAL", "return 3.99", "0"]), Frame::Integer(3));
+    assert_eq!(run(&db, &["EVAL", "return 'x'", "0"]), bulk("x"));
+    assert_eq!(run(&db, &["EVAL", "return true", "0"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["EVAL", "return false", "0"]), Frame::Null);
+    assert_eq!(run(&db, &["EVAL", "return nil", "0"]), Frame::Null);
+    // Arrays stop at the first nil.
+    assert_eq!(
+        run(&db, &["EVAL", "return {1, 'a', nil, 2}", "0"]),
+        Frame::Array(vec![Frame::Integer(1), bulk("a")])
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return {ok='FINE'}", "0"]),
+        Frame::Simple("FINE".into())
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return {err='BAD thing'}", "0"]),
+        Frame::error("BAD thing")
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return redis.error_reply('My Error')", "0"]),
+        Frame::error("ERR My Error")
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return redis.status_reply('OKAY')", "0"]),
+        Frame::Simple("OKAY".into())
+    );
+    // Keys and arguments.
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "EVAL",
+                "return {KEYS[1], KEYS[2], ARGV[1]}",
+                "2",
+                "a",
+                "b",
+                "c"
+            ]
+        ),
+        bulks(&["a", "b", "c"])
+    );
+    // Replies coming into Lua.
+    run(&db, &["RPUSH", "l", "x", "y"]);
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "EVAL",
+                "local r = redis.call('LRANGE', KEYS[1], 0, -1) return #r",
+                "1",
+                "l"
+            ]
+        ),
+        Frame::Integer(2)
+    );
+    assert_eq!(
+        run(
+            &db,
+            &["EVAL", "return type(redis.call('GET', 'nokey'))", "0"]
+        ),
+        bulk("boolean")
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return redis.call('SET', 'k', 'v').ok", "0"]),
+        bulk("OK")
+    );
+}
+
+#[test]
+fn eval_errors_match_the_reference_server() {
+    let db = Db::new();
+    assert_eq!(
+        err_text(run(&db, &["EVAL", "return 1", "2", "a"])),
+        "ERR Number of keys can't be greater than number of args"
+    );
+    assert_eq!(
+        err_text(run(&db, &["EVAL", "return 1", "-1"])),
+        "ERR Number of keys can't be negative"
+    );
+    assert_eq!(
+        err_text(run(&db, &["EVAL", "return 1", "x"])),
+        "ERR value is not an integer or out of range"
+    );
+    assert!(
+        err_text(run(&db, &["EVAL", "return (", "0"])).starts_with("ERR Error compiling script")
+    );
+    run(&db, &["SET", "s", "v"]);
+    let e = err_text(run(&db, &["EVAL", "return redis.call('INCR', 's')", "0"]));
+    assert!(
+        e.starts_with("ERR value is not an integer or out of range script: "),
+        "{e}"
+    );
+    assert!(e.ends_with(", on @user_script:1."), "{e}");
+    let e = err_text(run(
+        &db,
+        &["EVAL", "\nreturn redis.call('LPUSH', 's', 'x')", "0"],
+    ));
+    assert!(e.starts_with("WRONGTYPE"), "{e}");
+    assert!(e.ends_with("on @user_script:2."), "{e}");
+    let e = err_text(run(&db, &["EVAL", "return redis.call('NOPE')", "0"]));
+    assert!(
+        e.starts_with("ERR Unknown Redis command called from script"),
+        "{e}"
+    );
+    let e = err_text(run(
+        &db,
+        &["EVAL", "return redis.call('EVAL', 'return 1', 0)", "0"],
+    ));
+    assert!(
+        e.contains("This Redis command is not allowed from script"),
+        "{e}"
+    );
+    // pcall hands the error back as a table.
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "EVAL",
+                "local r = redis.pcall('INCR', 's') return r.err",
+                "0"
+            ]
+        ),
+        bulk("ERR value is not an integer or out of range")
+    );
+    let e = err_text(run(&db, &["EVAL", "error('boom')", "0"]));
+    assert!(e.starts_with("ERR user_script:1: boom script: "), "{e}");
+    assert_eq!(
+        err_text(run(&db, &["EVAL", "error({err='CUSTOM no'})", "0"]))
+            .split(" script:")
+            .next(),
+        Some("CUSTOM no")
+    );
+    let e = err_text(run(&db, &["EVAL", "return cjson.decode('{')", "0"]));
+    assert!(e.starts_with("ERR user_script:1: Expected value"), "{e}");
+}
+
+#[test]
+fn scripts_are_sandboxed() {
+    let db = Db::new();
+    let e = err_text(run(&db, &["EVAL", "x = 1", "0"]));
+    assert!(e.contains("Attempt to modify a readonly table"), "{e}");
+    let e = err_text(run(&db, &["EVAL", "return undefined_thing", "0"]));
+    assert!(
+        e.contains("Script attempted to access nonexistent global variable 'undefined_thing'"),
+        "{e}"
+    );
+    for lib in [
+        "io", "require", "dofile", "loadfile", "debug", "package", "setfenv",
+    ] {
+        let e = err_text(run(&db, &["EVAL", &format!("return {lib}"), "0"]));
+        assert!(e.contains("nonexistent global"), "{lib}: {e}");
+    }
+    let e = err_text(run(&db, &["EVAL", "string.foo = 1", "0"]));
+    assert!(e.contains("readonly table"), "{e}");
+    let e = err_text(run(&db, &["EVAL", "os.exit()", "0"]));
+    assert!(
+        e.contains("nonexistent") || e.contains("attempt to call"),
+        "{e}"
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return type(os.clock())", "0"]),
+        bulk("number")
+    );
+    // Locals are fine, and nothing leaks between scripts.
+    assert_eq!(
+        run(&db, &["EVAL", "local x = 5 return x", "0"]),
+        Frame::Integer(5)
+    );
+}
+
+#[test]
+fn script_libraries() {
+    let db = Db::new();
+    assert_eq!(
+        run(&db, &["EVAL", "return redis.sha1hex('')", "0"]),
+        bulk("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return cjson.encode({1, 2, 'x'})", "0"]),
+        bulk("[1,2,\"x\"]")
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return cjson.encode({a=1})", "0"]),
+        bulk("{\"a\":1}")
+    );
+    assert_eq!(
+        run(
+            &db,
+            &["EVAL", "return cjson.decode('{\"a\":[1,2]}').a[2]", "0"]
+        ),
+        Frame::Integer(2)
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "EVAL",
+                "return cjson.decode('[null]')[1] == cjson.null",
+                "0"
+            ]
+        ),
+        Frame::Integer(1)
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "EVAL",
+                "return {cmsgpack.unpack(cmsgpack.pack(1, 'two', {3}))}",
+                "0"
+            ]
+        ),
+        Frame::Array(vec![
+            Frame::Integer(1),
+            bulk("two"),
+            Frame::Array(vec![Frame::Integer(3)])
+        ])
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return bit.band(12, 10)", "0"]),
+        Frame::Integer(8)
+    );
+    assert_eq!(
+        run(&db, &["EVAL", "return bit.tohex(255)", "0"]),
+        bulk("000000ff")
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "EVAL",
+                "return struct.unpack('>H', struct.pack('>H', 513))",
+                "0"
+            ]
+        ),
+        Frame::Integer(513)
+    );
+}
+
+#[test]
+fn evalsha_and_the_script_cache() {
+    let db = Db::new();
+    let sha = "e0e1f9fabfc9d4800c877a703b823ac0578ff8db";
+    assert_eq!(run(&db, &["SCRIPT", "LOAD", "return 1"]), bulk(sha));
+    assert_eq!(run(&db, &["EVALSHA", sha, "0"]), Frame::Integer(1));
+    assert_eq!(
+        run(&db, &["EVALSHA", &sha.to_uppercase(), "0"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(run(&db, &["SCRIPT", "EXISTS", sha, "ffff"]), ints(&[1, 0]));
+    assert_eq!(
+        err_text(run(&db, &["EVALSHA", "ffff", "0"])),
+        "NOSCRIPT No matching script. Please use EVAL."
+    );
+    // EVAL caches its script too.
+    run(&db, &["EVAL", "return 2", "0"]);
+    let two = crate::script::libs::sha1_hex(b"return 2");
+    assert_eq!(run(&db, &["EVALSHA", &two, "0"]), Frame::Integer(2));
+    assert_eq!(run(&db, &["SCRIPT", "FLUSH"]), Frame::ok());
+    assert_eq!(run(&db, &["SCRIPT", "EXISTS", sha, &two]), ints(&[0, 0]));
+    assert_eq!(run(&db, &["SCRIPT", "FLUSH", "ASYNC"]), Frame::ok());
+    assert_eq!(
+        err_text(run(&db, &["SCRIPT", "KILL"])),
+        "NOTBUSY No scripts in execution right now."
+    );
+    // Scripts loaded by EVAL are evicted past the cache size; SCRIPT LOAD
+    // ones never are.
+    run(&db, &["SCRIPT", "LOAD", "return 1"]);
+    for i in 0..crate::script::EVAL_CACHE + 10 {
+        run(&db, &["EVAL", &format!("return {i}"), "0"]);
+    }
+    let first = crate::script::libs::sha1_hex(b"return 0");
+    assert_eq!(run(&db, &["SCRIPT", "EXISTS", sha, &first]), ints(&[1, 0]));
+}
+
+#[test]
+fn read_only_scripts_and_flags() {
+    let db = Db::new();
+    let e = err_text(run(
+        &db,
+        &["EVAL_RO", "return redis.call('SET', 'k', 'v')", "0"],
+    ));
+    assert!(
+        e.starts_with("ERR Write commands are not allowed from read-only scripts"),
+        "{e}"
+    );
+    run(&db, &["SET", "k", "v"]);
+    assert_eq!(
+        run(&db, &["EVAL_RO", "return redis.call('GET', 'k')", "0"]),
+        bulk("v")
+    );
+    let e = err_text(run(
+        &db,
+        &[
+            "EVAL",
+            "#!lua flags=no-writes\nreturn redis.call('DEL', 'k')",
+            "0",
+        ],
+    ));
+    assert!(
+        e.contains("Write commands are not allowed from read-only scripts"),
+        "{e}"
+    );
+    let e = err_text(run(&db, &["EVAL", "#!lua flags=bogus\nreturn 1", "0"]));
+    assert!(e.contains("Unexpected flag in script shebang"), "{e}");
+    let e = err_text(run(&db, &["EVAL", "#!python\nreturn 1", "0"]));
+    assert!(
+        e.contains("Unexpected engine in script shebang: #!python"),
+        "{e}"
+    );
+}
+
+#[test]
+fn scripts_run_in_the_callers_database_and_restore_it() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    run_as(&db, &mut c, &["SELECT", "3"]);
+    run_as(&db, &mut c, &["SET", "k", "three"]);
+    assert_eq!(
+        run_as(
+            &db,
+            &mut c,
+            &[
+                "EVAL",
+                "redis.call('SELECT', 5) redis.call('SET', 'k', 'five') return 1",
+                "0"
+            ]
+        ),
+        Frame::Integer(1)
+    );
+    // The script's SELECT doesn't stick.
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), bulk("three"));
+    run_as(&db, &mut c, &["SELECT", "5"]);
+    assert_eq!(run_as(&db, &mut c, &["GET", "k"]), bulk("five"));
+}
+
+#[test]
+fn scripts_work_inside_transactions() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    run_as(&db, &mut c, &["MULTI"]);
+    assert_eq!(
+        run_as(
+            &db,
+            &mut c,
+            &["EVAL", "return redis.call('INCR', 'n')", "0"]
+        ),
+        Frame::Simple("QUEUED".into())
+    );
+    run_as(&db, &mut c, &["INCR", "n"]);
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), ints(&[1, 2]));
+}

@@ -60,7 +60,7 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
     match a[1].to_ascii_uppercase().as_slice() {
         b"GET" => {
             let yes_no = |b: bool| if b { "yes" } else { "no" }.to_string();
-            let values: [(&str, String); 17] = [
+            let values: [(&str, String); 19] = [
                 ("appenddirname", cfg.appenddirname.clone()),
                 ("appendfilename", cfg.appendfilename.clone()),
                 ("appendfsync", cfg.appendfsync.as_str().into()),
@@ -69,6 +69,8 @@ pub(super) fn config(a: &Args, cfg: &Config) -> Frame {
                     if cfg.appendonly { "yes" } else { "no" }.into(),
                 ),
                 ("bind", cfg.bind.clone()),
+                ("busy-reply-threshold", cfg.busy_reply_threshold.to_string()),
+                ("lua-time-limit", cfg.busy_reply_threshold.to_string()),
                 ("databases", cfg.databases.to_string()),
                 ("dbfilename", cfg.dbfilename.clone()),
                 ("dir", cfg.dir.display().to_string()),

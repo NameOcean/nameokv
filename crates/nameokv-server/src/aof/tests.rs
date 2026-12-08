@@ -394,3 +394,74 @@ fn served_waiters_log_the_plain_pop() {
     );
     assert_eq!(ks.len(), 1);
 }
+
+/// Scripts are logged as the writes they made, wrapped in MULTI/EXEC, and
+/// never as EVAL; scripts that only read log nothing, and a script inside a
+/// transaction doesn't open a second MULTI.
+#[test]
+fn scripts_are_logged_as_their_effects() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("scriptlog");
+    let config = Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    };
+    let db = Db::with_config(config.clone());
+    crate::persist::load_on_startup(&db).unwrap();
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut run = |parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+        match cmd::execute(frame, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    run(&["EVAL", "return redis.call('GET', 'a')", "0"]);
+    run(&[
+        "EVAL",
+        "redis.call('SET', 'a', '1') redis.call('INCR', 'a') return 1",
+        "0",
+    ]);
+    run(&["EVAL", "return redis.call('INCR', 'nope', 'x')", "0"]); // fails, writes nothing
+    run(&["MULTI"]);
+    run(&["EVAL", "return redis.call('RPUSH', 'l', 'x')", "0"]);
+    run(&["SET", "b", "2"]);
+    run(&["EXEC"]);
+    run(&[
+        "EVAL",
+        "redis.call('SET', 'c', '3') error('after a write')",
+        "0",
+    ]);
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    let names: Vec<&str> = text
+        .split("\r\n")
+        .collect::<Vec<_>>()
+        .windows(3)
+        .filter(|w| w[0].starts_with('*'))
+        .map(|w| w[2])
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "SELECT", "MULTI", "SET", "INCR", "EXEC", // first writing script
+            "MULTI", "RPUSH", "SET", "EXEC", // the transaction
+            "MULTI", "SET", "EXEC", // a script's writes stay even if it fails later
+        ]
+    );
+    drop(db);
+    let (mut ks, _) = load(&tmp.0.join("appendonlydir"), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(get(&mut ks, "a").as_deref(), Some("2"));
+    assert_eq!(get(&mut ks, "b").as_deref(), Some("2"));
+    assert_eq!(get(&mut ks, "c").as_deref(), Some("3"));
+}

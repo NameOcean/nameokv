@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use nameokv_server::alloc::Counting;
 use nameokv_server::config::{DEFAULT_SAVE, Fsync, parse_save_points, validate_file_name};
@@ -36,6 +37,8 @@ Usage: nameokv-server [options]
                         allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu,
                         allkeys-random, volatile-random, volatile-ttl
   --maxmemory-samples <n>  keys sampled per eviction (default 5)
+  --busy-reply-threshold <ms>  script run time after which other clients
+                        get BUSY and SCRIPT KILL works (default 5000)
   --version             print version
   --help                print this help";
 
@@ -101,6 +104,12 @@ fn parse_args() -> Result<Option<Config>, String> {
                     Ok(n) if (1..=64).contains(&n) => n,
                     _ => return Err(format!("--maxmemory-samples must be 1..=64, not {v}")),
                 };
+            }
+            "--busy-reply-threshold" | "--lua-time-limit" => {
+                let v = value("--busy-reply-threshold")?;
+                cfg.busy_reply_threshold = v
+                    .parse()
+                    .map_err(|_| format!("invalid --busy-reply-threshold: {v}"))?;
             }
             "--timeout" => {
                 let v = value("--timeout")?;
@@ -237,7 +246,21 @@ async fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             eprintln!("shutting down, saving final snapshot...");
-            let ks = db.lock();
+            // A runaway script would hold the keyspace forever. Its writes
+            // aren't saved: in the AOF they sit in a transaction without EXEC,
+            // which loading drops.
+            let ks = loop {
+                if let Some(ks) = db.try_lock() {
+                    break ks;
+                }
+                if db.script_control().busy_for() > Duration::from_secs(1) {
+                    eprintln!("a script is still running: exiting without a final snapshot");
+                    // Not a return: dropping the runtime would wait for the
+                    // thread running the script.
+                    std::process::exit(1);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
             match persist::save(&ks, p) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {

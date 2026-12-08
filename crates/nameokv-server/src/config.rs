@@ -40,6 +40,9 @@ pub struct Config {
     pub maxmemory_policy: crate::evict::Policy,
     /// Keys sampled per database when looking for LRU/LFU candidates.
     pub maxmemory_samples: usize,
+    /// How long a script may run before other clients get `BUSY` replies
+    /// (and `SCRIPT KILL` becomes possible), in milliseconds.
+    pub busy_reply_threshold: u64,
 }
 
 /// When the append-only file is flushed to disk.
@@ -109,6 +112,7 @@ impl Default for Config {
             maxmemory: 0,
             maxmemory_policy: crate::evict::Policy::NoEviction,
             maxmemory_samples: 5,
+            busy_reply_threshold: 5000,
         }
     }
 }

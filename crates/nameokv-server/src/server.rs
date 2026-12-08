@@ -48,7 +48,9 @@ fn spawn_expiry_sweeper(db: Db) {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             tick.tick().await;
-            db.lock().sweep_expired(200);
+            if let Some(mut ks) = db.try_lock() {
+                ks.sweep_expired(200);
+            }
         }
     });
 }
@@ -70,13 +72,14 @@ fn spawn_autosaver(db: Db) {
             let p = db.persistence();
             if let Some(aof) = p.aof() {
                 if !aof.rewrite_in_progress.load(Ordering::Acquire) && aof.should_auto_rewrite() {
+                    let Some(ks) = db.try_lock() else { continue };
                     let (base, incr) = aof.sizes();
                     eprintln!(
                         "Starting automatic AOF rewrite (incr {} MB, base {} MB)",
                         incr >> 20,
                         base >> 20
                     );
-                    if let Err(msg) = aof.start_rewrite(&db.lock()) {
+                    if let Err(msg) = aof.start_rewrite(&ks) {
                         eprintln!("Could not start AOF rewrite: {msg}");
                     }
                 }
@@ -92,12 +95,12 @@ fn spawn_autosaver(db: Db) {
             {
                 continue;
             }
+            let Some(store) = db.try_lock() else { continue };
             eprintln!(
                 "{} changes since last save. Saving...",
                 p.dirty.load(Ordering::Relaxed)
             );
             last_attempt = Some(Instant::now());
-            let store = db.lock();
             if let Err(msg) = persist::bgsave(&store, p) {
                 eprintln!("Could not start background save: {msg}");
             }

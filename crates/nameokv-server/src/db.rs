@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use crate::block::Waiter;
@@ -630,6 +630,9 @@ pub struct Db {
     inner: Arc<Mutex<Keyspace>>,
     persistence: Arc<Persistence>,
     hub: Arc<Hub>,
+    /// The Lua engine, created on first use.
+    scripting: Arc<OnceLock<crate::script::Engine>>,
+    script_control: Arc<crate::script::Control>,
 }
 
 impl Default for Db {
@@ -649,7 +652,19 @@ impl Db {
             inner: Arc::new(Mutex::new(Keyspace::new(config.databases))),
             persistence: Arc::new(Persistence::new(config)),
             hub: Arc::default(),
+            scripting: Arc::default(),
+            script_control: Arc::default(),
         }
+    }
+
+    pub fn scripting(&self) -> &crate::script::Engine {
+        self.scripting
+            .get_or_init(|| crate::script::Engine::new(Arc::clone(&self.script_control)))
+    }
+
+    /// Running-script state; doesn't create the engine.
+    pub fn script_control(&self) -> &crate::script::Control {
+        &self.script_control
     }
 
     pub fn hub(&self) -> &Arc<Hub> {
@@ -658,6 +673,17 @@ impl Db {
 
     pub fn persistence(&self) -> &Arc<Persistence> {
         &self.persistence
+    }
+
+    /// The keyspace if no one holds it, for background work that can wait
+    /// for its next turn. Blocking would tie up a runtime thread for as long
+    /// as a slow script runs.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Keyspace>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Keyspace> {

@@ -19,6 +19,7 @@ mod multi;
 mod persistence;
 mod pubsub;
 mod scan;
+mod script;
 mod server;
 mod set;
 mod string;
@@ -68,6 +69,9 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     }
     if !client.authenticated && !auth::NO_AUTH.contains(&name.as_slice()) {
         return Outcome::Reply(auth::refuse(&name, &args));
+    }
+    if let Some(outcome) = wait_for_script(&name, &args, db) {
+        return outcome;
     }
     if let Some(reply) = enforce_maxmemory(&name, db, client) {
         return Outcome::Reply(reply);
@@ -131,6 +135,53 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     };
     blocking::serve_ready(&mut ks, db);
     outcome
+}
+
+/// While another client's script runs: `SCRIPT KILL` and `SHUTDOWN
+/// NOSAVE` act at once; anything else waits for the script, or gets
+/// `BUSY` once it has run for too long.
+fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
+    let control = db.script_control();
+    if !control.running() {
+        return None;
+    }
+    if name == b"SCRIPT" && a.len() == 2 && a[1].eq_ignore_ascii_case(b"KILL") {
+        return Some(Outcome::Reply(match control.kill() {
+            Ok(()) => Frame::ok(),
+            Err(e) => Frame::error(e),
+        }));
+    }
+    if name == b"SHUTDOWN" && a.get(1).is_some_and(|m| m.eq_ignore_ascii_case(b"NOSAVE")) {
+        eprintln!("SHUTDOWN NOSAVE while a script was running: exiting without saving");
+        std::process::exit(0);
+    }
+    // Most scripts take microseconds: wait for those on the keyspace lock
+    // like for any other command. Only a slow one is worth handing this
+    // runtime thread over for.
+    if control.busy_for() < crate::script::RELEASE_AFTER {
+        return None;
+    }
+    let threshold = std::time::Duration::from_millis(db.persistence().config.busy_reply_threshold);
+    let wait = || {
+        while control.running() {
+            if control.busy_for() >= threshold {
+                return Some(Outcome::Reply(Frame::error(
+                    "BUSY NameoKV is busy running a script. You can only call SCRIPT KILL or \
+                     SHUTDOWN NOSAVE.",
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        None
+    };
+    // Don't hold up the other connections on this worker thread.
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
 }
 
 /// Above `maxmemory`, evicts keys per the policy. If that can't bring
@@ -213,6 +264,8 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         b"FLUSHALL" => Some(arity(a, 1, 2, |_| { ks.clear(); Frame::ok() })),
         b"INFO" => Some(server::info(ks, p, db.hub().connected.load(std::sync::atomic::Ordering::Relaxed))),
         b"MEMORY" => Some(arity(a, 2, ANY, |a| memory::memory(ks, current, a))),
+        b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => Some(arity(a, 3, ANY, |a| script::eval(name, a, ks, db, client))),
+        b"SCRIPT" => Some(arity(a, 2, ANY, |a| script::script(db, a))),
         b"SAVE" => Some(arity(a, 1, 1, |_| persistence::save(ks, p))),
         b"BGSAVE" => Some(arity(a, 1, 2, |_| persistence::bgsave(ks, p))),
         b"SHUTDOWN" => Some(arity(a, 1, 2, |a| persistence::shutdown(ks, p, a))),
@@ -235,6 +288,11 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         touch_written_keys(ks, current, name, a);
         if let Some(aof) = p.aof() {
             if let Some(entry) = aof_entry(name, a, &reply) {
+                // A script's writes are logged as one transaction.
+                if client.script_multi == Some(false) {
+                    aof.feed(current, &[b"MULTI".to_vec()]);
+                    client.script_multi = Some(true);
+                }
                 // Still under the keyspace lock: the log order must be the
                 // execution order.
                 aof.feed(current, &entry);

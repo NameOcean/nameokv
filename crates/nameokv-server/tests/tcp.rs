@@ -317,3 +317,82 @@ mod limits {
         .await;
     }
 }
+
+mod scripts {
+    use std::time::Duration;
+
+    use nameokv_server::Config;
+
+    use super::*;
+
+    async fn read_line(conn: &mut TcpStream) -> String {
+        let mut out = Vec::new();
+        let mut b = [0u8; 1];
+        while !out.ends_with(b"\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(10), conn.read(&mut b))
+                .await
+                .expect("reply in time")
+                .unwrap();
+            assert_eq!(n, 1, "connection closed");
+            out.push(b[0]);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    async fn server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(
+            listener,
+            Db::with_config(Config {
+                busy_reply_threshold: 100,
+                ..Config::in_memory()
+            }),
+        ));
+        addr
+    }
+
+    /// A slow script makes others wait, then get BUSY; SCRIPT KILL stops it
+    /// if it hasn't written, and the server carries on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn busy_and_script_kill() {
+        let addr = server().await;
+        let mut runner = TcpStream::connect(addr).await.unwrap();
+        let mut other = TcpStream::connect(addr).await.unwrap();
+        runner
+            .write_all(b"*3\r\n$4\r\nEVAL\r\n$17\r\nwhile true do end\r\n$1\r\n0\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Before the threshold: waits, then BUSY once it's passed.
+        other.write_all(b"PING\r\n").await.unwrap();
+        let busy = read_line(&mut other).await;
+        assert!(
+            busy.starts_with("-BUSY NameoKV is busy running a script"),
+            "{busy}"
+        );
+        other.write_all(b"SCRIPT KILL\r\n").await.unwrap();
+        assert_eq!(read_line(&mut other).await, "+OK\r\n");
+        let killed = read_line(&mut runner).await;
+        assert!(
+            killed.starts_with("-ERR Script killed by user with SCRIPT KILL"),
+            "{killed}"
+        );
+        other.write_all(b"PING\r\n").await.unwrap();
+        assert_eq!(read_line(&mut other).await, "+PONG\r\n");
+        runner.write_all(b"PING\r\n").await.unwrap();
+        assert_eq!(read_line(&mut runner).await, "+PONG\r\n");
+
+        // A script that wrote can't be killed.
+        runner
+            .write_all(b"*3\r\n$4\r\nEVAL\r\n$80\r\nredis.call('SET','k','v') local t = os.clock() while os.clock() - t < 0.5 do end\r\n$1\r\n0\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        other.write_all(b"SCRIPT KILL\r\n").await.unwrap();
+        let e = read_line(&mut other).await;
+        assert!(e.starts_with("-UNKILLABLE"), "{e}");
+        // It finishes on its own.
+        assert_eq!(read_line(&mut runner).await, "$-1\r\n");
+    }
+}

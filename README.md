@@ -118,6 +118,21 @@ Per key, NameoKV currently uses more memory than the reference server (about 295
 - Commands pipelined behind a blocked command run once it returns.
 - `INFO` reports `blocked_clients`.
 
+## Lua scripting
+
+`EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` and `SCRIPT LOAD|EXISTS|FLUSH|KILL|HELP` run Lua 5.1 scripts the way the reference server does. Replies, error texts and sandbox behavior were diffed against Redis 8.6 over about 150 cases.
+
+- Scripts run atomically: no other command runs while one is going.
+- `redis.call`, `redis.pcall`, `redis.error_reply`, `redis.status_reply`, `redis.sha1hex`, `redis.log`, `redis.setresp(2)` and the `redis.REDIS_VERSION` constants are available, plus the `cjson`, `cmsgpack`, `bit` and `struct` libraries.
+- Same sandbox as upstream: globals are read-only, no `io`, `os` (only `os.clock`), `require`, `loadfile`, `dofile` or `debug`.
+- `#!lua flags=no-writes,allow-oom` shebangs are honored, and so is `EVAL_RO`. Commands that can't run in a script (`MULTI`, `SUBSCRIBE`, `CONFIG`, ...) are refused.
+- A script's `SELECT` doesn't change the caller's database.
+- Scripts are replicated as their effects: the AOF records the writes a script made, wrapped in `MULTI` … `EXEC`, never the `EVAL`. A script that only reads logs nothing. If the server dies mid-script, loading drops the unfinished transaction.
+- Scripts sent with `EVAL` are cached for `EVALSHA`; past 500 of them, the oldest are forgotten, as upstream. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`.
+- After `--busy-reply-threshold` (alias `--lua-time-limit`, default 5000 ms), other clients get `BUSY`. `SCRIPT KILL` then stops a script that hasn't written anything. Otherwise `UNKILLABLE` is returned, and only `SHUTDOWN NOSAVE` remains.
+
+Not supported: `FUNCTION`/`FCALL`, `SCRIPT DEBUG`, and `redis.setresp(3)`. Throughput matches the reference server without pipelining. Heavily pipelined `EVAL` from many clients runs at about half its rate, because scripts move between CPU cores; thread-per-core sharding is on the roadmap.
+
 ## Pub/Sub
 
 Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed), and cleanup when a client disconnects.
@@ -137,6 +152,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/REV/LIMIT/WITHSCORES) `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` `ZSCAN` `ZMPOP` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
+| Scripting | `EVAL` `EVALSHA` `EVAL_RO` `EVALSHA_RO` `SCRIPT LOAD\|EXISTS\|FLUSH\|KILL\|HELP` |
 | Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2` (AUTH/SETNAME) `CLIENT ID\|SETNAME\|GETNAME` (other subcommands stubbed) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
@@ -150,6 +166,7 @@ Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`
 - [x] Hashes, lists, sets, sorted sets
 - [x] `SCAN` family
 - [x] Blocking commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BZPOPMIN`, ...)
+- [x] Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT`)
 - [ ] `ZRANGEBYLEX` and the other remaining common commands
 - [ ] O(log n) sorted-set rank (skip list / order-statistic tree)
 - [x] Pub/Sub

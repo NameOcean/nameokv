@@ -162,6 +162,9 @@ pub struct Client {
     pub authenticated: bool,
     /// Set with `CLIENT SETNAME` or `HELLO ... SETNAME`.
     pub name: Option<Vec<u8>>,
+    /// While a script runs: whether its `MULTI` was written to the AOF
+    /// yet (`Some(true)` also inside `EXEC`, which wrote its own).
+    pub script_multi: Option<bool>,
     hub: Arc<Hub>,
     me: Subscriber,
     channels: HashSet<Vec<u8>>,
@@ -207,6 +210,7 @@ impl Client {
             waiter: None,
             authenticated: true,
             name: None,
+            script_multi: None,
             hub,
             me: Subscriber {
                 tx,
