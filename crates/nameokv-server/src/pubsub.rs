@@ -199,6 +199,11 @@ impl Inbox {
 }
 
 impl Client {
+    /// Whether replies go out in RESP3.
+    pub fn resp3(&self) -> bool {
+        self.info.resp3.load(Ordering::Relaxed)
+    }
+
     /// A client not attached to a network connection (AOF loading, tests).
     pub fn new(hub: Arc<Hub>) -> (Client, Inbox) {
         Client::with_addr(hub, String::new(), String::new(), -1)

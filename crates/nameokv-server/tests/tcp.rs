@@ -103,6 +103,49 @@ async fn pubsub_over_tcp() {
     panic!("subscription survived disconnect");
 }
 
+#[tokio::test]
+async fn resp3_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, Db::new()));
+    let mut sub = TcpStream::connect(addr).await.unwrap();
+    let mut c = TcpStream::connect(addr).await.unwrap();
+
+    // HELLO 3 answers with a map; replies are RESP3 from then on.
+    c.write_all(b"HELLO 3\r\n").await.unwrap();
+    let mut head = [0u8; 4];
+    c.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"%7\r\n");
+    let mut rest = vec![0u8; 4096];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), c.read(&mut rest)).await;
+    roundtrip(&mut c, b"GET nope\r\n", b"_\r\n").await;
+    roundtrip(&mut c, b"ZADD z 2.5 m\r\n", b":1\r\n").await;
+    roundtrip(&mut c, b"ZSCORE z m\r\n", b",2.5\r\n").await;
+    roundtrip(&mut c, b"HSET h a 1\r\n", b":1\r\n").await;
+    roundtrip(&mut c, b"HGETALL h\r\n", b"%1\r\n$1\r\na\r\n$1\r\n1\r\n").await;
+
+    // Pub/sub messages arrive as pushes for a RESP3 subscriber.
+    sub.write_all(b"HELLO 3\r\n").await.unwrap();
+    sub.read_exact(&mut head).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), sub.read(&mut rest)).await;
+    roundtrip(
+        &mut sub,
+        b"SUBSCRIBE news\r\n",
+        b">3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n",
+    )
+    .await;
+    roundtrip(&mut c, b"PUBLISH news hi\r\n", b":1\r\n").await;
+    let expect = b">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n";
+    let mut got = vec![0u8; expect.len()];
+    tokio::time::timeout(std::time::Duration::from_secs(2), sub.read_exact(&mut got))
+        .await
+        .expect("message delivered")
+        .unwrap();
+    assert_eq!(got, expect);
+    // ...and can run ordinary commands while subscribed.
+    roundtrip(&mut sub, b"GET nope\r\n", b"_\r\n").await;
+}
+
 mod blocking {
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};

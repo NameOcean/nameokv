@@ -34,6 +34,7 @@ function redis.log(level, ...)
 end
 function redis.setresp(v)
   if v ~= 2 and v ~= 3 then error('RESP version must be 2 or 3.', 0) end
+  native.setresp(v)
 end
 function redis.set_repl(_) end
 function redis.replicate_commands() return true end

@@ -3,8 +3,8 @@ use nameokv_protocol::Frame;
 use std::collections::HashMap;
 
 use super::{
-    Args, fmt_f64, index_range, lookup, lookup_or_create, not_float, not_integer, not_positive,
-    parse_f64, parse_i64, random_below, syntax_error, wrong_type,
+    Args, index_range, lookup, lookup_or_create, not_float, not_integer, not_positive, parse_f64,
+    parse_i64, random_below, syntax_error, wrong_type,
 };
 use crate::db::{Entry, Store, Value};
 use crate::zset::{Bound, LexBound, ZSet};
@@ -13,8 +13,9 @@ fn new_zset() -> Value {
     Value::ZSet(Box::default())
 }
 
+/// A score: a RESP3 double, a bulk string in RESP2.
 fn score_reply(score: f64) -> Frame {
-    Frame::Bulk(fmt_f64(score))
+    Frame::Double(score)
 }
 
 /// Parses a score range end: `1.5`, `(1.5` (exclusive), `-inf`, `+inf`.
@@ -335,6 +336,8 @@ fn select(s: &mut Store, key: &[u8], q: &RangeQuery) -> Result<Vec<(Vec<u8>, f64
     })
 }
 
+/// Members, or with scores `[[member, score], ...]` in RESP3 and
+/// `[member, score, ...]` in RESP2.
 fn members_reply(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Frame {
     let mut out = Vec::with_capacity(items.len() * if with_scores { 2 } else { 1 });
     for (member, score) in items {
@@ -343,7 +346,11 @@ fn members_reply(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Frame {
             out.push(score_reply(score));
         }
     }
-    Frame::Array(out)
+    if with_scores {
+        Frame::Pairs(out)
+    } else {
+        Frame::Array(out)
+    }
 }
 
 /// Replaces `dst` with a sorted set of `items` (deletes it if empty) and
@@ -407,7 +414,12 @@ pub(super) fn zpop(s: &mut Store, a: &Args, max: bool) -> Frame {
         out.push(score_reply(score));
     }
     s.remove_if_empty(&a[1]);
-    Frame::Array(out)
+    // With a count, RESP3 nests each pair; without, it's one flat pair.
+    if a.len() > 2 {
+        Frame::Pairs(out)
+    } else {
+        Frame::Array(out)
+    }
 }
 
 pub(super) fn zremrangebyscore(s: &mut Store, a: &Args) -> Frame {

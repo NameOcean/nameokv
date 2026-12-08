@@ -33,8 +33,8 @@ jobs:
 
   # Real client libraries and job queues against a release build. Suites
   # marked `expected-failure` need a feature NameoKV doesn't have yet
-  # (BullMQ: streams; Sidekiq 7+: RESP3); they run so the day they pass is
-  # visible, but don't fail the build.
+  # (BullMQ: streams); they run so the day they pass is visible, but don't
+  # fail the build.
   compat:
     needs: build
     runs-on: ubuntu-latest
@@ -50,7 +50,7 @@ jobs:
           - { suite: bullmq, lang: node, expected-failure: true }
           - { suite: go-redis, lang: go, expected-failure: false }
           - { suite: jedis, lang: java, expected-failure: false }
-          - { suite: sidekiq, lang: ruby, expected-failure: true }
+          - { suite: sidekiq, lang: ruby, expected-failure: false }
     name: compat (${{ matrix.suite }})
     steps:
       - uses: actions/checkout@v4

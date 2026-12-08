@@ -542,6 +542,13 @@ pub fn natives(lua: &Lua) -> Result<Table> {
             Ok(())
         })?,
     )?;
+    n.set(
+        "setresp",
+        lua.create_function(|_, v: i64| {
+            super::set_resp(v as u8);
+            Ok(())
+        })?,
+    )?;
     n.set("version", super::REFERENCE_VERSION)?;
     n.set("version_num", super::REFERENCE_VERSION_NUM)?;
     n.set("null", null())?;

@@ -360,5 +360,5 @@ pub(super) fn info(a: &Args, db: &Db, ks: &Keyspace) -> Frame {
     for name in ALL.iter().filter(|n| wanted.contains(n)) {
         section(&mut out, db, ks, name);
     }
-    Frame::bulk(out)
+    Frame::Verbatim(out.into_bytes())
 }

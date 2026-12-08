@@ -89,10 +89,10 @@ pub(super) fn invalid_name() -> Frame {
     Frame::error("ERR Client names cannot contain spaces, newlines or special characters.")
 }
 
-/// `HELLO [protover [AUTH username password] [SETNAME name]]`. Only RESP2
-/// is spoken so far; asking for 3 gets `NOPROTO`, and clients fall back.
+/// `HELLO [protover [AUTH username password] [SETNAME name]]`: switches
+/// the connection to RESP2 or RESP3 and describes the server.
 pub(super) fn hello(client: &mut Client, live: &Live, a: &Args) -> Frame {
-    let mut proto = 2;
+    let mut proto = if client.resp3() { 3 } else { 2 };
     if let Some(raw) = a.get(1) {
         proto = match std::str::from_utf8(raw)
             .ok()
@@ -145,15 +145,16 @@ pub(super) fn hello(client: &mut Client, live: &Live, a: &Args) -> Frame {
             .info
             .set_name((!name.is_empty()).then(|| name.clone()));
     }
-    if proto == 3 {
-        return Frame::error("NOPROTO unsupported protocol version");
-    }
+    client
+        .info
+        .resp3
+        .store(proto == 3, std::sync::atomic::Ordering::Relaxed);
     let field = |k: &str, v: Frame| [Frame::bulk(k.as_bytes()), v];
-    Frame::Array(
+    Frame::Map(
         [
             field("server", Frame::bulk("nameokv")),
             field("version", Frame::bulk(VERSION)),
-            field("proto", Frame::Integer(2)),
+            field("proto", Frame::Integer(proto)),
             field("id", Frame::Integer(client.id as i64)),
             field("mode", Frame::bulk("standalone")),
             field("role", Frame::bulk("master")),

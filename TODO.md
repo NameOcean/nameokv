@@ -11,7 +11,7 @@ the reference server.
 
 ## Done
 
-- [x] RESP2 protocol, pipelining, inline commands
+- [x] RESP2 and RESP3 protocols, pipelining, inline commands
 - [x] Strings, hashes, lists, sets, sorted sets, TTLs
 - [x] Pub/Sub (channels and patterns, slow-subscriber limit)
 - [x] RDB snapshots (reads v1–13, writes v11)
@@ -112,14 +112,14 @@ the reference server.
     Done 2026-12-08 (`compat/`, `fuzz/`, `scripts/soak.py`, CI jobs
     `compat` and `fuzz`, weekly `fuzz.yml`):
     - Passing: redis-py 8, Celery 5.7 (worker, broker and result backend),
-      ioredis 6, node-redis 6, go-redis v9, Jedis 8.
-    - Blocked, run in CI as allowed failures: **Sidekiq 8** (7+ requires
-      RESP3, refuses `protocol: 2`) and **BullMQ 6** (its scripts use
-      streams: `XADD`, `XREAD`, `XRANGE`, `XTRIM`, `XLEN`, `XDEL`).
-    - RESP3 also matters beyond Sidekiq: node-redis 6 defaults to it and
-      doesn't fall back (`NOPROTO`, then reconnects forever), so its suite
-      sets `RESP: 2`; redis-py 8 falls back but logs a warning per
-      connection; go-redis v9 falls back silently.
+      ioredis 6, node-redis 6, go-redis v9, Jedis 8, and Sidekiq 8 since
+      RESP3 landed (same day).
+    - Blocked, run in CI as an allowed failure: **BullMQ 6** (its scripts
+      use streams: `XADD`, `XREAD`, `XRANGE`, `XTRIM`, `XLEN`, `XDEL`).
+    - RESP3 was the other gap the suites found: Sidekiq 7+ refuses RESP2,
+      node-redis 6 asks for RESP3 and didn't fall back (`NOPROTO`, then
+      endless reconnects), redis-py 8 warned on every connection. Fixed by
+      implementing RESP3.
     - Fuzzing found one bug, fixed: a crafted RDB/`RESTORE` payload with a
       huge LZF output length made the loader reserve that much memory up
       front (abort). Then about 15M runs without findings.
@@ -138,7 +138,8 @@ the reference server.
 
 ## After MVP
 
-- RESP3 (`HELLO 3`, push messages, client-side caching / `CLIENT TRACKING`)
+- Client-side caching (`CLIENT TRACKING`, invalidation pushes); RESP3 itself is
+  done (2026-12-08)
 - TLS
 - Keyspace notifications
 - Streams (`XADD`, `XREAD`, consumer groups)

@@ -138,8 +138,14 @@ pub(super) fn hstrlen(s: &mut Store, a: &Args) -> Frame {
 
 /// `HGETALL`, `HKEYS` and `HVALS`.
 pub(super) fn hgetall(s: &mut Store, a: &Args, fields: bool, values: bool) -> Frame {
+    // HGETALL is a map in RESP3.
+    let wrap = if fields && values {
+        Frame::Map
+    } else {
+        Frame::Array
+    };
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
-        return Frame::Array(vec![]);
+        return wrap(vec![]);
     };
     let mut out = Vec::with_capacity(h.len() * (fields as usize + values as usize));
     for (f, v) in h.iter() {
@@ -150,7 +156,7 @@ pub(super) fn hgetall(s: &mut Store, a: &Args, fields: bool, values: bool) -> Fr
             out.push(Frame::Bulk(v.clone()));
         }
     }
-    Frame::Array(out)
+    wrap(out)
 }
 
 pub(super) fn hincrby(s: &mut Store, a: &Args) -> Frame {
@@ -355,7 +361,11 @@ pub(super) fn hrandfield(s: &mut Store, a: &Args) -> Frame {
                     out.push(Frame::Bulk(value.clone()));
                 }
             }
-            Frame::Array(out)
+            if with_values {
+                Frame::Pairs(out)
+            } else {
+                Frame::Array(out)
+            }
         }
     }
 }

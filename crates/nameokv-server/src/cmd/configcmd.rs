@@ -313,7 +313,7 @@ fn get(db: &Db, a: &Args) -> Frame {
             out.push(Frame::bulk(value(db, name)));
         }
     }
-    Frame::Array(out)
+    Frame::Map(out)
 }
 
 /// `CONFIG RESETSTAT`: command, error and connection counters, keyspace

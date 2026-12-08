@@ -46,7 +46,7 @@ use crate::db::{Db, Entry, Keyspace, Store, Value};
 use crate::pubsub::Client;
 
 /// What the connection should do after a command.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Outcome {
     Reply(Frame),
     /// Several replies to one command (e.g. one per channel for SUBSCRIBE).
@@ -215,7 +215,7 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
     let a = &args[..];
 
     // Connection-scoped commands: they don't touch the keyspace.
-    if client.in_subscriber_mode() {
+    if client.in_subscriber_mode() && !client.resp3() {
         if !pubsub::ALLOWED_WHILE_SUBSCRIBED.contains(&name.as_slice()) {
             return Outcome::Reply(pubsub::not_allowed_while_subscribed(&name));
         }
@@ -908,13 +908,7 @@ fn parse_f64(bytes: &[u8]) -> Option<f64> {
 /// Formats a float the way clients expect: shortest round-trip form,
 /// `inf`/`-inf` for infinities.
 fn fmt_f64(v: f64) -> Vec<u8> {
-    if v == f64::INFINITY {
-        b"inf".to_vec()
-    } else if v == f64::NEG_INFINITY {
-        b"-inf".to_vec()
-    } else {
-        format!("{v}").into_bytes()
-    }
+    nameokv_protocol::format_double(v).into_bytes()
 }
 
 /// Resolves Redis-style inclusive `start..=stop` indexes (negative counts

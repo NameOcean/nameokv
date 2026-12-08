@@ -22,7 +22,7 @@ must be installed first:
 | `redis-py` | redis-py 8 | `pip install -r compat/python/requirements.txt` |
 | `celery` | Celery 5.7, worker process, broker and result backend | same |
 | `ioredis` | ioredis 6 | `cd compat/node && npm ci` |
-| `node-redis` | node-redis 6 (pinned to RESP2) | same |
+| `node-redis` | node-redis 6 (RESP3, plus a RESP2 client) | same |
 | `bullmq` | BullMQ 6 | same |
 | `go-redis` | go-redis v9 | Go 1.23+ |
 | `jedis` | Jedis 8 | JDK 17, Maven |
@@ -30,14 +30,11 @@ must be installed first:
 
 Known gaps (2026-12-08):
 
-- **RESP3.** redis-py 8 and go-redis v9 try `HELLO 3` and fall back to
-  RESP2 (redis-py logs a warning per connection). node-redis 6 doesn't fall
-  back, so its suite sets `RESP: 2`. Sidekiq 7+ requires RESP3 and fails.
 - **Streams.** BullMQ's scripts use `XADD`, `XREAD`, `XRANGE` and `XTRIM`,
   so it fails until streams exist.
 
-CI runs every suite on each push (`.github/workflows/ci.yml`); the two
-blocked ones are allowed to fail.
+CI runs every suite on each push (`.github/workflows/ci.yml`); the
+blocked one is allowed to fail.
 
 ## Fuzzing and soak
 

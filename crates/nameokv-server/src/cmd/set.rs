@@ -28,10 +28,15 @@ pub(super) fn srem(s: &mut Store, a: &Args) -> Frame {
     Frame::Integer(removed as i64)
 }
 
+/// Members as a RESP3 set (an array in RESP2).
+fn set_reply(members: impl IntoIterator<Item = Vec<u8>>) -> Frame {
+    Frame::Set(members.into_iter().map(Frame::Bulk).collect())
+}
+
 pub(super) fn smembers(s: &mut Store, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_set_mut)) {
-        Some(set) => bulk_array(set.iter().cloned()),
-        None => Frame::Array(vec![]),
+        Some(set) => set_reply(set.iter().cloned()),
+        None => set_reply([]),
     }
 }
 
@@ -74,7 +79,7 @@ pub(super) fn spop(s: &mut Store, a: &Args) -> Frame {
     }
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return if count.is_some() {
-            Frame::Array(vec![])
+            set_reply([])
         } else {
             Frame::Null
         };
@@ -94,7 +99,7 @@ pub(super) fn spop(s: &mut Store, a: &Args) -> Frame {
                 set.remove(&m);
                 popped.push(m);
             }
-            bulk_array(popped)
+            set_reply(popped)
         }
     };
     s.remove_if_empty(&a[1]);
@@ -106,7 +111,7 @@ pub(super) fn srandmember(s: &mut Store, a: &Args) -> Frame {
     let count = tri!(parse_count(a));
     let Some(set) = tri!(lookup(s, &a[1], Value::as_set_mut)) else {
         return if count.is_some() {
-            Frame::Array(vec![])
+            set_reply([])
         } else {
             Frame::Null
         };
@@ -175,7 +180,7 @@ pub(super) fn combine(s: &mut Store, keys: &Args, op: Op, dest: Option<&Vec<u8>>
     });
 
     match dest {
-        None => bulk_array(result),
+        None => set_reply(result),
         Some(dest) => {
             let len = result.len();
             if len == 0 {

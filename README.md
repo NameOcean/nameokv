@@ -152,15 +152,19 @@ The keyspace, hashes and sets grow and shrink incrementally: a resize moves a fe
 - Scripts sent with `EVAL` are cached for `EVALSHA`; past 500 of them, the oldest are forgotten, as upstream. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`.
 - After `--busy-reply-threshold` (alias `--lua-time-limit`, default 5000 ms), other clients get `BUSY`. `SCRIPT KILL` then stops a script that hasn't written anything. Otherwise `UNKILLABLE` is returned, and only `SHUTDOWN NOSAVE` remains.
 
-Not supported: `FUNCTION`/`FCALL`, `SCRIPT DEBUG`, and `redis.setresp(3)`. Without pipelining, `EVAL` throughput is above the reference server's. Heavily pipelined `EVAL` from many clients reaches about 85-90% of its rate (measured 2026-12-08), because scripts move between CPU cores; thread-per-core sharding is on the roadmap.
+Not supported: `FUNCTION`/`FCALL` and `SCRIPT DEBUG`. `redis.setresp(3)` works: replies reach the script in RESP3 form (`nil`, `{map=...}`, `{set=...}`, `{double=...}`), and a script can return those tables, which RESP2 clients receive in their RESP2 form. Without pipelining, `EVAL` throughput is above the reference server's. Heavily pipelined `EVAL` from many clients reaches about 85-90% of its rate (measured 2026-12-08), because scripts move between CPU cores; thread-per-core sharding is on the roadmap.
+
+## RESP3
+
+`HELLO 3` switches a connection to RESP3, the protocol current clients ask for first (redis-py 8, node-redis 6, go-redis v9, and Sidekiq 7+, which requires it). Replies then use the RESP3 types where the reference server does, verified reply by reply against it (2026-12-08): maps for `HGETALL`, `CONFIG GET`, `HELLO`, `MEMORY STATS` and `COMMAND DOCS`; sets for `SMEMBERS`, `SINTER`/`SUNION`/`SDIFF` and `SPOP` with a count; doubles for scores (`ZSCORE`, `ZINCRBY`, `ZMSCORE`, `ZADD ... INCR`, `ZRANK ... WITHSCORE`); `[member, score]` pairs for `WITHSCORES`/`WITHVALUES` replies and popped members; verbatim text for `INFO`, `CLIENT INFO|LIST` and `MEMORY DOCTOR`; `_` for every null; push frames for pub/sub. `HELLO 2` or `RESET` goes back to RESP2. Not yet: client-side caching (`CLIENT TRACKING`).
 
 ## Pub/Sub
 
-Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed), and cleanup when a client disconnects.
+Channel and pattern subscriptions work as clients expect: confirmations per channel, `message`/`pmessage` pushes, subscriber mode (over RESP2 only pub/sub commands, `PING`, `QUIT` and `RESET` are allowed while subscribed; over RESP3 everything is, and messages arrive as push frames), and cleanup when a client disconnects.
 
 Each message is encoded once and shared by all its subscribers. A subscriber that stops reading is disconnected once more than **32 MB** of messages are waiting for it, the same as the reference server's default pub/sub output limit, so one slow consumer can't exhaust the server's memory.
 
-Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
+Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`).
 
 ## Introspection and runtime settings
 
@@ -184,7 +188,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DUMP` `RESTORE` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Scripting | `EVAL` `EVALSHA` `EVAL_RO` `EVALSHA_RO` `SCRIPT LOAD\|EXISTS\|FLUSH\|KILL\|HELP` |
-| Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2` (AUTH/SETNAME) `CLIENT` (all subcommands except `TRACKING`/`REPLY`/`CACHING`) |
+| Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2|3` (AUTH/SETNAME) `CLIENT` (all subcommands except `TRACKING`/`REPLY`/`CACHING`) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `MEMORY` `COMMAND` `CONFIG GET\|SET\|RESETSTAT\|REWRITE` `SLOWLOG` `TIME` `WAIT` `WAITAOF` |
@@ -195,7 +199,7 @@ Pipelining and inline commands are supported. A connection keeps the keyspace lo
 
 ## Compatibility testing
 
-Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend) end to end. BullMQ and Sidekiq suites run too but can't pass yet (see the roadmap). The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
+Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend) and Sidekiq end to end. A BullMQ suite runs too but can't pass until streams exist. The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
 
 ## Roadmap
 
@@ -210,7 +214,8 @@ Every push runs real client libraries against a release build, through their own
 - [x] Pub/Sub
 - [x] RDB snapshots (Redis/Valkey compatible)
 - [x] AOF persistence (Redis/Valkey 7+ multi-part format)
-- [ ] RESP3 (required by Sidekiq 7+; node-redis 6 needs `RESP: 2` without it)
+- [x] RESP3 (`HELLO 3`, maps, sets, doubles, push messages)
+- [ ] Client-side caching (`CLIENT TRACKING`)
 - [ ] Streams (required by BullMQ)
 - [ ] Thread-per-core sharded keyspace
 - [ ] Replication

@@ -8,13 +8,20 @@ fn run(db: &Db, parts: &[&str]) -> Frame {
     run_as(db, &mut client, parts)
 }
 
+/// The reply as the client sees it: RESP2 shapes unless the connection
+/// switched to RESP3 with `HELLO 3`.
 fn run_as(db: &Db, client: &mut Client, parts: &[&str]) -> Frame {
     let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
-    match execute(frame, db, client) {
+    let reply = match execute(frame, db, client) {
         Outcome::Reply(f) | Outcome::Close(f) => f,
         Outcome::Replies(fs) => Frame::Array(fs),
         Outcome::Silent => panic!("no reply"),
         Outcome::Block(_) => panic!("blocked"),
+    };
+    if client.resp3() {
+        reply
+    } else {
+        reply.into_resp2()
     }
 }
 
@@ -1295,6 +1302,109 @@ fn password_keeps_commands_out_until_auth() {
         Frame::ok()
     );
     assert_eq!(run_as(&db, &mut c, &["GET", "k"]), Frame::Null);
+}
+
+#[test]
+fn resp3_after_hello_3() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    let Frame::Map(fields) = run_as(&db, &mut c, &["HELLO", "3"]) else {
+        panic!("HELLO 3 replies with a map");
+    };
+    assert_eq!(fields[4..6], [bulk("proto"), Frame::Integer(3)]);
+    run_as(&db, &mut c, &["HSET", "h", "f", "v"]);
+    run_as(&db, &mut c, &["ZADD", "z", "1.5", "a", "2", "b"]);
+    run_as(&db, &mut c, &["SADD", "s", "m"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["HGETALL", "h"]),
+        Frame::Map(vec![bulk("f"), bulk("v")])
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["ZSCORE", "z", "a"]),
+        Frame::Double(1.5)
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["ZRANGE", "z", "0", "-1", "WITHSCORES"]),
+        Frame::Pairs(vec![
+            bulk("a"),
+            Frame::Double(1.5),
+            bulk("b"),
+            Frame::Double(2.0)
+        ])
+    );
+    // ZPOPMIN without a count is one flat pair, with a count nested pairs.
+    assert_eq!(
+        run_as(&db, &mut c, &["ZPOPMIN", "z"]),
+        Frame::Array(vec![bulk("a"), Frame::Double(1.5)])
+    );
+    assert!(matches!(
+        run_as(&db, &mut c, &["ZPOPMIN", "z", "1"]),
+        Frame::Pairs(_)
+    ));
+    assert_eq!(
+        run_as(&db, &mut c, &["SMEMBERS", "s"]),
+        Frame::Set(vec![bulk("m")])
+    );
+    assert!(matches!(
+        run_as(&db, &mut c, &["CONFIG", "GET", "port"]),
+        Frame::Map(_)
+    ));
+    assert!(matches!(
+        run_as(&db, &mut c, &["INFO", "server"]),
+        Frame::Verbatim(_)
+    ));
+    let Frame::Verbatim(info) = run_as(&db, &mut c, &["CLIENT", "INFO"]) else {
+        panic!("CLIENT INFO is verbatim text");
+    };
+    assert!(String::from_utf8_lossy(&info).contains(" resp=3 "));
+    // Lua: typed returns, and RESP3 conversions after redis.setresp(3).
+    assert_eq!(
+        run_as(&db, &mut c, &["EVAL", "return {double=2.5}", "0"]),
+        Frame::Double(2.5)
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["EVAL", "return true", "0"]),
+        Frame::Integer(1)
+    );
+    assert_eq!(
+        run_as(&db, &mut c, &["EVAL", "redis.setresp(3); return true", "0"]),
+        Frame::Boolean(true)
+    );
+    assert_eq!(
+        run_as(
+            &db,
+            &mut c,
+            &[
+                "EVAL",
+                "redis.setresp(3); return redis.call('hgetall', 'h').map.f",
+                "0"
+            ]
+        ),
+        bulk("v")
+    );
+    assert_eq!(
+        run_as(
+            &db,
+            &mut c,
+            &[
+                "EVAL",
+                "redis.setresp(3); return tostring(redis.call('get', 'nope'))",
+                "0"
+            ]
+        ),
+        bulk("nil")
+    );
+    // A subscribed RESP3 connection can still run commands.
+    run_as(&db, &mut c, &["SUBSCRIBE", "ch"]);
+    assert_eq!(run_as(&db, &mut c, &["GET", "nope"]), Frame::Null);
+    assert_eq!(run_as(&db, &mut c, &["PING"]), Frame::Simple("PONG".into()));
+    // RESET goes back to RESP2.
+    run_as(&db, &mut c, &["RESET"]);
+    assert!(!c.resp3());
+    assert_eq!(
+        run_as(&db, &mut c, &["HGETALL", "h"]),
+        Frame::Array(vec![bulk("f"), bulk("v")])
+    );
 }
 
 #[test]

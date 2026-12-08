@@ -122,16 +122,19 @@ pub(super) fn memory(ks: &mut Keyspace, current: usize, a: &Args) -> Frame {
                 None => Frame::Null,
             }
         }
-        (b"DOCTOR", 2) => Frame::bulk(
-            "No problems detected. (NameoKV tracks memory with a counting allocator; \
-             see INFO memory.)",
+        (b"DOCTOR", 2) => Frame::Verbatim(
+            b"No problems detected. (NameoKV tracks memory with a counting allocator; \
+              see INFO memory.)"
+                .to_vec(),
         ),
-        (b"MALLOC-STATS", 2) => Frame::bulk("Stats not supported for the current allocator"),
+        (b"MALLOC-STATS", 2) => {
+            Frame::Verbatim(b"Stats not supported for the current allocator".to_vec())
+        }
         (b"PURGE", 2) => Frame::ok(),
         (b"STATS", 2) => {
             let used = crate::alloc::used_memory() as i64;
             let peak = crate::alloc::peak_memory() as i64;
-            Frame::Array(vec![
+            Frame::Map(vec![
                 Frame::bulk("peak.allocated"),
                 Frame::Integer(peak),
                 Frame::bulk("total.allocated"),

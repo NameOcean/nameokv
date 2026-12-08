@@ -1,7 +1,13 @@
-//! RESP2 parser and encoder for NameoKV.
+//! RESP parser and encoder for NameoKV.
 //!
 //! [`parse`] is incremental: it returns `Ok(None)` when the buffer does not yet
 //! hold a complete frame, so callers can read more bytes and try again.
+//!
+//! Replies are built with the richer RESP3 types (maps, sets, doubles, ...)
+//! and [`Frame::encode`] writes them in either protocol: RESP3 as is, RESP2
+//! downgraded the way the reference server does (a map becomes a flat
+//! array, a double a bulk string, and so on). Clients only ever send arrays
+//! of bulk strings, so the parser reads RESP2.
 
 use std::fmt;
 
@@ -12,17 +18,34 @@ pub const MAX_ARRAY_LEN: i64 = 1024 * 1024;
 /// Longest inline command line accepted.
 pub const MAX_INLINE_LEN: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
     Simple(String),
     Error(String),
     Integer(i64),
     Bulk(Vec<u8>),
-    /// `$-1\r\n`
+    /// `$-1\r\n` (RESP3: `_\r\n`)
     Null,
     Array(Vec<Frame>),
-    /// `*-1\r\n`
+    /// `*-1\r\n` (RESP3: `_\r\n`)
     NullArray,
+    /// Keys and values, alternating. RESP3 map; RESP2 flat array.
+    Map(Vec<Frame>),
+    /// RESP3 set; RESP2 array.
+    Set(Vec<Frame>),
+    /// Keys and values, alternating, sent as RESP3 two-element arrays
+    /// (`[[member, score], ...]`) or a RESP2 flat array.
+    Pairs(Vec<Frame>),
+    /// RESP3 double; RESP2 bulk string of the same text.
+    Double(f64),
+    /// RESP3 boolean; RESP2 integer 1 or 0.
+    Boolean(bool),
+    /// RESP3 verbatim string of format `txt`; RESP2 bulk string.
+    Verbatim(Vec<u8>),
+    /// RESP3 big number (decimal digits); RESP2 bulk string.
+    BigNumber(String),
+    /// RESP3 out-of-band push (pub/sub); RESP2 array.
+    Push(Vec<Frame>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,32 +205,108 @@ impl Frame {
         Frame::Bulk(bytes.into())
     }
 
-    /// Appends the RESP encoding of this frame to `out`.
+    /// Appends the RESP2 encoding of this frame to `out`.
     pub fn write_to(&self, out: &mut Vec<u8>) {
+        self.encode(out, false);
+    }
+
+    /// Appends this frame to `out` in RESP3 if `resp3`, else in RESP2.
+    pub fn encode(&self, out: &mut Vec<u8>, resp3: bool) {
         match self {
             Frame::Simple(s) => line(out, b'+', s.as_bytes()),
             Frame::Error(s) => line(out, b'-', s.as_bytes()),
             Frame::Integer(n) => line(out, b':', n.to_string().as_bytes()),
-            Frame::Bulk(b) => {
-                line(out, b'$', b.len().to_string().as_bytes());
-                out.extend_from_slice(b);
-                out.extend_from_slice(b"\r\n");
-            }
+            Frame::Bulk(b) => blob(out, b'$', b),
+            Frame::Null if resp3 => out.extend_from_slice(b"_\r\n"),
             Frame::Null => out.extend_from_slice(b"$-1\r\n"),
+            Frame::NullArray if resp3 => out.extend_from_slice(b"_\r\n"),
             Frame::NullArray => out.extend_from_slice(b"*-1\r\n"),
-            Frame::Array(items) => {
-                line(out, b'*', items.len().to_string().as_bytes());
+            Frame::Array(items) => aggregate(out, b'*', items, resp3),
+            Frame::Map(items) if resp3 => {
+                line(out, b'%', (items.len() / 2).to_string().as_bytes());
                 for item in items {
-                    item.write_to(out);
+                    item.encode(out, resp3);
                 }
             }
+            Frame::Map(items) => aggregate(out, b'*', items, resp3),
+            Frame::Set(items) => aggregate(out, if resp3 { b'~' } else { b'*' }, items, resp3),
+            Frame::Pairs(items) if resp3 => {
+                line(out, b'*', (items.len() / 2).to_string().as_bytes());
+                for pair in items.chunks(2) {
+                    aggregate(out, b'*', pair, resp3);
+                }
+            }
+            Frame::Pairs(items) => aggregate(out, b'*', items, resp3),
+            Frame::Double(v) if resp3 => line(out, b',', format_double(*v).as_bytes()),
+            Frame::Double(v) => blob(out, b'$', format_double(*v).as_bytes()),
+            Frame::Boolean(b) if resp3 => {
+                out.extend_from_slice(if *b { b"#t\r\n" } else { b"#f\r\n" })
+            }
+            Frame::Boolean(b) => out.extend_from_slice(if *b { b":1\r\n" } else { b":0\r\n" }),
+            Frame::Verbatim(text) if resp3 => {
+                line(out, b'=', (text.len() + 4).to_string().as_bytes());
+                out.extend_from_slice(b"txt:");
+                out.extend_from_slice(text);
+                out.extend_from_slice(b"\r\n");
+            }
+            Frame::Verbatim(text) => blob(out, b'$', text),
+            Frame::BigNumber(n) if resp3 => line(out, b'(', n.as_bytes()),
+            Frame::BigNumber(n) => blob(out, b'$', n.as_bytes()),
+            Frame::Push(items) => aggregate(out, if resp3 { b'>' } else { b'*' }, items, resp3),
         }
     }
 
+    /// RESP2 encoding.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         self.write_to(&mut out);
         out
+    }
+
+    /// The frame a RESP2 client sees: the RESP3-only types replaced by
+    /// their RESP2 forms, recursively. Encoding the result in RESP2 gives
+    /// the same bytes as encoding `self`.
+    pub fn into_resp2(self) -> Frame {
+        let all = |items: Vec<Frame>| items.into_iter().map(Frame::into_resp2).collect();
+        match self {
+            Frame::Array(items)
+            | Frame::Map(items)
+            | Frame::Set(items)
+            | Frame::Pairs(items)
+            | Frame::Push(items) => Frame::Array(all(items)),
+            Frame::Double(v) => Frame::Bulk(format_double(v).into_bytes()),
+            Frame::Boolean(b) => Frame::Integer(b as i64),
+            Frame::Verbatim(text) => Frame::Bulk(text),
+            Frame::BigNumber(n) => Frame::Bulk(n.into_bytes()),
+            other => other,
+        }
+    }
+}
+
+/// How doubles are written, in both protocols: the shortest text that
+/// reads back as the same value, and `inf`, `-inf`, `nan`.
+pub fn format_double(v: f64) -> String {
+    if v.is_nan() {
+        "nan".into()
+    } else if v == f64::INFINITY {
+        "inf".into()
+    } else if v == f64::NEG_INFINITY {
+        "-inf".into()
+    } else {
+        format!("{v}")
+    }
+}
+
+fn blob(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
+    line(out, kind, body.len().to_string().as_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn aggregate(out: &mut Vec<u8>, kind: u8, items: &[Frame], resp3: bool) {
+    line(out, kind, items.len().to_string().as_bytes());
+    for item in items {
+        item.encode(out, resp3);
     }
 }
 
@@ -310,5 +409,50 @@ mod tests {
             b"*7\r\n+OK\r\n-ERR x\r\n:7\r\n$2\r\nhi\r\n$-1\r\n*-1\r\n*0\r\n"
         );
         assert_eq!(parse(&bytes).unwrap(), Some((frame, bytes.len())));
+    }
+
+    fn enc(f: &Frame, resp3: bool) -> String {
+        let mut out = Vec::new();
+        f.encode(&mut out, resp3);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn resp3_types_and_their_resp2_forms() {
+        let map = Frame::Map(vec![bulk("a"), Frame::Integer(1)]);
+        assert_eq!(enc(&map, true), "%1\r\n$1\r\na\r\n:1\r\n");
+        assert_eq!(enc(&map, false), "*2\r\n$1\r\na\r\n:1\r\n");
+        let set = Frame::Set(vec![bulk("x")]);
+        assert_eq!(enc(&set, true), "~1\r\n$1\r\nx\r\n");
+        assert_eq!(enc(&set, false), "*1\r\n$1\r\nx\r\n");
+        let pairs = Frame::Pairs(vec![bulk("m"), Frame::Double(1.5)]);
+        assert_eq!(enc(&pairs, true), "*1\r\n*2\r\n$1\r\nm\r\n,1.5\r\n");
+        assert_eq!(enc(&pairs, false), "*2\r\n$1\r\nm\r\n$3\r\n1.5\r\n");
+        assert_eq!(enc(&Frame::Double(f64::INFINITY), true), ",inf\r\n");
+        assert_eq!(enc(&Frame::Double(-2.0), false), "$2\r\n-2\r\n");
+        assert_eq!(enc(&Frame::Boolean(true), true), "#t\r\n");
+        assert_eq!(enc(&Frame::Boolean(false), false), ":0\r\n");
+        assert_eq!(enc(&Frame::Null, true), "_\r\n");
+        assert_eq!(enc(&Frame::NullArray, true), "_\r\n");
+        assert_eq!(enc(&Frame::NullArray, false), "*-1\r\n");
+        let v = Frame::Verbatim(b"hi".to_vec());
+        assert_eq!(enc(&v, true), "=6\r\ntxt:hi\r\n");
+        assert_eq!(enc(&v, false), "$2\r\nhi\r\n");
+        assert_eq!(enc(&Frame::BigNumber("12".into()), true), "(12\r\n");
+        let push = Frame::Push(vec![bulk("message")]);
+        assert_eq!(enc(&push, true), ">1\r\n$7\r\nmessage\r\n");
+        assert_eq!(enc(&push, false), "*1\r\n$7\r\nmessage\r\n");
+    }
+
+    #[test]
+    fn into_resp2_matches_resp2_encoding() {
+        let f = Frame::Array(vec![
+            Frame::Map(vec![bulk("k"), Frame::Set(vec![Frame::Double(0.5)])]),
+            Frame::Pairs(vec![bulk("a"), Frame::Double(2.0)]),
+            Frame::Boolean(true),
+            Frame::Verbatim(b"t".to_vec()),
+            Frame::Push(vec![Frame::BigNumber("9".into())]),
+        ]);
+        assert_eq!(f.clone().into_resp2().to_bytes(), f.to_bytes());
     }
 }

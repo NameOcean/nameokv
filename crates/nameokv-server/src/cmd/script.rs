@@ -44,31 +44,103 @@ fn err_table(lua: &Lua, msg: &str) -> mlua::Result<Value> {
     Ok(Value::Table(t))
 }
 
-/// A command reply as scripts see it.
+/// A command reply as scripts see it: in RESP2 form unless the script
+/// asked for RESP3 with `redis.setresp(3)`.
 fn to_lua(lua: &Lua, frame: Frame) -> mlua::Result<Value> {
+    if crate::script::resp() == 3 {
+        to_lua3(lua, frame)
+    } else {
+        to_lua2(lua, frame.into_resp2())
+    }
+}
+
+fn to_lua2(lua: &Lua, frame: Frame) -> mlua::Result<Value> {
     Ok(match frame {
-        Frame::Simple(s) => {
-            let t = lua.create_table()?;
-            t.raw_set("ok", s)?;
-            Value::Table(t)
-        }
+        Frame::Simple(s) => single(lua, "ok", s)?,
         Frame::Error(e) => err_table(lua, &e)?,
         Frame::Integer(i) => Value::Number(i as f64),
         Frame::Bulk(b) => Value::String(lua.create_string(&b)?),
         Frame::Null | Frame::NullArray => Value::Boolean(false),
-        Frame::Array(items) => {
-            let t = lua.create_table_with_capacity(items.len(), 0)?;
-            for (i, item) in items.into_iter().enumerate() {
-                t.raw_set(i + 1, to_lua(lua, item)?)?;
+        Frame::Array(items) => list(lua, items, to_lua2)?,
+        // `into_resp2` leaves none of these.
+        other => to_lua2(lua, other.into_resp2())?,
+    })
+}
+
+/// RESP3 replies: null is `nil`, and maps, sets, doubles, big numbers and
+/// verbatim strings arrive as one-field tables, as upstream.
+fn to_lua3(lua: &Lua, frame: Frame) -> mlua::Result<Value> {
+    Ok(match frame {
+        Frame::Simple(s) => single(lua, "ok", s)?,
+        Frame::Error(e) => err_table(lua, &e)?,
+        Frame::Integer(i) => Value::Number(i as f64),
+        Frame::Bulk(b) => Value::String(lua.create_string(&b)?),
+        Frame::Null | Frame::NullArray => Value::Nil,
+        Frame::Array(items) | Frame::Push(items) => list(lua, items, to_lua3)?,
+        Frame::Pairs(items) => {
+            let t = lua.create_table_with_capacity(items.len() / 2, 0)?;
+            let mut items = items.into_iter();
+            let mut i = 1;
+            while let (Some(k), Some(v)) = (items.next(), items.next()) {
+                t.raw_set(i, list(lua, vec![k, v], to_lua3)?)?;
+                i += 1;
             }
             Value::Table(t)
+        }
+        Frame::Map(items) => {
+            let m = lua.create_table()?;
+            let mut items = items.into_iter();
+            while let (Some(k), Some(v)) = (items.next(), items.next()) {
+                m.raw_set(to_lua3(lua, k)?, to_lua3(lua, v)?)?;
+            }
+            single(lua, "map", m)?
+        }
+        Frame::Set(items) => {
+            let m = lua.create_table()?;
+            for item in items {
+                m.raw_set(to_lua3(lua, item)?, true)?;
+            }
+            single(lua, "set", m)?
+        }
+        Frame::Double(v) => single(lua, "double", v)?,
+        Frame::Boolean(b) => Value::Boolean(b),
+        Frame::BigNumber(n) => single(lua, "big_number", n)?,
+        Frame::Verbatim(text) => {
+            let v = lua.create_table()?;
+            v.raw_set("format", "txt")?;
+            v.raw_set("string", lua.create_string(&text)?)?;
+            single(lua, "verbatim_string", v)?
         }
     })
 }
 
-/// A script's return value as a reply.
+/// `{key = value}`.
+fn single(lua: &Lua, key: &str, value: impl mlua::IntoLua) -> mlua::Result<Value> {
+    let t = lua.create_table()?;
+    t.raw_set(key, value)?;
+    Ok(Value::Table(t))
+}
+
+fn list(
+    lua: &Lua,
+    items: Vec<Frame>,
+    each: fn(&Lua, Frame) -> mlua::Result<Value>,
+) -> mlua::Result<Value> {
+    let t = lua.create_table_with_capacity(items.len(), 0)?;
+    for (i, item) in items.into_iter().enumerate() {
+        t.raw_set(i + 1, each(lua, item)?)?;
+    }
+    Ok(Value::Table(t))
+}
+
+/// A script's return value as a reply. Tables with a `double`, `map`,
+/// `set`, `big_number` or `verbatim_string` field become those RESP3
+/// types (downgraded for RESP2 clients when encoded); booleans are RESP3
+/// booleans only after `redis.setresp(3)`.
 fn to_frame(v: &Value) -> Frame {
+    let resp3 = crate::script::resp() == 3;
     match v {
+        Value::Boolean(b) if resp3 => Frame::Boolean(*b),
         Value::Boolean(true) => Frame::Integer(1),
         Value::Integer(i) => Frame::Integer(*i),
         // Truncates, saturating like the C cast does in practice.
@@ -80,6 +152,35 @@ fn to_frame(v: &Value) -> Frame {
             }
             if let Ok(Value::String(s)) = t.raw_get::<Value>("ok") {
                 return Frame::Simple(single_line(&s.to_string_lossy()));
+            }
+            match t.raw_get::<Value>("double") {
+                Ok(Value::Number(n)) => return Frame::Double(n),
+                Ok(Value::Integer(n)) => return Frame::Double(n as f64),
+                _ => {}
+            }
+            if let Ok(Value::String(s)) = t.raw_get::<Value>("big_number") {
+                return Frame::BigNumber(s.to_string_lossy());
+            }
+            if let Ok(Value::Table(m)) = t.raw_get::<Value>("map") {
+                let mut items = Vec::new();
+                for (k, v) in m.pairs::<Value, Value>().flatten() {
+                    items.push(to_frame(&k));
+                    items.push(to_frame(&v));
+                }
+                return Frame::Map(items);
+            }
+            if let Ok(Value::Table(m)) = t.raw_get::<Value>("set") {
+                let items = m
+                    .pairs::<Value, Value>()
+                    .flatten()
+                    .map(|(k, _)| to_frame(&k))
+                    .collect();
+                return Frame::Set(items);
+            }
+            if let Ok(Value::Table(v)) = t.raw_get::<Value>("verbatim_string") {
+                if let Ok(Value::String(s)) = v.raw_get::<Value>("string") {
+                    return Frame::Verbatim(s.as_bytes().to_vec());
+                }
             }
             let mut items = Vec::new();
             for i in 1.. {

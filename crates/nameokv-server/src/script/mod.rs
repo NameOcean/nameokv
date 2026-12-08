@@ -141,6 +141,22 @@ impl Control {
     }
 }
 
+thread_local! {
+    /// The protocol the running script chose with `redis.setresp`: how
+    /// `redis.call` replies are converted to Lua, and how Lua booleans are
+    /// returned. Each script starts at 2.
+    static RESP: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+}
+
+/// The running script's `redis.setresp` choice.
+pub fn resp() -> u8 {
+    RESP.with(|r| r.get())
+}
+
+pub fn set_resp(v: u8) {
+    RESP.with(|r| r.set(v));
+}
+
 pub struct State {
     pub lua: Lua,
     /// `run(f)`: calls `f` under the error handler.
@@ -325,6 +341,7 @@ impl State {
         func: &Function,
         control: &Control,
     ) -> (mlua::Result<mlua::MultiValue>, bool) {
+        set_resp(2);
         control.start();
         let result = self.runner.call::<mlua::MultiValue>(func.clone());
         let killed = control.stop();

@@ -1,7 +1,7 @@
 # Sidekiq end to end: an embedded Sidekiq with NameoKV as its store.
 # Covers enqueue, scheduled jobs (the poller's sorted-set scan), retries
-# through the retry set, and the stats/API views. Sidekiq 7+ requires RESP3
-# (HELLO 3), so this suite fails until NameoKV supports it.
+# through the retry set, and the stats/API views. Sidekiq 7+ speaks only
+# RESP3 (HELLO 3).
 require "sidekiq"
 require "sidekiq/api"
 
@@ -40,7 +40,7 @@ end
 
 def check(cond, msg) = (raise "check failed: #{msg}" unless cond)
 
-Sidekiq.redis { |r| r.call("FLUSHDB") }
+RedisClient.new(url: URL).call("FLUSHDB")
 embed = Sidekiq.configure_embed do |c|
   c.redis = REDIS
   c.concurrency = 3

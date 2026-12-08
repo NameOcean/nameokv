@@ -320,7 +320,7 @@ async fn serve_client(
                                 return Ok(());
                             };
                             client.info.waiter.store(0, Ordering::Relaxed);
-                            reply.write_to(&mut output);
+                            reply.encode(&mut output, client.resp3());
                             // Carry on with whatever was pipelined behind
                             // the blocking command.
                             after = run_commands(&mut input, &mut output, db, client);
@@ -329,10 +329,11 @@ async fn serve_client(
                 }
             }
             Event::Message(msg) => {
-                output.extend_from_slice(&msg);
+                let resp3 = client.resp3();
+                push_message(&mut output, &msg, resp3);
                 while output.len() < PUSH_BATCH_BYTES {
                     match inbox.try_recv() {
-                        Some(msg) => output.extend_from_slice(&msg),
+                        Some(msg) => push_message(&mut output, &msg, resp3),
                         None => break,
                     }
                 }
@@ -435,6 +436,18 @@ enum After {
     Paused,
 }
 
+/// Appends a pub/sub message. Messages are encoded once, as RESP2 arrays,
+/// for all subscribers; a RESP3 subscriber gets the same bytes with the
+/// push type byte in front instead.
+fn push_message(output: &mut Vec<u8>, msg: &[u8], resp3: bool) {
+    if resp3 && msg.first() == Some(&b'*') {
+        output.push(b'>');
+        output.extend_from_slice(&msg[1..]);
+    } else {
+        output.extend_from_slice(msg);
+    }
+}
+
 /// Runs every complete command in `input` (pipelining), appending replies to
 /// `output`, until the input runs out, a command closes the connection or a
 /// command blocks.
@@ -466,21 +479,21 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
                 // CLIENT KILL of this very client: reply, then close.
                 if client.info.is_killed() {
                     if let Outcome::Reply(reply) | Outcome::Close(reply) = outcome {
-                        reply.write_to(output);
+                        reply.encode(output, client.resp3());
                     }
                     after = After::Close;
                     break;
                 }
                 match outcome {
-                    Outcome::Reply(reply) => reply.write_to(output),
+                    Outcome::Reply(reply) => reply.encode(output, client.resp3()),
                     Outcome::Replies(replies) => {
                         for reply in replies {
-                            reply.write_to(output);
+                            reply.encode(output, client.resp3());
                         }
                     }
                     Outcome::Silent => {}
                     Outcome::Close(reply) => {
-                        reply.write_to(output);
+                        reply.encode(output, client.resp3());
                         after = After::Close;
                         break;
                     }

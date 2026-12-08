@@ -51,6 +51,8 @@ pub struct ClientInfo {
     pub waiter: AtomicU64,
     pub no_evict: AtomicBool,
     pub no_touch: AtomicBool,
+    /// Speaks RESP3 (after `HELLO 3`) instead of RESP2.
+    pub resp3: AtomicBool,
     killed: AtomicBool,
     pub net_in: AtomicU64,
     pub net_out: AtomicU64,
@@ -81,6 +83,7 @@ impl ClientInfo {
             waiter: AtomicU64::new(0),
             no_evict: AtomicBool::new(false),
             no_touch: AtomicBool::new(false),
+            resp3: AtomicBool::new(false),
             killed: AtomicBool::new(false),
             net_in: AtomicU64::new(0),
             net_out: AtomicU64::new(0),
@@ -175,7 +178,7 @@ impl ClientInfo {
             "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={flags} db={} sub={} \
              psub={} ssub=0 multi={multi} watch={} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 \
              rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={cmd} user=default \
-             redir=-1 resp=2 lib-name={} lib-ver={} io-thread=0 tot-net-in={} tot-net-out={} \
+             redir=-1 resp={} lib-name={} lib-ver={} io-thread=0 tot-net-in={} tot-net-out={} \
              tot-cmds={}",
             self.id,
             self.addr,
@@ -188,6 +191,11 @@ impl ClientInfo {
             self.sub.load(Ordering::Relaxed),
             self.psub.load(Ordering::Relaxed),
             self.watch.load(Ordering::Relaxed),
+            if self.resp3.load(Ordering::Relaxed) {
+                3
+            } else {
+                2
+            },
             text(&self.lib_name),
             text(&self.lib_ver),
             self.net_in.load(Ordering::Relaxed),

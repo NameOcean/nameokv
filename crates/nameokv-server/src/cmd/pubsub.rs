@@ -1,9 +1,13 @@
+use std::sync::atomic::Ordering;
+
 use nameokv_protocol::Frame;
 
 use super::{Args, Outcome, bulk_array, syntax_error, wrong_args};
 use crate::pubsub::{Client, Hub};
 
-/// Commands a connection in subscriber mode may still run (RESP2 rule).
+/// Commands a RESP2 connection in subscriber mode may still run; a RESP3
+/// connection may run anything, since pushes can't be confused with
+/// replies there.
 pub(super) const ALLOWED_WHILE_SUBSCRIBED: &[&[u8]] = &[
     b"SUBSCRIBE",
     b"UNSUBSCRIBE",
@@ -22,7 +26,7 @@ pub(super) fn not_allowed_while_subscribed(name: &[u8]) -> Frame {
 }
 
 fn confirmation(kind: &str, target: Option<&[u8]>, count: usize) -> Frame {
-    Frame::Array(vec![
+    Frame::Push(vec![
         Frame::bulk(kind),
         target.map_or(Frame::Null, Frame::bulk),
         Frame::Integer(count as i64),
@@ -123,5 +127,6 @@ pub(super) fn reset(client: &mut Client) -> Frame {
         client.punsubscribe(&pattern);
     }
     client.db = 0;
+    client.info.resp3.store(false, Ordering::Relaxed);
     Frame::Simple("RESET".into())
 }

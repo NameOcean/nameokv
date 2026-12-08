@@ -180,9 +180,9 @@ fn docs_frame(m: &Meta) -> Frame {
             subs.push(docs_frame(s));
         }
         fields.push(Frame::bulk("subcommands"));
-        fields.push(Frame::Array(subs));
+        fields.push(Frame::Map(subs));
     }
-    Frame::Array(fields)
+    Frame::Map(fields)
 }
 
 /// The key arguments of a full command line `a` (name first).
@@ -292,7 +292,7 @@ pub(super) fn command(a: &Args) -> Frame {
                 out.push(Frame::bulk(m.name));
                 out.push(docs_frame(m));
             }
-            Frame::Array(out)
+            Frame::Map(out)
         }
         b"LIST" => list(a),
         b"GETKEYS" | b"GETKEYSANDFLAGS" => {

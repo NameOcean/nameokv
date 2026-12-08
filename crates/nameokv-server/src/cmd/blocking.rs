@@ -293,7 +293,7 @@ fn try_serve(
                     b"ZPOPMIN".to_vec()
                 };
                 match run(ks, client, vec![cmd, k.clone(), count_arg(count)]) {
-                    Frame::Array(flat) => {
+                    Frame::Pairs(flat) => {
                         let pairs = flat.chunks(2).map(|p| Frame::Array(p.to_vec())).collect();
                         Frame::Array(vec![Frame::Bulk(k), Frame::Array(pairs)])
                     }

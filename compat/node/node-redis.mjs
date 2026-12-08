@@ -1,7 +1,6 @@
 // node-redis against NameoKV: typed commands, MULTI/WATCH, isolated
 // clients for blocking pops, scan iterators, pub/sub and scripts.
-// node-redis 6 speaks RESP3 by default and does not fall back, so the
-// client is pinned to RESP2 until NameoKV supports HELLO 3.
+// node-redis 6 speaks RESP3 by default; a second client checks RESP2.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createClient, defineScript, WatchError } from "redis";
@@ -12,7 +11,6 @@ let r;
 before(async () => {
   r = createClient({
     url,
-    RESP: 2,
     scripts: {
       addAndGet: defineScript({
         NUMBER_OF_KEYS: 1,
@@ -95,6 +93,25 @@ test("pub/sub", async () => {
   assert.equal(await r.publish("news", "hi"), 1);
   assert.deepEqual(await got, ["news", "hi"]);
   await sub.quit();
+});
+
+test("RESP3 reply types", async () => {
+  // In RESP3, node-redis maps HGETALL to an object, scores to numbers.
+  await r.hSet("h3", { a: "1" });
+  assert.deepEqual({ ...(await r.hGetAll("h3")) }, { a: "1" });
+  await r.zAdd("z3", [{ score: 1.5, value: "m" }]);
+  assert.equal(await r.zScore("z3", "m"), 1.5);
+  assert.equal(await r.zScore("z3", "nope"), null);
+  assert.match(await r.clientInfo().then((i) => String(i.resp ?? "")), /^3?$/);
+});
+
+test("RESP2 client still works", async () => {
+  const r2 = createClient({ url, RESP: 2 });
+  await r2.connect();
+  await r2.hSet("h2", { a: "1" });
+  assert.deepEqual({ ...(await r2.hGetAll("h2")) }, { a: "1" });
+  assert.equal(await r2.zScore("z3", "m"), 1.5);
+  await r2.quit();
 });
 
 test("info and client commands", async () => {

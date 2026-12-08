@@ -135,7 +135,7 @@ pub(super) fn client(a: &Args, db: &Db, client: &mut Client, ks: Option<&mut Key
                 introspect::slot(b"CLIENT", a),
                 crate::clients::now_ms(),
             );
-            Frame::bulk(format!("{}\n", client.info.line()))
+            Frame::Verbatim(format!("{}\n", client.info.line()).into_bytes())
         }
         b"list" => {
             super::note_client_state(
@@ -266,7 +266,7 @@ fn list(a: &Args, hub: &crate::pubsub::Hub) -> Frame {
         out.push_str(&c.line());
         out.push('\n');
     }
-    Frame::bulk(out)
+    Frame::Verbatim(out.into_bytes())
 }
 
 /// `CLIENT KILL`; also says whether the caller killed itself.
