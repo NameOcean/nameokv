@@ -166,11 +166,11 @@ memtier() {
   t0=$(cpu_ticks); w0=$(date +%s.%N)
   times=$(docker run --rm --network host --cpuset-cpus "$CLIENT_CPUS" -v "$RAW:/out" \
     --entrypoint bash "$MEMTIER_IMAGE" -c \
-    'n=$1; shift; memtier_benchmark "$@" >"/out/$n.log" 2>&1; rc=$?; times | tail -1; exit $rc' _ "$name" \
+    'n=$1; shift; memtier_benchmark "$@" >"/out/$n.log" 2>&1; rc=$?; times >"/out/$n.times"; tail -1 "/out/$n.times"; exit $rc' _ "$name" \
     -s 127.0.0.1 -p "$PORT" --protocol=redis --hide-histogram \
     --print-percentiles=50,99,99.9,100 --json-out-file="/out/$name.json" "$@" \
     2>&1) || { echo "memtier failed ($name):" >&2; tail -20 "$RAW/$name.log" >&2 || true; echo "$times" >&2; exit 1; }
-  # `times` printed "<user>m<sec>s <sys>m<sec>s" for the memtier process.
+  # `times` (not in a pipe: a subshell has no children) printed "<user>m<sec>s <sys>m<sec>s" for the memtier process.
   t1=$(cpu_ticks); w1=$(date +%s.%N)
   MT_SERVER_CPU=$(awk -v a="$t0" -v b="$t1" -v w0="$w0" -v w1="$w1" -v hz="$(getconf CLK_TCK)" \
     'BEGIN { printf "%.0f", (b - a) / hz / (w1 - w0) * 100 }')
