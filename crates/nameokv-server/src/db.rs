@@ -131,6 +131,11 @@ pub struct Store {
     expiries: BTreeSet<(Instant, Vec<u8>)>,
     /// Every key of `map` (sharing its bytes), for SCAN and RANDOMKEY.
     index: ScanIndex,
+    /// Reads of read-only commands that found their key, or didn't.
+    pub hits: u64,
+    pub misses: u64,
+    /// Keys deleted because their TTL passed.
+    pub expired: u64,
 }
 
 impl std::fmt::Debug for Store {
@@ -147,9 +152,27 @@ impl Store {
     /// expired, and records the access for eviction.
     pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let now = Instant::now();
-        let entry = self.live(key, now)?;
-        entry.access = crate::evict::on_access(entry.access, now);
-        Some(entry)
+        let flags = crate::stats::flags();
+        let counting = flags & crate::stats::COUNT_READS != 0;
+        if self.map.get(key).is_some_and(|e| e.is_expired(now)) {
+            self.remove(key);
+            self.expired += 1;
+            self.misses += counting as u64;
+            return None;
+        }
+        match self.map.get_mut(key) {
+            Some(entry) => {
+                self.hits += counting as u64;
+                if flags & crate::stats::NO_TOUCH == 0 {
+                    entry.access = crate::evict::on_access(entry.access, now);
+                }
+                Some(entry)
+            }
+            None => {
+                self.misses += counting as u64;
+                None
+            }
+        }
     }
 
     /// Like `get`, without counting as an access (`OBJECT`).
@@ -160,6 +183,7 @@ impl Store {
     fn live(&mut self, key: &[u8], now: Instant) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.is_expired(now)) {
             self.remove(key);
+            self.expired += 1;
             return None;
         }
         self.map.get_mut(key)
@@ -328,6 +352,7 @@ impl Store {
         for key in found {
             if self.map.get(&key).is_some_and(|e| e.is_expired(now)) {
                 self.remove(&key);
+                self.expired += 1;
             } else {
                 live.push(key.to_vec());
             }
@@ -361,6 +386,7 @@ impl Store {
             }
             if let Some((_, key)) = self.expiries.pop_first() {
                 self.unlink(&key);
+                self.expired += 1;
             }
         }
     }
@@ -491,6 +517,23 @@ impl Keyspace {
             .get(&(db, key.to_vec()))
             .map(|q| q.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Keys someone is `WATCH`ing.
+    pub fn watched_keys(&self) -> usize {
+        self.watches.len()
+    }
+
+    /// Keys some blocked client waits on.
+    pub fn blocking_keys(&self) -> usize {
+        self.blocked_on.len()
+    }
+
+    /// Totals of the keyspace hit/miss and expired counters.
+    pub fn read_stats(&self) -> (u64, u64, u64) {
+        self.dbs.iter().fold((0, 0, 0), |(h, m, e), s| {
+            (h + s.hits, m + s.misses, e + s.expired)
+        })
     }
 
     pub fn blocked_count(&self) -> usize {
@@ -633,6 +676,7 @@ pub struct Db {
     /// The Lua engine, created on first use.
     scripting: Arc<OnceLock<crate::script::Engine>>,
     script_control: Arc<crate::script::Control>,
+    stats: Arc<crate::stats::Stats>,
 }
 
 impl Default for Db {
@@ -654,6 +698,7 @@ impl Db {
             hub: Arc::default(),
             scripting: Arc::default(),
             script_control: Arc::default(),
+            stats: Arc::default(),
         }
     }
 
@@ -665,6 +710,10 @@ impl Db {
     /// Running-script state; doesn't create the engine.
     pub fn script_control(&self) -> &crate::script::Control {
         &self.script_control
+    }
+
+    pub fn stats(&self) -> &crate::stats::Stats {
+        &self.stats
     }
 
     pub fn hub(&self) -> &Arc<Hub> {

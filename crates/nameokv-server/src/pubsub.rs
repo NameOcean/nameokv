@@ -70,6 +70,8 @@ pub struct Hub {
     next_client_id: AtomicU64,
     /// Network connections currently open.
     pub connected: AtomicUsize,
+    /// The network clients, for `CLIENT LIST` / `KILL` / `PAUSE`.
+    pub clients: crate::clients::Registry,
 }
 
 fn add(map: &mut Subscribers, key: &[u8], id: u64, sub: &Subscriber) {
@@ -160,8 +162,8 @@ pub struct Client {
     pub waiter: Option<u64>,
     /// False until a client of a password-protected server sends `AUTH`.
     pub authenticated: bool,
-    /// Set with `CLIENT SETNAME` or `HELLO ... SETNAME`.
-    pub name: Option<Vec<u8>>,
+    /// What other connections can see of this one (name, flags, ...).
+    pub info: Arc<crate::clients::ClientInfo>,
     /// While a script runs: whether its `MULTI` was written to the AOF
     /// yet (`Some(true)` also inside `EXEC`, which wrote its own).
     pub script_multi: Option<bool>,
@@ -197,7 +199,19 @@ impl Inbox {
 }
 
 impl Client {
+    /// A client not attached to a network connection (AOF loading, tests).
     pub fn new(hub: Arc<Hub>) -> (Client, Inbox) {
+        Client::with_addr(hub, String::new(), String::new(), -1)
+    }
+
+    /// A network client, listed by `CLIENT LIST` until dropped.
+    pub fn connection(hub: Arc<Hub>, addr: String, laddr: String, fd: i64) -> (Client, Inbox) {
+        let (client, inbox) = Client::with_addr(Arc::clone(&hub), addr, laddr, fd);
+        hub.clients.add(Arc::clone(&client.info));
+        (client, inbox)
+    }
+
+    fn with_addr(hub: Arc<Hub>, addr: String, laddr: String, fd: i64) -> (Client, Inbox) {
         let (tx, rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let overflowed = Arc::new(AtomicBool::new(false));
@@ -209,7 +223,13 @@ impl Client {
             tx: crate::tx::Tx::default(),
             waiter: None,
             authenticated: true,
-            name: None,
+            info: Arc::new(crate::clients::ClientInfo::new(
+                id,
+                addr,
+                laddr,
+                fd,
+                Arc::clone(&kill),
+            )),
             script_multi: None,
             hub,
             me: Subscriber {
@@ -232,6 +252,11 @@ impl Client {
 
     pub fn hub(&self) -> &Arc<Hub> {
         &self.hub
+    }
+
+    /// Channels and patterns this connection is subscribed to.
+    pub fn subscriptions(&self) -> (usize, usize) {
+        (self.channels.len(), self.patterns.len())
     }
 
     /// Channels plus patterns this connection is subscribed to.
@@ -280,6 +305,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.hub.clients.remove(self.id);
         if self.channels.is_empty() && self.patterns.is_empty() {
             return;
         }

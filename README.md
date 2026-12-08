@@ -92,7 +92,7 @@ Any successful write command on a watched key counts as a change, even one that 
 - **Protected mode** (on by default, `--protected-mode no` to turn off): without a password, connections from anywhere but loopback are refused with `-DENIED`, so binding to `0.0.0.0` by mistake doesn't expose the data.
 - `--maxclients <n>` (default 10000): further connections get `-ERR max number of clients reached` and are closed.
 - `--timeout <secs>` (default 0, off): idle clients are closed. Subscribers and blocked clients are left alone.
-- `INFO` reports `connected_clients`, `maxclients` and `blocked_clients`; `CONFIG GET` shows the settings.
+- `INFO` reports `connected_clients`, `maxclients` and `blocked_clients`; `CONFIG GET` shows the settings and `CONFIG SET` changes them at runtime.
 
 Only the `default` user exists, as with `requirepass` upstream; ACL users are planned after the MVP. Pass `--requirepass` from a file or secret store rather than typing it where shell history keeps it: until the configuration file arrives, it is visible in the process list.
 
@@ -141,6 +141,14 @@ Each message is encoded once and shared by all its subscribers. A subscriber tha
 
 Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 
+## Introspection and runtime settings
+
+- `CLIENT LIST|INFO|KILL|SETNAME|GETNAME|SETINFO|ID|PAUSE|UNPAUSE|UNBLOCK|NO-EVICT|NO-TOUCH|GETREDIR|HELP` behave like the reference server, including the `CLIENT LIST` line format and both `CLIENT KILL` forms. `CLIENT PAUSE ... WRITE` holds back writes (and `EVAL`, `PUBLISH`, `EXEC` with writes), stops expiry and eviction; reads go on.
+- `COMMAND`, `COMMAND COUNT|INFO|DOCS|LIST [FILTERBY ...]|GETKEYS|GETKEYSANDFLAGS` answer from metadata generated from the reference server (`scripts/gen_command_meta.py`). Key specs and documentation text are not included.
+- `INFO` has the server, clients, memory, persistence, stats, replication (a master with no replicas), cpu, modules, commandstats, errorstats, cluster and keyspace sections, with `default`, `all` and `everything`.
+- Command statistics count execution time with the keyspace lock held, and calls refused before running (wrong arity, `NOAUTH`, `OOM`, ...) as rejected, like the reference server. `SLOWLOG GET|LEN|RESET` records slow commands (`slowlog-log-slower-than`, `slowlog-max-len`).
+- `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `timeout`, `maxclients`, `protected-mode`, `requirepass`, `busy-reply-threshold` (`lua-time-limit`), `save`, `appendfsync`, `slowlog-*` and `hz` at runtime; every pair is validated before any is applied. Listen address, data paths and `databases` are immutable. `CONFIG RESETSTAT` resets the counters; `CONFIG REWRITE` says there is no config file.
+
 ## Supported commands (v0.1)
 
 | Group | Commands |
@@ -153,10 +161,10 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`) and RESP3 push messages.
 | Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Scripting | `EVAL` `EVALSHA` `EVAL_RO` `EVALSHA_RO` `SCRIPT LOAD\|EXISTS\|FLUSH\|KILL\|HELP` |
-| Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2` (AUTH/SETNAME) `CLIENT ID\|SETNAME\|GETNAME` (other subcommands stubbed) |
+| Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2` (AUTH/SETNAME) `CLIENT` (all subcommands except `TRACKING`/`REPLY`/`CACHING`) |
 | Pub/Sub | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB CHANNELS\|NUMSUB\|NUMPAT` `RESET` |
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
-| Server | `INFO` `MEMORY` `COMMAND` (stub) `CONFIG GET` |
+| Server | `INFO` `MEMORY` `COMMAND` `CONFIG GET\|SET\|RESETSTAT\|REWRITE` `SLOWLOG` `TIME` |
 
 Pipelining and inline commands are supported. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 

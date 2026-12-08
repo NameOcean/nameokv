@@ -11,10 +11,15 @@ macro_rules! tri {
 }
 mod auth;
 mod blocking;
+mod clientcmd;
+mod configcmd;
 mod hash;
+mod info;
+mod introspect;
 mod keys;
 mod list;
 mod memory;
+pub mod meta;
 mod multi;
 mod persistence;
 mod pubsub;
@@ -31,6 +36,7 @@ mod tests;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::atomic::Ordering;
 
 use nameokv_protocol::Frame;
 
@@ -56,21 +62,137 @@ type Args = [Vec<u8>];
 const ANY: usize = usize::MAX;
 
 pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
-    let args = match into_args(frame) {
+    let mut args = match into_args(frame) {
         Ok(args) => args,
         Err(reply) => return Outcome::Reply(reply),
     };
-    let Some(name) = args.first() else {
+    if args.is_empty() {
         return Outcome::Silent;
+    }
+    let name = args[0].to_ascii_uppercase();
+    // Unknown commands and unknown subcommands are refused before they
+    // run: no statistics, no slow log (as in the reference server).
+    let slot = introspect::slot(&name, &args)
+        .filter(|&s| introspect::slot_meta(s).subs.is_empty() || args.len() < 2);
+    let slot_flags = slot.map_or(0, introspect::slot_flags);
+    let queuing =
+        client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice());
+    let mut flags = 0;
+    if slot_flags & introspect::READONLY != 0 {
+        flags |= crate::stats::COUNT_READS;
+    }
+    if name != b"TOUCH" && client.info.no_touch.load(Ordering::Relaxed) {
+        flags |= crate::stats::NO_TOUCH;
+    }
+    crate::stats::set_flags(flags);
+    let outcome = execute_args(&mut args, name, db, client);
+    crate::stats::set_flags(0);
+    // Timed from when the keyspace lock was taken (commands that don't
+    // take it are too quick to time).
+    let end = std::time::Instant::now();
+    let elapsed = crate::stats::take_ran().map_or(std::time::Duration::ZERO, |start| end - start);
+
+    let stats = db.stats();
+    let error = match &outcome {
+        Outcome::Reply(Frame::Error(e)) | Outcome::Close(Frame::Error(e)) => Some(e.as_str()),
+        _ => None,
+    };
+    if let Some(e) = error {
+        stats.record_error(e);
+    }
+    let result = match error {
+        None => crate::stats::Result::Ok,
+        Some(e) if queuing || is_rejection(e) => crate::stats::Result::Rejected,
+        Some(_) => crate::stats::Result::Failed,
+    };
+    // A queued command counts when EXEC runs it.
+    if slot.is_some() && !(queuing && error.is_none()) {
+        stats.record(slot, elapsed, result);
+        if stats.is_slow(elapsed) && slot_flags & introspect::SKIP_SLOWLOG == 0 {
+            let name = client.info.name().unwrap_or_default();
+            stats.log_slow(&args, elapsed, &client.info.addr, name);
+        }
+    }
+    note_client_state(client, slot, crate::clients::ms_at(end));
+    outcome
+}
+
+/// Errors given before a command runs (it counts as rejected, not failed).
+fn is_rejection(e: &str) -> bool {
+    ["NOAUTH", "OOM", "MISCONF", "BUSY", "NOPERM", "EXECABORT"]
+        .iter()
+        .any(|code| e.split(' ').next() == Some(code))
+        || e.starts_with("ERR wrong number of arguments")
+        || e.starts_with("ERR Can't execute")
+}
+
+/// Publishes what `CLIENT LIST` shows of this connection.
+fn note_client_state(client: &Client, slot: Option<usize>, now_ms: u64) {
+    let info = &client.info;
+    info.after_command(slot, now_ms);
+    info.db.store(client.db, Ordering::Relaxed);
+    let multi = client.tx.queued.as_ref().map_or(-1, |q| q.len() as i64);
+    info.multi.store(multi, Ordering::Relaxed);
+    info.watch.store(client.tx.watched.len(), Ordering::Relaxed);
+    let (sub, psub) = client.subscriptions();
+    info.sub.store(sub, Ordering::Relaxed);
+    info.psub.store(psub, Ordering::Relaxed);
+    info.waiter
+        .store(client.waiter.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Whether a `CLIENT PAUSE` in `mode` holds back the command line `frame`
+/// from `client` (writes, and what may cause writes, in `WRITE` mode).
+pub fn held_by_pause(mode: crate::clients::PauseMode, frame: &Frame, client: &Client) -> bool {
+    if mode == crate::clients::PauseMode::All {
+        return true;
+    }
+    let Frame::Array(items) = frame else {
+        return false;
+    };
+    let Some(Frame::Bulk(name)) = items.first() else {
+        return false;
     };
     let name = name.to_ascii_uppercase();
+    // Queued commands wait for EXEC, which is held if any of them writes.
+    if client.tx.queued.is_some() {
+        return name == b"EXEC"
+            && client
+                .tx
+                .queued
+                .as_ref()
+                .is_some_and(|q| q.iter().any(|c| pause_writes(&c[0].to_ascii_uppercase())));
+    }
+    pause_writes(&name)
+}
+
+fn pause_writes(name: &[u8]) -> bool {
+    may_write(name) || matches!(name, b"EVAL" | b"EVALSHA" | b"PUBLISH")
+}
+
+/// Number of statistics slots: commands and their subcommands.
+pub fn stat_slots() -> usize {
+    introspect::slots()
+}
+
+/// The lowercase name (`get`, `client|list`) of a statistics slot.
+pub fn command_name(slot: usize) -> &'static str {
+    introspect::slot_meta(slot).name
+}
+
+/// Parses a decimal integer argument the way commands do.
+pub fn parse_int(raw: &[u8]) -> Option<i64> {
+    parse_i64(raw)
+}
+
+fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Client) -> Outcome {
     if name == b"QUIT" {
         return Outcome::Close(Frame::ok());
     }
     if !client.authenticated && !auth::NO_AUTH.contains(&name.as_slice()) {
-        return Outcome::Reply(auth::refuse(&name, &args));
+        return Outcome::Reply(auth::refuse(&name, args));
     }
-    if let Some(outcome) = wait_for_script(&name, &args, db) {
+    if let Some(outcome) = wait_for_script(&name, args, db) {
         return outcome;
     }
     if let Some(reply) = enforce_maxmemory(&name, db, client) {
@@ -79,9 +201,9 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
     // Inside MULTI, everything but the transaction commands is queued (as
     // typed: relative expiries are resolved when EXEC runs them).
     if client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice()) {
-        return Outcome::Reply(multi::queue(client, &name, args));
+        return Outcome::Reply(multi::queue(client, &name, std::mem::take(args)));
     }
-    let args = normalize_relative_expiry(args);
+    *args = normalize_relative_expiry(std::mem::take(args));
     // Normalizing may rename the command (SETEX becomes SET).
     let name = if args[0].eq_ignore_ascii_case(&name) {
         name
@@ -108,11 +230,13 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         b"PUBSUB" => return Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
         b"RESET" => {
             multi::clear(db, client);
-            client.authenticated = auth::starts_authenticated(&db.persistence().config);
-            client.name = None;
+            client.authenticated = auth::starts_authenticated(&db.persistence().live);
+            client.info.set_name(None);
+            client.info.no_touch.store(false, Ordering::Relaxed);
+            client.info.no_evict.store(false, Ordering::Relaxed);
             return Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client)));
         }
-        b"CLIENT" => return Outcome::Reply(arity(a, 2, ANY, |a| server::client(a, client))),
+        b"CLIENT" => return clientcmd::client(a, db, client, None),
         b"MULTI" => return Outcome::Reply(arity(a, 1, 1, |_| multi::multi(client))),
         b"EXEC" => return Outcome::Reply(arity(a, 1, 1, |_| multi::exec(db, client))),
         b"DISCARD" => return Outcome::Reply(arity(a, 1, 1, |_| multi::discard(db, client))),
@@ -128,12 +252,14 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
         ));
     }
     let mut ks = db.lock();
+    let start = std::time::Instant::now();
     let outcome = if blocking::BLOCKING.contains(&name.as_slice()) {
         blocking::start(&name, a, &mut ks, db, client)
     } else {
         Outcome::Reply(run_locked(&name, a, &mut ks, db, client))
     };
     blocking::serve_ready(&mut ks, db);
+    crate::stats::note_ran(start);
     outcome
 }
 
@@ -161,7 +287,7 @@ fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
     if control.busy_for() < crate::script::RELEASE_AFTER {
         return None;
     }
-    let threshold = std::time::Duration::from_millis(db.persistence().config.busy_reply_threshold);
+    let threshold = std::time::Duration::from_millis(db.persistence().live.busy_reply_threshold());
     let wait = || {
         while control.running() {
             if control.busy_for() >= threshold {
@@ -189,11 +315,15 @@ fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
 /// `OOM` (a queued one fails its transaction; an `EXEC` holding one is
 /// discarded).
 fn enforce_maxmemory(name: &[u8], db: &Db, client: &mut Client) -> Option<Frame> {
-    let cfg = &db.persistence().config;
-    if !crate::evict::over_limit(cfg) {
+    let live = &db.persistence().live;
+    if !crate::evict::over_limit(live) {
         return None;
     }
-    let freed = memory::make_room(&mut db.lock(), db, |_| crate::evict::over_limit(cfg));
+    // Keys must not change while clients are paused.
+    if db.hub().clients.paused().is_some() {
+        return None;
+    }
+    let freed = memory::make_room(&mut db.lock(), db, |_| crate::evict::over_limit(live));
     if freed {
         return None;
     }
@@ -255,14 +385,19 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
     let keyspace_reply = match name {
         b"PUBLISH" => Some(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
         b"PUBSUB" => Some(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
-        b"CLIENT" => Some(arity(a, 2, ANY, |a| server::client(a, client))),
-        b"AUTH" => Some(arity(a, 2, ANY, |a| auth::auth(client, &p.config, a))),
-        b"HELLO" => Some(arity(a, 1, ANY, |a| auth::hello(client, &p.config, a))),
+        b"CLIENT" => Some(match clientcmd::client(a, db, client, Some(&mut *ks)) {
+            Outcome::Reply(f) | Outcome::Close(f) => f,
+            _ => Frame::ok(),
+        }),
+        b"AUTH" => Some(arity(a, 2, ANY, |a| auth::auth(client, &p.live, a))),
+        b"HELLO" => Some(arity(a, 1, ANY, |a| auth::hello(client, &p.live, a))),
         b"SELECT" => Some(arity(a, 2, 2, |a| server::select(ks, client, a))),
         b"MOVE" => Some(arity(a, 3, 3, |a| keys::move_key(ks, current, a))),
         b"SWAPDB" => Some(arity(a, 3, 3, |a| keys::swapdb(ks, a))),
         b"FLUSHALL" => Some(arity(a, 1, 2, |_| { ks.clear(); Frame::ok() })),
-        b"INFO" => Some(server::info(ks, p, db.hub().connected.load(std::sync::atomic::Ordering::Relaxed))),
+        b"INFO" => Some(info::info(a, db, ks)),
+        b"SLOWLOG" => Some(arity(a, 2, ANY, |a| db.stats().slowlog_command(a))),
+        b"CONFIG" => Some(arity(a, 2, ANY, |a| configcmd::config(a, db, ks))),
         b"MEMORY" => Some(arity(a, 2, ANY, |a| memory::memory(ks, current, a))),
         b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => Some(arity(a, 3, ANY, |a| script::eval(name, a, ks, db, client))),
         b"SCRIPT" => Some(arity(a, 2, ANY, |a| script::script(db, a))),
@@ -348,8 +483,8 @@ fn dispatch(
         // connection / server
         b"PING" => arity(a, 1, 2, server::ping),
         b"ECHO" => arity(a, 2, 2, |a| Frame::bulk(a[1].clone())),
-        b"COMMAND" => server::command(a),
-        b"CONFIG" => arity(a, 2, ANY, |a| server::config(a, &p.config)),
+        b"COMMAND" => introspect::command(a),
+        b"TIME" => arity(a, 1, 1, |_| introspect::time()),
         b"DBSIZE" => arity(a, 1, 1, |_| Frame::Integer(s.len() as i64)),
         b"FLUSHDB" => arity(a, 1, 2, |_| { s.clear(); Frame::ok() }),
         b"LASTSAVE" => arity(a, 1, 1, |_| persistence::lastsave(p)),

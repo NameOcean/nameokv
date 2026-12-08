@@ -1,6 +1,8 @@
 //! Server configuration.
 
 use std::path::PathBuf;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// "Snapshot after `seconds` if at least `changes` writes happened."
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +11,8 @@ pub struct SavePoint {
     pub changes: u64,
 }
 
+/// Startup settings. Those `CONFIG SET` can change at runtime are copied
+/// into [`Live`] (`Persistence::live`), which is what the server reads.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -58,6 +62,14 @@ pub enum Fsync {
 }
 
 impl Fsync {
+    pub fn from_u8(n: u8) -> Fsync {
+        match n {
+            0 => Fsync::Always,
+            1 => Fsync::EverySec,
+            _ => Fsync::No,
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Fsync, String> {
         match s.to_ascii_lowercase().as_str() {
             "always" => Ok(Fsync::Always),
@@ -161,6 +173,133 @@ pub fn parse_save_points(s: &str) -> Result<Vec<SavePoint>, String> {
             changes: p[1],
         })
         .collect())
+}
+
+/// The settings `CONFIG SET` can change while the server runs.
+pub struct Live {
+    maxmemory: AtomicU64,
+    maxmemory_policy: RwLock<crate::evict::Policy>,
+    maxmemory_samples: AtomicUsize,
+    timeout: AtomicU64,
+    maxclients: AtomicUsize,
+    protected_mode: AtomicBool,
+    requirepass: RwLock<Option<String>>,
+    busy_reply_threshold: AtomicU64,
+    save_points: RwLock<Vec<SavePoint>>,
+    appendfsync: std::sync::atomic::AtomicU8,
+    hz: AtomicU64,
+}
+
+fn read<T: Clone>(l: &RwLock<T>) -> T {
+    l.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn write<T>(l: &RwLock<T>, v: T) {
+    *l.write().unwrap_or_else(|p| p.into_inner()) = v;
+}
+
+impl Live {
+    pub fn new(cfg: &Config) -> Live {
+        Live {
+            maxmemory: AtomicU64::new(cfg.maxmemory),
+            maxmemory_policy: RwLock::new(cfg.maxmemory_policy),
+            maxmemory_samples: AtomicUsize::new(cfg.maxmemory_samples),
+            timeout: AtomicU64::new(cfg.timeout),
+            maxclients: AtomicUsize::new(cfg.maxclients),
+            protected_mode: AtomicBool::new(cfg.protected_mode),
+            requirepass: RwLock::new(cfg.requirepass.clone()),
+            busy_reply_threshold: AtomicU64::new(cfg.busy_reply_threshold),
+            save_points: RwLock::new(cfg.save_points.clone()),
+            appendfsync: std::sync::atomic::AtomicU8::new(cfg.appendfsync as u8),
+            hz: AtomicU64::new(10),
+        }
+    }
+
+    pub fn maxmemory(&self) -> u64 {
+        self.maxmemory.load(Ordering::Relaxed)
+    }
+    pub fn set_maxmemory(&self, v: u64) {
+        self.maxmemory.store(v, Ordering::Relaxed);
+    }
+    pub fn maxmemory_policy(&self) -> crate::evict::Policy {
+        read(&self.maxmemory_policy)
+    }
+    pub fn set_maxmemory_policy(&self, v: crate::evict::Policy) {
+        crate::evict::set_lfu(v.is_lfu());
+        write(&self.maxmemory_policy, v);
+    }
+    pub fn maxmemory_samples(&self) -> usize {
+        self.maxmemory_samples.load(Ordering::Relaxed)
+    }
+    pub fn set_maxmemory_samples(&self, v: usize) {
+        self.maxmemory_samples.store(v, Ordering::Relaxed);
+    }
+    /// Idle client timeout in seconds (0 = never).
+    pub fn timeout(&self) -> u64 {
+        self.timeout.load(Ordering::Relaxed)
+    }
+    pub fn set_timeout(&self, v: u64) {
+        self.timeout.store(v, Ordering::Relaxed);
+    }
+    pub fn maxclients(&self) -> usize {
+        self.maxclients.load(Ordering::Relaxed)
+    }
+    pub fn set_maxclients(&self, v: usize) {
+        self.maxclients.store(v, Ordering::Relaxed);
+    }
+    pub fn protected_mode(&self) -> bool {
+        self.protected_mode.load(Ordering::Relaxed)
+    }
+    pub fn set_protected_mode(&self, v: bool) {
+        self.protected_mode.store(v, Ordering::Relaxed);
+    }
+    pub fn requirepass(&self) -> Option<String> {
+        read(&self.requirepass)
+    }
+    pub fn set_requirepass(&self, v: Option<String>) {
+        write(&self.requirepass, v);
+    }
+    pub fn has_password(&self) -> bool {
+        self.requirepass
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+    /// Milliseconds a script runs before other clients get `BUSY`.
+    pub fn busy_reply_threshold(&self) -> u64 {
+        self.busy_reply_threshold.load(Ordering::Relaxed)
+    }
+    pub fn set_busy_reply_threshold(&self, v: u64) {
+        self.busy_reply_threshold.store(v, Ordering::Relaxed);
+    }
+    pub fn save_points(&self) -> Vec<SavePoint> {
+        read(&self.save_points)
+    }
+    pub fn set_save_points(&self, v: Vec<SavePoint>) {
+        write(&self.save_points, v);
+    }
+    pub fn appendfsync(&self) -> Fsync {
+        Fsync::from_u8(self.appendfsync.load(Ordering::Relaxed))
+    }
+    pub fn set_appendfsync(&self, v: Fsync) {
+        self.appendfsync.store(v as u8, Ordering::Relaxed);
+    }
+    /// Background task frequency (reported only; the tasks here run on
+    /// their own timers).
+    pub fn hz(&self) -> u64 {
+        self.hz.load(Ordering::Relaxed)
+    }
+    pub fn set_hz(&self, v: u64) {
+        self.hz.store(v, Ordering::Relaxed);
+    }
+    /// The `save` setting as `"<seconds> <changes> ..."`.
+    pub fn save_string(&self) -> String {
+        self.save_points()
+            .iter()
+            .map(|p| format!("{} {}", p.seconds, p.changes))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 #[cfg(test)]

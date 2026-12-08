@@ -23,10 +23,11 @@ pub(super) fn make_room(
     db: &Db,
     mut over: impl FnMut(&Keyspace) -> bool,
 ) -> bool {
-    let cfg = &db.persistence().config;
+    let p = db.persistence();
     let mut helper: Option<(Client, crate::pubsub::Inbox)> = None;
     while over(ks) {
-        let Some((d, key)) = evict::pick(ks, cfg.maxmemory_policy, cfg.maxmemory_samples) else {
+        let Some((d, key)) = evict::pick(ks, p.live.maxmemory_policy(), p.live.maxmemory_samples())
+        else {
             return false;
         };
         let (client, _) = helper.get_or_insert_with(|| Client::new(db.hub().clone()));

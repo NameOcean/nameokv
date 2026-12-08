@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::alloc;
-use crate::config::Config;
 use crate::db::{Entry, Keyspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,8 +210,9 @@ fn score(entry: &Entry, now: Instant) -> u64 {
 pub const POOL_SIZE: usize = 16;
 
 /// Whether the server is above its memory limit.
-pub fn over_limit(cfg: &Config) -> bool {
-    cfg.maxmemory > 0 && alloc::used_memory() as u64 > cfg.maxmemory
+pub fn over_limit(live: &crate::config::Live) -> bool {
+    let max = live.maxmemory();
+    max > 0 && alloc::used_memory() as u64 > max
 }
 
 /// Commands refused while over the limit (when eviction can't help): the

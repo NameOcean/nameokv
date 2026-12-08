@@ -147,7 +147,7 @@ fn call(
     if limits.read_only && may_write(&name) {
         return fail("ERR Write commands are not allowed from read-only scripts.");
     }
-    if !limits.allow_oom && evict::deny_oom(&name) && evict::over_limit(&db.persistence().config) {
+    if !limits.allow_oom && evict::deny_oom(&name) && evict::over_limit(&db.persistence().live) {
         return fail("OOM command not allowed when used memory > 'maxmemory'.");
     }
     let argv = normalize_relative_expiry(argv);
@@ -276,8 +276,11 @@ pub(super) fn eval(
         read_only: name.ends_with(b"_RO") || flags.no_writes,
         allow_oom: flags.allow_oom,
     };
-    let cfg = &db.persistence().config;
-    if flags.shebang && !flags.allow_oom && !flags.no_writes && evict::over_limit(cfg) {
+    if flags.shebang
+        && !flags.allow_oom
+        && !flags.no_writes
+        && evict::over_limit(&db.persistence().live)
+    {
         return super::memory::oom();
     }
     if let Err(e) = st.set_args(&a[3..3 + numkeys], &a[3 + numkeys..]) {

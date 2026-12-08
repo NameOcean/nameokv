@@ -1259,7 +1259,7 @@ fn locked_db() -> (Db, Client) {
         ..crate::config::Config::in_memory()
     });
     let (mut client, _inbox) = Client::new(db.hub().clone());
-    client.authenticated = starts_authenticated(&db.persistence().config);
+    client.authenticated = starts_authenticated(&db.persistence().live);
     (db, client)
 }
 
@@ -1873,4 +1873,310 @@ fn scripts_work_inside_transactions() {
     );
     run_as(&db, &mut c, &["INCR", "n"]);
     assert_eq!(run_as(&db, &mut c, &["EXEC"]), ints(&[1, 2]));
+}
+
+fn text(f: Frame) -> String {
+    match f {
+        Frame::Bulk(b) => String::from_utf8(b).unwrap(),
+        other => panic!("not a bulk string: {other:?}"),
+    }
+}
+
+#[test]
+fn config_get_and_set() {
+    let db = Db::new();
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "maxmemory*"]),
+        Frame::Array(vec![
+            bulk("maxmemory"),
+            bulk("0"),
+            bulk("maxmemory-policy"),
+            bulk("noeviction"),
+            bulk("maxmemory-samples"),
+            bulk("5"),
+        ])
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "CONFIG",
+                "SET",
+                "maxmemory",
+                "10mb",
+                "maxmemory-policy",
+                "allkeys-lru"
+            ]
+        ),
+        Frame::ok()
+    );
+    assert_eq!(db.persistence().live.maxmemory(), 10 * 1024 * 1024);
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "maxmemory-policy"]),
+        Frame::Array(vec![bulk("maxmemory-policy"), bulk("allkeys-lru")])
+    );
+    // Nothing applies when one pair is bad.
+    assert_eq!(
+        err_text(run(
+            &db,
+            &["CONFIG", "SET", "timeout", "5", "maxmemory", "lots"]
+        )),
+        "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value"
+    );
+    assert_eq!(db.persistence().live.timeout(), 0);
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "SET", "maxmemory-samples", "0"])),
+        "ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument must be between 1 and 64 inclusive"
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "SET", "timeout", "x"])),
+        "ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer"
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "SET", "port", "1"])),
+        "ERR CONFIG SET failed (possibly related to argument 'port') - can't set immutable config"
+    );
+    assert_eq!(
+        err_text(run(
+            &db,
+            &[
+                "CONFIG",
+                "SET",
+                "lua-time-limit",
+                "1",
+                "busy-reply-threshold",
+                "2"
+            ]
+        )),
+        "ERR CONFIG SET failed (possibly related to argument 'busy-reply-threshold') - duplicate parameter"
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "SET", "foo", "1"])),
+        "ERR Unknown option or number of arguments for CONFIG SET - 'foo'"
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "SET", "timeout", "1", "hz"])),
+        "ERR Unknown option or number of arguments for CONFIG SET - 'timeout'"
+    );
+    assert_eq!(
+        run(&db, &["CONFIG", "SET", "save", "60 100 10 5"]),
+        Frame::ok()
+    );
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "save"]),
+        Frame::Array(vec![bulk("save"), bulk("60 100 10 5")])
+    );
+    assert_eq!(
+        run(&db, &["CONFIG", "SET", "requirepass", "pw"]),
+        Frame::ok()
+    );
+    assert!(db.persistence().live.has_password());
+    assert_eq!(run(&db, &["CONFIG", "SET", "requirepass", ""]), Frame::ok());
+    assert!(!db.persistence().live.has_password());
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "GET"])),
+        "ERR wrong number of arguments for 'config|get' command"
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "REWRITE"])),
+        "ERR The server is running without a config file"
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "BOGUS"])),
+        "ERR unknown subcommand 'BOGUS'. Try CONFIG HELP."
+    );
+    crate::evict::set_lfu(false);
+}
+
+#[test]
+fn info_sections_and_resetstat() {
+    let db = Db::new();
+    run(&db, &["SET", "k", "v"]);
+    run(&db, &["GET", "k"]);
+    run(&db, &["GET", "nope"]);
+    run(&db, &["GET"]);
+    let all = text(run(&db, &["INFO"]));
+    for header in [
+        "# Server",
+        "# Clients",
+        "# Memory",
+        "# Persistence",
+        "# Stats",
+        "# Replication",
+        "# CPU",
+        "# Errorstats",
+        "# Keyspace",
+    ] {
+        assert!(all.contains(header), "{header} missing");
+    }
+    assert!(!all.contains("# Commandstats"));
+    assert!(
+        all.contains("keyspace_hits:1\r\n") && all.contains("keyspace_misses:1\r\n"),
+        "{all}"
+    );
+    assert!(all.contains("db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n"));
+    assert!(all.contains("errorstat_ERR:count=1\r\n"), "{all}");
+    let cmds = text(run(&db, &["INFO", "commandstats"]));
+    assert!(cmds.starts_with("# Commandstats\r\n"));
+    assert!(cmds.contains("cmdstat_get:calls=2,"), "{cmds}");
+    assert!(
+        cmds.contains("cmdstat_get:") && cmds.contains("rejected_calls=1,failed_calls=0"),
+        "{cmds}"
+    );
+    // Several sections come out in the usual order.
+    let two = text(run(&db, &["INFO", "keyspace", "server"]));
+    assert!(two.starts_with("# Server") && two.contains("\r\n\r\n# Keyspace"));
+    assert_eq!(text(run(&db, &["INFO", "bogus"])), "");
+    assert_eq!(run(&db, &["CONFIG", "RESETSTAT"]), Frame::ok());
+    let after = text(run(&db, &["INFO", "stats", "commandstats"]));
+    assert!(
+        after.contains("keyspace_hits:0\r\n") && !after.contains("cmdstat_get"),
+        "{after}"
+    );
+}
+
+#[test]
+fn slowlog_records_slow_commands() {
+    let db = Db::new();
+    assert_eq!(
+        run(&db, &["CONFIG", "SET", "slowlog-log-slower-than", "0"]),
+        Frame::ok()
+    );
+    run(&db, &["SET", "k", "v"]);
+    assert_eq!(run(&db, &["SLOWLOG", "LEN"]), Frame::Integer(2));
+    // Newest first: SLOWLOG LEN itself, then the SET.
+    let Frame::Array(entries) = run(&db, &["SLOWLOG", "GET", "2"]) else {
+        panic!()
+    };
+    let Frame::Array(entry) = &entries[1] else {
+        panic!()
+    };
+    assert_eq!(
+        entry[3],
+        Frame::Array(vec![bulk("SET"), bulk("k"), bulk("v")])
+    );
+    assert_eq!(
+        run(&db, &["CONFIG", "SET", "slowlog-max-len", "1"]),
+        Frame::ok()
+    );
+    // Everything is slow; only the newest entry stays.
+    assert_eq!(run(&db, &["SLOWLOG", "LEN"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["SLOWLOG", "RESET"]), Frame::ok());
+    assert_eq!(
+        run(&db, &["CONFIG", "SET", "slowlog-log-slower-than", "-1"]),
+        Frame::ok()
+    );
+    run(&db, &["SET", "k", "v"]);
+    // Only SLOWLOG RESET itself (logged after it ran) is left.
+    assert_eq!(run(&db, &["SLOWLOG", "LEN"]), Frame::Integer(1));
+}
+
+#[test]
+fn command_introspection() {
+    let db = Db::new();
+    let Frame::Integer(n) = run(&db, &["COMMAND", "COUNT"]) else {
+        panic!()
+    };
+    assert!(n > 100);
+    let Frame::Array(info) = run(&db, &["COMMAND", "INFO", "get", "nosuch"]) else {
+        panic!()
+    };
+    assert_eq!(info[1], Frame::NullArray);
+    let Frame::Array(get) = &info[0] else {
+        panic!()
+    };
+    assert_eq!(get[0], bulk("get"));
+    assert_eq!(get[1], Frame::Integer(2));
+    assert_eq!(
+        run(&db, &["COMMAND", "GETKEYS", "MSET", "a", "1", "b", "2"]),
+        Frame::Array(vec![bulk("a"), bulk("b")])
+    );
+    assert_eq!(
+        err_text(run(&db, &["COMMAND", "GETKEYS", "PING"])),
+        "ERR The command has no key arguments"
+    );
+    assert_eq!(
+        run(
+            &db,
+            &["COMMAND", "LIST", "FILTERBY", "PATTERN", "client|set*"]
+        ),
+        Frame::Array(vec![bulk("client|setinfo"), bulk("client|setname")])
+    );
+    let Frame::Array(t) = run(&db, &["TIME"]) else {
+        panic!()
+    };
+    assert_eq!(t.len(), 2);
+}
+
+#[test]
+fn client_subcommands() {
+    let db = Db::new();
+    let hub = db.hub().clone();
+    let (mut me, _a) =
+        Client::connection(hub.clone(), "1.1.1.1:1".into(), "2.2.2.2:6379".into(), 5);
+    let (other, _b) = Client::connection(hub.clone(), "1.1.1.1:2".into(), "2.2.2.2:6379".into(), 6);
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "SETNAME", "app"]),
+        Frame::ok()
+    );
+    assert_eq!(run_as(&db, &mut me, &["CLIENT", "GETNAME"]), bulk("app"));
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "SETINFO", "LIB-NAME", "py"]),
+        Frame::ok()
+    );
+    assert!(run_as(&db, &mut me, &["CLIENT", "SETINFO", "LIB-VER", "1 2"]).is_error());
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "NO-TOUCH", "on"]),
+        Frame::ok()
+    );
+    let mine = text(run_as(&db, &mut me, &["CLIENT", "INFO"]));
+    assert!(
+        mine.contains(" name=app ") && mine.contains(" flags=T ") && mine.contains(" lib-name=py "),
+        "{mine}"
+    );
+    assert!(mine.contains(" cmd=client|info "), "{mine}");
+    let list = text(run_as(&db, &mut me, &["CLIENT", "LIST"]));
+    assert_eq!(list.lines().count(), 2, "{list}");
+    let id = other.id.to_string();
+    let one = text(run_as(&db, &mut me, &["CLIENT", "LIST", "ID", &id]));
+    assert!(
+        one.starts_with(&format!("id={id} addr=1.1.1.1:2 ")),
+        "{one}"
+    );
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "KILL", "ADDR", "1.1.1.1:2"]),
+        Frame::Integer(1)
+    );
+    assert!(other.info.is_killed());
+    assert_eq!(
+        err_text(run_as(&db, &mut me, &["CLIENT", "KILL", "9.9.9.9:9"])),
+        "ERR No such client"
+    );
+    // SKIPME defaults to yes.
+    let my_id = me.id.to_string();
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "KILL", "ID", &my_id]),
+        Frame::Integer(0)
+    );
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "PAUSE", "1000", "WRITE"]),
+        Frame::ok()
+    );
+    assert_eq!(hub.clients.paused(), Some(crate::clients::PauseMode::Write));
+    assert_eq!(run_as(&db, &mut me, &["CLIENT", "UNPAUSE"]), Frame::ok());
+    assert_eq!(hub.clients.paused(), None);
+    assert_eq!(
+        err_text(run_as(&db, &mut me, &["CLIENT", "PAUSE", "1000", "SOME"])),
+        "ERR CLIENT PAUSE mode must be WRITE or ALL"
+    );
+    assert_eq!(
+        run_as(&db, &mut me, &["CLIENT", "UNBLOCK", &id]),
+        Frame::Integer(0)
+    );
+    assert_eq!(
+        err_text(run_as(&db, &mut me, &["CLIENT", "NOPE"])),
+        "ERR unknown subcommand 'NOPE'. Try CLIENT HELP."
+    );
+    drop(other);
+    assert_eq!(hub.clients.all().len(), 1);
 }

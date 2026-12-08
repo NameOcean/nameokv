@@ -8,7 +8,7 @@ use nameokv_protocol::Frame;
 
 use super::{Args, syntax_error, table, unknown_command, wrong_args};
 use crate::VERSION;
-use crate::config::Config;
+use crate::config::Live;
 use crate::pubsub::Client;
 
 /// Commands an unauthenticated client may run.
@@ -45,24 +45,23 @@ fn same_secret(given: &[u8], expected: &[u8]) -> bool {
 /// Checks `user`/`pass` against the default user. Without a password any
 /// password is accepted for `default`, as with the reference server's
 /// `nopass` default user.
-fn check(cfg: &Config, user: &[u8], pass: &[u8]) -> bool {
+fn check(live: &Live, user: &[u8], pass: &[u8]) -> bool {
     user == DEFAULT_USER
-        && cfg
-            .requirepass
-            .as_ref()
+        && live
+            .requirepass()
             .is_none_or(|expected| same_secret(pass, expected.as_bytes()))
 }
 
 /// Whether a new connection starts authenticated.
-pub fn starts_authenticated(cfg: &Config) -> bool {
-    cfg.requirepass.is_none()
+pub fn starts_authenticated(live: &Live) -> bool {
+    !live.has_password()
 }
 
 /// `AUTH [username] password`.
-pub(super) fn auth(client: &mut Client, cfg: &Config, a: &Args) -> Frame {
+pub(super) fn auth(client: &mut Client, live: &Live, a: &Args) -> Frame {
     let (user, pass) = match a {
         [_, pass] => {
-            if cfg.requirepass.is_none() {
+            if !live.has_password() {
                 return Frame::error(
                     "ERR AUTH <password> called without any password configured for the \
                      default user. Are you sure your configuration is correct?",
@@ -73,7 +72,7 @@ pub(super) fn auth(client: &mut Client, cfg: &Config, a: &Args) -> Frame {
         [_, user, pass] => (user.as_slice(), pass),
         _ => return syntax_error(),
     };
-    if check(cfg, user, pass) {
+    if check(live, user, pass) {
         client.authenticated = true;
         Frame::ok()
     } else {
@@ -92,7 +91,7 @@ pub(super) fn invalid_name() -> Frame {
 
 /// `HELLO [protover [AUTH username password] [SETNAME name]]`. Only RESP2
 /// is spoken so far; asking for 3 gets `NOPROTO`, and clients fall back.
-pub(super) fn hello(client: &mut Client, cfg: &Config, a: &Args) -> Frame {
+pub(super) fn hello(client: &mut Client, live: &Live, a: &Args) -> Frame {
     let mut proto = 2;
     if let Some(raw) = a.get(1) {
         proto = match std::str::from_utf8(raw)
@@ -126,7 +125,7 @@ pub(super) fn hello(client: &mut Client, cfg: &Config, a: &Args) -> Frame {
         }
     }
     if let Some((user, pass)) = creds {
-        if !check(cfg, user, pass) {
+        if !check(live, user, pass) {
             return wrongpass();
         }
         client.authenticated = true;
@@ -142,7 +141,9 @@ pub(super) fn hello(client: &mut Client, cfg: &Config, a: &Args) -> Frame {
         if !valid_name(name) {
             return invalid_name();
         }
-        client.name = (!name.is_empty()).then(|| name.clone());
+        client
+            .info
+            .set_name((!name.is_empty()).then(|| name.clone()));
     }
     if proto == 3 {
         return Frame::error("NOPROTO unsupported protocol version");

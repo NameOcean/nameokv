@@ -322,6 +322,14 @@ pub(super) fn run_nonblocking(
     try_serve(&spec, ks, db, client, false).unwrap_or_else(|| spec.null())
 }
 
+/// What a blocking command replies when it times out.
+pub(super) fn timeout_reply(name: &[u8]) -> Frame {
+    match name.to_ascii_uppercase().as_slice() {
+        b"BLMOVE" | b"BRPOPLPUSH" => Frame::Null,
+        _ => Frame::NullArray,
+    }
+}
+
 /// Runs a blocking command: pops right away if possible, otherwise
 /// registers the client as a waiter.
 pub(super) fn start(

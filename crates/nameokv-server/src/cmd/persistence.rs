@@ -34,7 +34,7 @@ pub(super) fn lastsave(p: &Persistence) -> Frame {
 /// `SHUTDOWN [NOSAVE|SAVE]`: snapshots (if configured or asked) and exits.
 pub(super) fn shutdown(s: &Keyspace, p: &Persistence, a: &Args) -> Frame {
     let save = match a.get(1).map(|o| o.to_ascii_uppercase()).as_deref() {
-        None => !p.config.save_points.is_empty(),
+        None => !p.live.save_points().is_empty(),
         Some(b"SAVE") => true,
         Some(b"NOSAVE") => false,
         Some(_) => return syntax_error(),

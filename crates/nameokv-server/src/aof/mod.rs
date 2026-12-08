@@ -15,7 +15,7 @@ mod manifest;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -63,7 +63,8 @@ struct Writer {
 pub struct Aof {
     dir: PathBuf,
     basename: String,
-    fsync: Fsync,
+    /// An `Fsync` (`as u8`); `CONFIG SET appendfsync` changes it.
+    fsync: AtomicU8,
     state: Mutex<State>,
     writer: Mutex<Writer>,
     /// Serializes `always` fsyncs so one fsync covers every write before it.
@@ -162,7 +163,7 @@ impl Aof {
         Ok(Arc::new(Aof {
             dir: dir.to_path_buf(),
             basename: basename.to_string(),
-            fsync,
+            fsync: AtomicU8::new(fsync as u8),
             state: Mutex::new(state),
             writer: Mutex::new(writer),
             sync_lock: Mutex::new(()),
@@ -185,7 +186,11 @@ impl Aof {
     }
 
     pub fn fsync_policy(&self) -> Fsync {
-        self.fsync
+        Fsync::from_u8(self.fsync.load(Ordering::Relaxed))
+    }
+
+    pub fn set_fsync_policy(&self, policy: Fsync) {
+        self.fsync.store(policy as u8, Ordering::Relaxed);
     }
 
     /// True while the log can't be written; write commands must be refused.
@@ -217,7 +222,7 @@ impl Aof {
             self.write_pending(&mut w)?;
             (w.generation, w.file_len)
         };
-        if self.fsync == Fsync::Always {
+        if self.fsync_policy() == Fsync::Always {
             self.sync_up_to(generation, end)?;
         }
         Ok(())
@@ -276,7 +281,7 @@ impl Aof {
                 w.spare = data;
                 let mut st = self.lock();
                 st.incr_size += n;
-                st.needs_fsync = self.fsync != Fsync::Always;
+                st.needs_fsync = self.fsync_policy() != Fsync::Always;
                 if self.write_failing.swap(false, Ordering::AcqRel) {
                     eprintln!("AOF writes are working again");
                 }
@@ -334,7 +339,7 @@ impl Aof {
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                     let _ = aof.flush();
-                    if aof.fsync == Fsync::EverySec {
+                    if aof.fsync_policy() == Fsync::EverySec {
                         aof.fsync_if_needed();
                     }
                 }
@@ -368,7 +373,7 @@ impl Aof {
             self.write_pending(&mut w)?;
             // Whatever is logged in the old file must be durable before we
             // stop tracking it.
-            if self.fsync != Fsync::No {
+            if self.fsync_policy() != Fsync::No {
                 w.file.sync_data()?;
             }
             let mut st = self.lock();

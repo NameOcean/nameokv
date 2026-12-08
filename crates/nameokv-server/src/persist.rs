@@ -14,6 +14,8 @@ use crate::rdb;
 /// Persistence bookkeeping shared by all connections.
 pub struct Persistence {
     pub config: Config,
+    /// The settings that can change at runtime; read these, not `config`.
+    pub live: crate::config::Live,
     /// Writes since the last successful snapshot.
     pub dirty: AtomicU64,
     /// Unix seconds of the last successful snapshot (or of startup).
@@ -27,6 +29,7 @@ pub struct Persistence {
 impl Persistence {
     pub fn new(config: Config) -> Self {
         Persistence {
+            live: crate::config::Live::new(&config),
             config,
             dirty: AtomicU64::new(0),
             last_save: AtomicU64::new(unix_now().as_secs()),
@@ -65,8 +68,8 @@ impl Persistence {
         let elapsed = unix_now()
             .as_secs()
             .saturating_sub(self.last_save.load(Ordering::Relaxed));
-        self.config
-            .save_points
+        self.live
+            .save_points()
             .iter()
             .any(|p| dirty >= p.changes && elapsed >= p.seconds && p.changes > 0)
     }

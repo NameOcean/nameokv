@@ -163,6 +163,7 @@ version = "0.1.0"
 name = "nameokv-server"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mlua",
  "nameokv-protocol",
  "serde_json",

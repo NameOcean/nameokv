@@ -123,6 +123,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("SINTER", 2, ANY),
     ("SINTERSTORE", 3, ANY),
     ("SISMEMBER", 3, 3),
+    ("SLOWLOG", 2, ANY),
     ("SMEMBERS", 2, 2),
     ("SMISMEMBER", 3, ANY),
     ("SMOVE", 4, 4),
@@ -136,6 +137,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("SUNION", 2, ANY),
     ("SUNIONSTORE", 3, ANY),
     ("SWAPDB", 3, 3),
+    ("TIME", 1, 1),
     ("TOUCH", 2, ANY),
     ("TTL", 2, 2),
     ("TYPE", 2, 2),
@@ -163,6 +165,12 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("ZSCAN", 3, ANY),
     ("ZSCORE", 3, 3),
 ];
+
+/// Number of commands.
+#[cfg(test)]
+pub(super) fn count() -> usize {
+    COMMANDS.len()
+}
 
 /// `(min, max)` argument counts for `name` (uppercase), if it exists.
 pub(super) fn arity_of(name: &[u8]) -> Option<(usize, usize)> {

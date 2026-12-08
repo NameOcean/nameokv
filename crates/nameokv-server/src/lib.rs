@@ -3,6 +3,7 @@
 pub mod alloc;
 pub mod aof;
 pub mod block;
+pub mod clients;
 pub mod clock;
 pub mod cmd;
 pub mod config;
@@ -15,6 +16,7 @@ pub mod rdb;
 pub mod scan;
 pub mod script;
 pub mod server;
+pub mod stats;
 pub mod tx;
 pub mod zset;
 

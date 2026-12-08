@@ -50,11 +50,16 @@ the reference server.
    as their effects. Redlock, rate limiters, BullMQ and Sidekiq need it.
    (Also `cmsgpack`, `bit`, `struct`, shebang flags, `BUSY`. Not done:
    `FUNCTION`/`FCALL`, `SCRIPT DEBUG`, `redis.setresp(3)`.)
-8. [ ] **Client and introspection commands**: `CLIENT SETNAME|GETNAME|LIST|
-   KILL|INFO|SETINFO|NO-EVICT|NO-TOUCH|PAUSE|UNPAUSE`, `COMMAND
-   COUNT|INFO|DOCS|LIST`, `TIME`, `INFO` sections (server, clients, memory,
-   persistence, stats, replication stub, keyspace, commandstats),
-   `SLOWLOG`, `CONFIG SET|RESETSTAT` for runtime-safe settings.
+8. [x] **Client and introspection commands**: `CLIENT SETNAME|GETNAME|LIST|
+   KILL|INFO|SETINFO|NO-EVICT|NO-TOUCH|PAUSE|UNPAUSE|UNBLOCK`, `COMMAND
+   COUNT|INFO|DOCS|LIST|GETKEYS|GETKEYSANDFLAGS`, `TIME`, `INFO` sections
+   (server, clients, memory, persistence, stats, replication stub, cpu,
+   errorstats, keyspace, commandstats), `SLOWLOG`, `CONFIG SET|RESETSTAT`
+   for runtime-safe settings. (Not done: `COMMAND` key specs and doc text,
+   per-key flags in `GETKEYSANDFLAGS`.) Per-command statistics cost ~7-9%
+   of pipelined throughput with 50 clients, because they lengthen the gap
+   between keyspace-lock acquisitions; holding the lock across a pipelined
+   batch should more than win it back (see item 11).
 9. [ ] **Remaining common commands**:
    - Sorted sets: `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`,
      `ZREMRANGEBYLEX`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZUNION`,
@@ -68,7 +73,9 @@ the reference server.
     files work. Command-line flags override it.
 11. [ ] **Data-structure performance**: O(log n) rank and index lookups with
     an order-statistic tree or skip list, for `ZRANK`, `ZRANGE` by index and
-    `ZREMRANGEBYRANK`. Cursor indexes for large hashes, sets and sorted sets,
+    `ZREMRANGEBYRANK`. Holding the keyspace lock across a pipelined batch
+    of commands (instead of once per command) to cut lock handoffs.
+    Cursor indexes for large hashes, sets and sorted sets,
     so `HSCAN`/`SSCAN`/`ZSCAN` don't walk the whole collection each call.
     Incremental rehashing of the keyspace and scan index, to avoid pauses
     (and a one-off spike past `maxmemory`) when they double at millions of

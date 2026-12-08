@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 
 use crate::block::Wait;
 use crate::cmd::{self, Outcome};
-use crate::config::{Config, Fsync};
+use crate::config::{Fsync, Live};
 use crate::db::Db;
 use crate::persist;
 use crate::pubsub::{Client, Inbox, Push, QUEUE_LIMIT_BYTES};
@@ -23,6 +23,7 @@ const READ_CHUNK: usize = 16 * 1024;
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
     spawn_autosaver(db.clone());
+    spawn_stats_sampler(db.clone());
     loop {
         let (socket, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -37,17 +38,32 @@ pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
         let _ = socket.set_nodelay(true);
         let db = db.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(socket, peer.ip(), db).await;
+            let _ = handle_connection(socket, peer, db).await;
         });
     }
 }
 
+/// Samples the counters behind `INFO`'s `instantaneous_*` figures.
+fn spawn_stats_sampler(db: Db) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            db.stats().sample();
+        }
+    });
+}
+
 /// Periodically drops expired keys that nobody reads (reads expire lazily).
+/// Not while clients are paused: keys must not change then.
 fn spawn_expiry_sweeper(db: Db) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             tick.tick().await;
+            if db.hub().clients.paused().is_some() {
+                continue;
+            }
             if let Some(mut ks) = db.try_lock() {
                 ks.sweep_expired(200);
             }
@@ -57,10 +73,6 @@ fn spawn_expiry_sweeper(db: Db) {
 
 /// Starts a background snapshot whenever a `save` rule's thresholds are met.
 fn spawn_autosaver(db: Db) {
-    let p = db.persistence();
-    if p.config.save_points.is_empty() && p.aof().is_none() {
-        return;
-    }
     tokio::spawn(async move {
         // After a failed save, wait before trying again instead of retrying
         // every tick.
@@ -84,7 +96,7 @@ fn spawn_autosaver(db: Db) {
                     }
                 }
             }
-            if p.config.save_points.is_empty() {
+            if p.live.save_points().is_empty() {
                 continue;
             }
             let failed_recently = !p.last_bgsave_ok.load(Ordering::Relaxed)
@@ -140,11 +152,11 @@ fn log_slow_subscriber(id: u64) {
 const PUSH_BATCH_BYTES: usize = 64 * 1024;
 
 /// Why a new connection must be turned away, if it must.
-pub fn refusal(cfg: &Config, peer: IpAddr, connected: usize) -> Option<&'static str> {
-    if cfg.protected_mode && cfg.requirepass.is_none() && !peer.to_canonical().is_loopback() {
+pub fn refusal(live: &Live, peer: IpAddr, connected: usize) -> Option<&'static str> {
+    if live.protected_mode() && !live.has_password() && !peer.to_canonical().is_loopback() {
         return Some(DENIED);
     }
-    if connected > cfg.maxclients {
+    if connected > live.maxclients() {
         return Some("-ERR max number of clients reached\r\n");
     }
     None
@@ -165,21 +177,44 @@ impl Drop for Connected {
     }
 }
 
-async fn handle_connection(mut socket: TcpStream, peer: IpAddr, db: Db) -> io::Result<()> {
+async fn handle_connection(
+    mut socket: TcpStream,
+    peer: std::net::SocketAddr,
+    db: Db,
+) -> io::Result<()> {
     let hub = Arc::clone(db.hub());
     let connected = hub.connected.fetch_add(1, Ordering::Relaxed) + 1;
     let _slot = Connected(Arc::clone(&hub));
-    let cfg = &db.persistence().config;
-    if let Some(reply) = refusal(cfg, peer, connected) {
+    let live = &db.persistence().live;
+    let stats = db.stats();
+    stats.connections_received.fetch_add(1, Ordering::Relaxed);
+    if let Some(reply) = refusal(live, peer.ip(), connected) {
+        stats.rejected_connections.fetch_add(1, Ordering::Relaxed);
         let _ = socket.write_all(reply.as_bytes()).await;
         return Ok(());
     }
-    let (mut client, inbox) = Client::new(hub);
-    client.authenticated = cmd::starts_authenticated(cfg);
+    let laddr = socket
+        .local_addr()
+        .map(|a| show_addr(&a))
+        .unwrap_or_default();
+    #[cfg(unix)]
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&socket) as i64;
+    #[cfg(not(unix))]
+    let fd = -1;
+    let (mut client, inbox) = Client::connection(hub, show_addr(&peer), laddr, fd);
+    client.authenticated = cmd::starts_authenticated(live);
     let result = serve_client(socket, &db, &mut client, inbox).await;
     // Drop the client's watches and any open transaction.
     cmd::disconnect(&db, &mut client);
     result
+}
+
+/// `ip:port`, with IPv4-mapped IPv6 addresses shown as IPv4.
+fn show_addr(a: &std::net::SocketAddr) -> String {
+    match a.ip().to_canonical() {
+        IpAddr::V4(ip) => format!("{ip}:{}", a.port()),
+        IpAddr::V6(ip) => format!("{ip}:{}", a.port()),
+    }
 }
 
 async fn serve_client(
@@ -192,12 +227,12 @@ async fn serve_client(
     let (mut reader, mut writer) = socket.into_split();
     let mut input: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let mut output: Vec<u8> = Vec::with_capacity(READ_CHUNK);
-    let idle_timeout = match db.persistence().config.timeout {
-        0 => None,
-        secs => Some(Duration::from_secs(secs)),
-    };
-
     loop {
+        // Read each time: CONFIG SET can change it.
+        let idle_timeout = match db.persistence().live.timeout() {
+            0 => None,
+            secs => Some(Duration::from_secs(secs)),
+        };
         input.reserve(READ_CHUNK);
         let idle = async {
             match idle_timeout {
@@ -217,9 +252,11 @@ async fn serve_client(
 
         match event {
             Event::Read(read) => {
-                if read? == 0 {
+                let n = read?;
+                if n == 0 {
                     return Ok(());
                 }
+                count_in(db, client, n);
                 let mut after = run_commands(&mut input, &mut output, db, client);
                 loop {
                     // Writes must reach the AOF before they are acknowledged.
@@ -228,8 +265,22 @@ async fn serve_client(
                     // refused (MISCONF) until the log works again.
                     flush_aof(db).await;
                     if !output.is_empty() {
+                        count_out(db, client, output.len());
+                        if matches!(after, After::Close) && client.info.is_killed() {
+                            // CLIENT KILL of itself: the reply still goes
+                            // out (the kill notice would cancel the write),
+                            // but a stuck peer doesn't hold us for long.
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                writer.write_all(&output),
+                            )
+                            .await;
+                            return Ok(());
+                        }
                         if !write_unless_killed(&mut writer, &output, &kill).await? {
-                            log_slow_subscriber(client.id);
+                            if !client.info.is_killed() {
+                                log_slow_subscriber(client.id);
+                            }
                             return Ok(());
                         }
                         output.clear();
@@ -237,12 +288,21 @@ async fn serve_client(
                     match after {
                         After::Continue => break,
                         After::Close => return Ok(()),
+                        After::Paused => {
+                            // Hold the rest of the input until the pause ends.
+                            tokio::select! {
+                                () = db.hub().clients.wait_unpaused() => {}
+                                () = kill.notified() => return Ok(()),
+                            }
+                            after = run_commands(&mut input, &mut output, db, client);
+                        }
                         After::Block(wait) => {
                             let Some(reply) =
                                 wait_for(wait, &mut reader, &mut input, db, client, &kill).await?
                             else {
                                 return Ok(());
                             };
+                            client.info.waiter.store(0, Ordering::Relaxed);
                             reply.write_to(&mut output);
                             // Carry on with whatever was pipelined behind
                             // the blocking command.
@@ -259,20 +319,36 @@ async fn serve_client(
                         None => break,
                     }
                 }
+                count_out(db, client, output.len());
                 if inbox.overflowed.load(Ordering::Acquire)
                     || !write_unless_killed(&mut writer, &output, &kill).await?
                 {
-                    log_slow_subscriber(client.id);
+                    if !client.info.is_killed() {
+                        log_slow_subscriber(client.id);
+                    }
                     return Ok(());
                 }
                 output.clear();
             }
             Event::Killed => {
-                log_slow_subscriber(client.id);
+                // CLIENT KILL, or a subscriber whose queue overflowed.
+                if !client.info.is_killed() {
+                    log_slow_subscriber(client.id);
+                }
                 return Ok(());
             }
         }
     }
+}
+
+fn count_in(db: &Db, client: &Client, n: usize) {
+    db.stats().add_net_in(n as u64);
+    client.info.net_in.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+fn count_out(db: &Db, client: &Client, n: usize) {
+    db.stats().add_net_out(n as u64);
+    client.info.net_out.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 /// Makes the AOF writes so far durable (per the fsync policy) before their
@@ -338,6 +414,8 @@ enum After {
     Close,
     /// The last command run blocked; the rest of the input waits.
     Block(Wait),
+    /// `CLIENT PAUSE` holds back the next command.
+    Paused,
 }
 
 /// Runs every complete command in `input` (pipelining), appending replies to
@@ -349,8 +427,23 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
     while consumed < input.len() {
         match parse(&input[consumed..]) {
             Ok(Some((frame, used))) => {
+                if let Some(mode) = db.hub().clients.paused() {
+                    if cmd::held_by_pause(mode, &frame, client) {
+                        after = After::Paused;
+                        break;
+                    }
+                }
                 consumed += used;
-                match cmd::execute(frame, db, client) {
+                let outcome = cmd::execute(frame, db, client);
+                // CLIENT KILL of this very client: reply, then close.
+                if client.info.is_killed() {
+                    if let Outcome::Reply(reply) | Outcome::Close(reply) = outcome {
+                        reply.write_to(output);
+                    }
+                    after = After::Close;
+                    break;
+                }
+                match outcome {
                     Outcome::Reply(reply) => reply.write_to(output),
                     Outcome::Replies(replies) => {
                         for reply in replies {
@@ -387,27 +480,24 @@ mod tests {
 
     #[test]
     fn protected_mode_and_client_limit() {
+        use crate::config::{Config, Live};
         let lan: IpAddr = "192.168.1.20".parse().unwrap();
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        let cfg = Config::default();
-        assert_eq!(refusal(&cfg, lan, 1), Some(DENIED));
-        assert_eq!(refusal(&cfg, local, 1), None);
-        assert_eq!(refusal(&cfg, mapped, 1), None);
-        assert_eq!(refusal(&cfg, "::1".parse().unwrap(), 1), None);
-        let with_pass = Config {
-            requirepass: Some("pw".into()),
-            ..Config::default()
-        };
-        assert_eq!(refusal(&with_pass, lan, 1), None);
-        let open = Config {
-            protected_mode: false,
-            maxclients: 2,
-            ..Config::default()
-        };
-        assert_eq!(refusal(&open, lan, 2), None);
+        let live = Live::new(&Config::default());
+        assert_eq!(refusal(&live, lan, 1), Some(DENIED));
+        assert_eq!(refusal(&live, local, 1), None);
+        assert_eq!(refusal(&live, mapped, 1), None);
+        assert_eq!(refusal(&live, "::1".parse().unwrap(), 1), None);
+        live.set_requirepass(Some("pw".into()));
+        assert_eq!(refusal(&live, lan, 1), None);
+        // Settings changed at runtime apply to the next connection.
+        live.set_requirepass(None);
+        live.set_protected_mode(false);
+        live.set_maxclients(2);
+        assert_eq!(refusal(&live, lan, 2), None);
         assert!(
-            refusal(&open, lan, 3)
+            refusal(&live, lan, 3)
                 .unwrap()
                 .starts_with("-ERR max number of clients")
         );

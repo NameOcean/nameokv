@@ -396,3 +396,119 @@ mod scripts {
         assert_eq!(read_line(&mut runner).await, "$-1\r\n");
     }
 }
+
+/// Reads one reply line (up to and including CRLF).
+async fn line(conn: &mut TcpStream) -> String {
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    while !out.ends_with(b"\r\n") {
+        if conn.read(&mut b).await.unwrap() == 0 {
+            break;
+        }
+        out.push(b[0]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+async fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, Db::new()));
+    (
+        TcpStream::connect(addr).await.unwrap(),
+        TcpStream::connect(addr).await.unwrap(),
+    )
+}
+
+async fn client_id(conn: &mut TcpStream) -> String {
+    conn.write_all(b"CLIENT ID\r\n").await.unwrap();
+    line(conn)
+        .await
+        .trim_start_matches(':')
+        .trim_end()
+        .to_string()
+}
+
+#[tokio::test]
+async fn client_kill_closes_the_target() {
+    let (mut a, mut b) = pair().await;
+    let id = client_id(&mut b).await;
+    roundtrip(
+        &mut a,
+        format!("CLIENT KILL ID {id}\r\n").as_bytes(),
+        b":1\r\n",
+    )
+    .await;
+    let mut rest = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), b.read_to_end(&mut rest))
+        .await
+        .expect("killed connection closes")
+        .unwrap();
+    assert!(rest.is_empty());
+    // Killing yourself answers first, then closes.
+    let id = client_id(&mut a).await;
+    roundtrip(
+        &mut a,
+        format!("CLIENT KILL ID {id} SKIPME no\r\n").as_bytes(),
+        b":1\r\n",
+    )
+    .await;
+    let mut rest = Vec::new();
+    a.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty());
+}
+
+#[tokio::test]
+async fn client_pause_holds_writes_only() {
+    let (mut a, mut b) = pair().await;
+    roundtrip(&mut a, b"CLIENT PAUSE 300 WRITE\r\n", b"+OK\r\n").await;
+    let started = std::time::Instant::now();
+    // Reads go through at once; the write waits for the pause to end.
+    roundtrip(&mut b, b"GET k\r\n", b"$-1\r\n").await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    roundtrip(&mut b, b"SET k v\r\n", b"+OK\r\n").await;
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+    // UNPAUSE releases waiting writes early. (Under the default ALL mode
+    // UNPAUSE itself would wait, as in the reference server.)
+    roundtrip(&mut a, b"CLIENT PAUSE 10000 WRITE\r\n", b"+OK\r\n").await;
+    b.write_all(b"SET k w\r\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let released = std::time::Instant::now();
+    roundtrip(&mut a, b"CLIENT UNPAUSE\r\n", b"+OK\r\n").await;
+    assert_eq!(line(&mut b).await, "+OK\r\n");
+    assert!(released.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn client_unblock_wakes_a_blocked_pop() {
+    let (mut a, mut b) = pair().await;
+    let id = client_id(&mut b).await;
+    b.write_all(b"BLPOP list 0\r\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    roundtrip(
+        &mut a,
+        format!("CLIENT UNBLOCK {id}\r\n").as_bytes(),
+        b":1\r\n",
+    )
+    .await;
+    assert_eq!(line(&mut b).await, "*-1\r\n");
+    b.write_all(b"BLPOP list 0\r\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    roundtrip(
+        &mut a,
+        format!("CLIENT UNBLOCK {id} ERROR\r\n").as_bytes(),
+        b":1\r\n",
+    )
+    .await;
+    assert_eq!(
+        line(&mut b).await,
+        "-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n"
+    );
+    // Not blocked any more.
+    roundtrip(
+        &mut a,
+        format!("CLIENT UNBLOCK {id}\r\n").as_bytes(),
+        b":0\r\n",
+    )
+    .await;
+}
