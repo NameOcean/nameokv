@@ -87,34 +87,32 @@ jobs:
           name: dist-linux-${{ matrix.arch }}
           path: dist
 
+  # Both macOS targets on one runner: macOS runners are scarce, and the
+  # arm64 runner cross-compiles x86_64 and runs it under Rosetta.
   macos:
     needs: version
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} --bin nameokv-server
-      - name: Check it runs
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: target/${{ matrix.target }}/release/nameokv-server --version
-      - name: Package
+      - name: Build, check and package
         run: |
-          name=nameokv-${{ needs.version.outputs.version }}-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/nameokv-server README.md LICENSE CHANGELOG.md packaging/nameokv.conf "$name/"
-          tar czf "$name.tar.gz" "$name"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target $target --bin nameokv-server
+            bin=target/$target/release/nameokv-server
+            file "$bin"
+            if [ $target = x86_64-apple-darwin ]; then arch -x86_64 "$bin" --version || true; else "$bin" --version; fi
+            name=nameokv-${{ needs.version.outputs.version }}-$target
+            mkdir "$name"
+            cp "$bin" README.md LICENSE CHANGELOG.md packaging/nameokv.conf "$name/"
+            tar czf "$name.tar.gz" "$name"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-macos
           path: nameokv-*.tar.gz
 
   # The unit file, exercised by systemd itself on the runner.

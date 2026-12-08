@@ -128,10 +128,21 @@ the reference server.
       (+1.7%), keys flat. The 24-hour run is still to do; it runs on our
       own machine (GitHub-hosted jobs stop at 6 hours; the weekly workflow
       runs 4 hours).
-13. [ ] **Packaging and release**: static Linux binaries (x86_64 and
+13. [x] **Packaging and release**: static Linux binaries (x86_64 and
     aarch64) and macOS builds via GitHub Releases, a Docker image, a systemd
     unit, `cargo install`, version and commit in `INFO server`, and a
     changelog.
+    - `.github/workflows/release.yml`: a `vX.Y.Z` tag publishes (GitHub
+      release with SHA256SUMS and the CHANGELOG section, image on
+      `ghcr.io/nameocean/nameokv`); a manual run builds and tests the same
+      without publishing. Nothing has been tagged yet (2026-12-08).
+    - Dry run 2026-12-08: musl binaries (cargo-zigbuild) are statically
+      linked and pass a smoke test on x86_64 and on aarch64 under qemu; the
+      systemd unit starts, keeps data across a restart; the image runs with
+      extra flags. musl+mimalloc vs glibc on the runner: same within noise
+      (SET -P16 ~490k vs ~475k req/s, GET ~52k both).
+    - `build.rs` puts the commit, dirty flag and target in `--version` and
+      `INFO server`; `mem_allocator` is `mimalloc` on musl, `libc` elsewhere.
 14. [ ] **Documentation**: a compatibility table (every command: supported,
     partial or missing), migration guide (moving an existing RDB or AOF
     across), configuration reference, benchmarks page.
