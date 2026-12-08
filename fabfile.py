@@ -1,0 +1,140 @@
+"""
+Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
+
+    fab bench-setup [--run-id ID]      install Redis, Valkey, Dragonfly, NameoKV and memtier
+                                       into /opt/kvbench on hizir (idempotent)
+    fab bench-run --workload getset [--servers "redis nameokv"] [--quick] [--allow-busy]
+                                       start one workload in the background on hizir
+    fab bench-status                   is a run going, last log lines
+    fab bench-fetch                    copy results into bench/compare/results/
+    fab bench-uninstall                remove /opt/kvbench and the memtier image
+
+The scripts are shipped from the committed tree (`git archive HEAD`), so a run
+always matches a commit. The NameoKV binary is the x86_64 musl artifact of a
+release workflow run (the build we ship): by default the newest successful run
+whose server source (crates/, Cargo.*) equals HEAD's; start one with `gh workflow run release.yml` (a manual run publishes
+nothing). hizir has no GitHub access, so both are sent from here.
+
+Nothing is installed system-wide. run.sh switches the CPU governor to
+`performance` for the length of a run and restores it afterwards.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+
+from fabric import Connection, task
+
+HOST = os.environ.get("KVBENCH_HOST", "hizirremote")
+ROOT = "/opt/kvbench"
+SCRIPTS = f"{ROOT}/scripts"
+ARTIFACT = "release-x86_64-unknown-linux-musl"
+
+
+def _conn() -> Connection:
+    return Connection(HOST)
+
+
+def _local(*cmd: str) -> str:
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _ship_scripts(c: Connection) -> str:
+    """Sends bench/compare from HEAD to /opt/kvbench/scripts; returns the commit."""
+    if _local("git", "status", "--porcelain", "bench/compare"):
+        raise SystemExit("bench/compare has uncommitted changes: commit them first")
+    subprocess.run(["git", "push", "origin", "HEAD"], check=True)
+    commit = _local("git", "rev-parse", "HEAD")
+    c.run(f"sudo install -d -o $(id -un) -g $(id -gn) {ROOT}", hide=True)
+    with tempfile.NamedTemporaryFile(suffix=".tar") as tar:
+        subprocess.run(["git", "archive", "-o", tar.name, "HEAD:bench/compare"], check=True)
+        c.put(tar.name, f"{ROOT}/scripts.tar")
+    c.run(f"rm -rf {SCRIPTS} && mkdir -p {SCRIPTS} && tar -xf {ROOT}/scripts.tar -C {SCRIPTS} "
+          f"&& rm {ROOT}/scripts.tar && echo {commit} > {SCRIPTS}/COMMIT")
+    return commit
+
+
+def _artifact_run(run_id: str | None) -> tuple[str, str]:
+    """(run id, commit) of the release run whose binary we benchmark."""
+    if run_id:
+        sha = _local("gh", "run", "view", run_id, "--json", "headSha", "-q", ".headSha")
+        return run_id, sha
+    head = _local("git", "rev-parse", "HEAD")
+    runs = json.loads(_local("gh", "run", "list", "-w", "release.yml", "-L", "30",
+                             "--json", "databaseId,headSha,status"))
+    for r in runs:
+        if r["status"] != "completed":
+            continue
+        # Any commit whose server source equals HEAD's builds the same binary.
+        same = subprocess.run(["git", "diff", "--quiet", r["headSha"], head, "--",
+                               "crates", "Cargo.toml", "Cargo.lock", "build.rs"]).returncode == 0
+        if not same:
+            continue
+        jobs = json.loads(_local("gh", "run", "view", str(r["databaseId"]), "--json", "jobs"))["jobs"]
+        if any(j["name"].startswith("linux (x86_64") and j["conclusion"] == "success" for j in jobs):
+            return str(r["databaseId"]), r["headSha"]
+    raise SystemExit(f"no finished release run with a Linux x86_64 build of HEAD's server code ({head[:12]}): "
+                     "run `gh workflow run release.yml`, wait for it, or pass --run-id")
+
+
+@task(help={"run-id": "release workflow run to take the NameoKV binary from (default: newest for HEAD)"})
+def bench_setup(ctx, run_id=None):
+    c = _conn()
+    run_id, nk_commit = _artifact_run(run_id)
+    _ship_scripts(c)
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run(["gh", "run", "download", run_id, "-n", ARTIFACT, "-D", d], check=True)
+        bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
+        if not bins:  # the artifact may hold a tarball instead of the bare binary
+            tars = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith(".tar.gz")]
+            if not tars:
+                raise SystemExit(f"no nameokv-server in artifact {ARTIFACT} of run {run_id}")
+            subprocess.run(["tar", "-xzf", tars[0], "-C", d], check=True)
+            bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
+        c.put(bins[0], f"{ROOT}/nameokv-server.incoming")
+    c.run(f"bash {SCRIPTS}/setup.sh {ROOT}/nameokv-server.incoming {nk_commit} "
+          f"&& rm {ROOT}/nameokv-server.incoming")
+
+
+@task(help={"workload": "getset | rate | types | multi | memory | aof | startup",
+            "servers": "space-separated, default all six variants",
+            "quick": "smoke test: 1 run of 5 s on small key spaces",
+            "allow-busy": "run although a VM is up or the load is high"})
+def bench_run(ctx, workload, servers="", quick=False, allow_busy=False):
+    c = _conn()
+    commit = _ship_scripts(c)
+    env = " ".join(x for x in ["QUICK=1" if quick else "", "ALLOW_BUSY=1" if allow_busy else ""] if x)
+    if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
+        raise SystemExit("a benchmark is already running: fab bench-status")
+    logf = f"{ROOT}/logs/{workload}-$(date +%F-%H%M%S).log"
+    c.run(f"mkdir -p {ROOT}/logs && cd {ROOT} && {env} setsid nohup bash -c "
+          f"'exec -a kvbench-run bash {SCRIPTS}/run.sh {workload} {servers}' "
+          f"> {logf} 2>&1 < /dev/null & sleep 2; ls -t {ROOT}/logs | head -1")
+    print(f"started {workload} (scripts {commit[:12]}); follow with: fab bench-status")
+
+
+@task
+def bench_status(ctx):
+    c = _conn()
+    c.run("pgrep -fa [k]vbench-run || echo 'no run in progress'", warn=True)
+    c.run(f"f=$(ls -t {ROOT}/logs/*.log 2>/dev/null | head -1); [ -n \"$f\" ] && echo \"== $f\" && tail -15 \"$f\"",
+          warn=True)
+
+
+@task
+def bench_fetch(ctx):
+    dest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench", "compare", "results")
+    os.makedirs(dest, exist_ok=True)
+    subprocess.run(["rsync", "-a", "--exclude", "raw/", "--exclude", "server-*.log",
+                    f"{HOST}:{ROOT}/results/", dest + "/"], check=True)
+    subprocess.run(["rsync", "-a", f"{HOST}:{ROOT}/manifest.txt", dest + "/"], check=True)
+    print(f"results in {dest}")
+
+
+@task
+def bench_uninstall(ctx):
+    c = _conn()
+    c.run(f"test -f {SCRIPTS}/uninstall.sh && bash {SCRIPTS}/uninstall.sh || sudo rm -rf {ROOT}")
