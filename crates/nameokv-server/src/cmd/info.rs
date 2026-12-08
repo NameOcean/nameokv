@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use nameokv_protocol::Frame;
 
 use super::{Args, introspect};
-use crate::VERSION;
 use crate::alloc::human;
 use crate::db::{Db, Keyspace};
+use crate::{GIT_DIRTY, GIT_SHA, TARGET, VERSION};
 
 /// Sections of a bare `INFO` (and `INFO default`).
 const DEFAULT: &[&str] = &[
@@ -112,6 +112,9 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
                 .unwrap_or_default();
             line("# Server".into());
             line(format!("nameokv_version:{VERSION}"));
+            line(format!("nameokv_git_sha1:{GIT_SHA}"));
+            line(format!("nameokv_git_dirty:{GIT_DIRTY}"));
+            line(format!("nameokv_build_target:{TARGET}"));
             line("redis_version:7.2.4".into());
             line("redis_mode:standalone".into());
             line(format!(
@@ -182,7 +185,7 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
                 "maxmemory_policy:{}",
                 live.maxmemory_policy().as_str()
             ));
-            line("mem_allocator:libc".into());
+            line(format!("mem_allocator:{}", crate::alloc::ALLOCATOR));
         }
         "persistence" => {
             let aof = p.aof();

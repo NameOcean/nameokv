@@ -1,0 +1,9 @@
+.git
+target
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+compat
+*.rdb
+*.aof
+!fuzz/seeds/**

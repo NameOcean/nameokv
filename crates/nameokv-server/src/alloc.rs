@@ -2,13 +2,31 @@
 //! `maxmemory` and `INFO memory` (like the reference server's
 //! `used_memory`). The server binary installs it; embedders may too. If it
 //! isn't installed, used memory reads as 0 and `maxmemory` never triggers.
+//!
+//! Underneath is the platform allocator, except on musl (the static Linux
+//! builds), whose malloc is slow for a multithreaded server: there it is
+//! mimalloc.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(not(target_env = "musl"))]
+use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 /// Install with `#[global_allocator] static A: Counting = Counting;`.
 pub struct Counting;
+
+#[cfg(target_env = "musl")]
+static BACKEND: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(not(target_env = "musl"))]
+static BACKEND: System = System;
+
+/// The allocator underneath, as `INFO memory` reports it.
+pub const ALLOCATOR: &str = if cfg!(target_env = "musl") {
+    "mimalloc"
+} else {
+    "libc"
+};
 
 /// The count is split over cache-line-sized shards, one per thread (mod
 /// `SHARDS`), so threads allocating at once don't fight over one counter.
@@ -50,11 +68,11 @@ fn sub(n: usize) {
     shard().fetch_sub(n as isize, Ordering::Relaxed);
 }
 
-// SAFETY: every call is forwarded to `System` unchanged; the counter is
+// SAFETY: every call is forwarded to `BACKEND` unchanged; the counter is
 // only bookkeeping.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { BACKEND.alloc(layout) };
         if !p.is_null() {
             add(layout.size());
         }
@@ -62,7 +80,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { BACKEND.alloc_zeroed(layout) };
         if !p.is_null() {
             add(layout.size());
         }
@@ -70,12 +88,12 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { BACKEND.dealloc(ptr, layout) };
         sub(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        let p = unsafe { BACKEND.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             if new_size >= layout.size() {
                 add(new_size - layout.size());

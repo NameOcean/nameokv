@@ -33,3 +33,16 @@ pub use server::{serve, serve_all};
 static ALLOC: alloc::Counting = alloc::Counting;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The commit this binary was built from (8 hex digits, `00000000` if
+/// unknown).
+pub const GIT_SHA: &str = env!("NAMEOKV_GIT_SHA");
+/// `1` if the checkout had uncommitted changes.
+pub const GIT_DIRTY: &str = env!("NAMEOKV_GIT_DIRTY");
+/// The target triple, e.g. `x86_64-unknown-linux-musl`.
+pub const TARGET: &str = env!("NAMEOKV_TARGET");
+
+/// `0.1.0 (1a2b3c4d, x86_64-unknown-linux-musl)`.
+pub fn long_version() -> String {
+    let dirty = if GIT_DIRTY == "1" { "-dirty" } else { "" };
+    format!("{VERSION} ({GIT_SHA}{dirty}, {TARGET})")
+}

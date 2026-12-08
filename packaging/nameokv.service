@@ -1,0 +1,51 @@
+# systemd unit for NameoKV. Install:
+#   install -m 755 nameokv-server /usr/local/bin/
+#   install -Dm 644 nameokv.conf /etc/nameokv/nameokv.conf
+#   install -m 644 nameokv.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now nameokv
+# Data goes to /var/lib/nameokv; logs to the journal (journalctl -u nameokv).
+# The service user can't write /etc/nameokv, so CONFIG REWRITE fails unless
+# you give it a writable config file.
+
+[Unit]
+Description=NameoKV key-value server
+Documentation=https://github.com/nameocean/nameokv
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nameokv-server /etc/nameokv/nameokv.conf
+DynamicUser=yes
+StateDirectory=nameokv
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/nameokv
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=2s
+# SIGTERM makes the server finish the AOF and stop; give a large log time.
+TimeoutStopSec=90
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

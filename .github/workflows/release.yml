@@ -1,0 +1,257 @@
+name: Release
+
+# A tag `vX.Y.Z` builds, tests and publishes a release: static Linux
+# binaries (x86_64, aarch64), macOS binaries, a multi-arch container image
+# on ghcr.io, and a GitHub release with checksums and the changelog entry.
+# Run it by hand (workflow_dispatch) to build and test everything without
+# publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH" = true ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "tag ${GITHUB_REF_NAME} doesn't match Cargo.toml version $version" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH" = true ] && ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "CHANGELOG.md has no entry for $version" >&2
+            exit 1
+          fi
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, arch: amd64, run: "" }
+          - { target: aarch64-unknown-linux-musl, arch: arm64, run: qemu-aarch64-static }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }} --bin nameokv-server
+      - name: Check the binary is static and runs
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static redis-tools >/dev/null
+          bin=target/${{ matrix.target }}/release/nameokv-server
+          file "$bin"
+          file "$bin" | grep -q "statically linked"
+          ${{ matrix.run }} "$bin" --version
+          ${{ matrix.run }} "$bin" --port 6390 --save "" &
+          for _ in $(seq 100); do redis-cli -p 6390 ping 2>/dev/null && break; sleep 0.1; done
+          redis-cli -p 6390 set k v && test "$(redis-cli -p 6390 get k)" = v
+          redis-cli -p 6390 info memory | grep -q "mem_allocator:mimalloc"
+          redis-cli -p 6390 shutdown nosave || true
+      - name: Package
+        run: |
+          name=nameokv-${{ needs.version.outputs.version }}-${{ matrix.target }}
+          mkdir -p "$name" dist/linux-${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/nameokv-server "$name/"
+          cp target/${{ matrix.target }}/release/nameokv-server dist/linux-${{ matrix.arch }}/
+          cp README.md LICENSE CHANGELOG.md packaging/nameokv.conf packaging/nameokv.service "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: nameokv-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin nameokv-server
+      - name: Check it runs
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: target/${{ matrix.target }}/release/nameokv-server --version
+      - name: Package
+        run: |
+          name=nameokv-${{ needs.version.outputs.version }}-${{ matrix.target }}
+          mkdir "$name"
+          cp target/${{ matrix.target }}/release/nameokv-server README.md LICENSE CHANGELOG.md packaging/nameokv.conf "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: nameokv-*.tar.gz
+
+  # The unit file, exercised by systemd itself on the runner.
+  systemd:
+    needs: linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-amd64
+          path: dist
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools >/dev/null
+          sudo systemctl stop redis-server 2>/dev/null || true
+          sudo install -m 755 dist/linux-amd64/nameokv-server /usr/local/bin/
+          sudo install -Dm 644 packaging/nameokv.conf /etc/nameokv/nameokv.conf
+          sudo install -m 644 packaging/nameokv.service /etc/systemd/system/
+          sudo systemd-analyze verify /etc/systemd/system/nameokv.service
+          sudo systemctl daemon-reload
+          sudo systemctl start nameokv
+          for _ in $(seq 50); do redis-cli ping 2>/dev/null && break; sleep 0.1; done
+          redis-cli set survives restart
+          sudo systemctl restart nameokv
+          for _ in $(seq 50); do redis-cli ping 2>/dev/null && break; sleep 0.1; done
+          test "$(redis-cli get survives)" = restart
+          sudo ls -la /var/lib/nameokv/ /var/lib/private/nameokv/ || true
+          sudo systemctl stop nameokv
+          sudo journalctl -u nameokv --no-pager | tail -20
+
+  # Throughput of the static build against a glibc build on the same
+  # runner (manual runs only; numbers go to the job summary).
+  benchmark:
+    if: github.event_name == 'workflow_dispatch'
+    needs: linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin nameokv-server
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-amd64
+          path: dist
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools >/dev/null
+          chmod +x dist/linux-amd64/nameokv-server
+          echo "| build | test | requests/s |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for build in target/release/nameokv-server dist/linux-amd64/nameokv-server; do
+            for round in 1 2; do
+              "$build" --port 6391 --save "" & pid=$!
+              for _ in $(seq 100); do redis-cli -p 6391 ping >/dev/null 2>&1 && break; sleep 0.05; done
+              redis-benchmark -p 6391 -q -c 50 -n 500000 -r 100000 -P 16 -t set,get,lpush,hset,zadd --csv \
+                | tr -d '"' | while IFS=, read -r test rps _; do
+                    [ "$test" = test ] && continue
+                    echo "| $build #$round | $test -P16 | $rps |" >> "$GITHUB_STEP_SUMMARY"
+                  done
+              redis-benchmark -p 6391 -q -c 50 -n 200000 -r 100000 -t set,get --csv \
+                | tr -d '"' | while IFS=, read -r test rps _; do
+                    [ "$test" = test ] && continue
+                    echo "| $build #$round | $test | $rps |" >> "$GITHUB_STEP_SUMMARY"
+                  done
+              kill $pid; wait $pid 2>/dev/null || true
+            done
+          done
+          cat "$GITHUB_STEP_SUMMARY"
+
+  image:
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-linux-*
+          merge-multiple: true
+          path: dist
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and test the amd64 image
+        run: |
+          docker buildx build --build-arg BINARY=dist --platform linux/amd64 --load -t nameokv:test .
+          docker run -d --name kv -p 6392:6379 nameokv:test --requirepass s3cret
+          sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools >/dev/null
+          for _ in $(seq 50); do redis-cli -p 6392 -a s3cret --no-auth-warning ping 2>/dev/null && break; sleep 0.2; done
+          redis-cli -p 6392 -a s3cret --no-auth-warning set k v
+          redis-cli -p 6392 -a s3cret --no-auth-warning save
+          docker exec kv /usr/local/bin/nameokv-server --version
+          docker stop kv
+          docker logs kv | tail -5
+          docker image ls nameokv:test
+      - name: Build the arm64 image
+        run: docker buildx build --build-arg BINARY=dist --platform linux/arm64 -t nameokv:test-arm64 .
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: env.PUBLISH == 'true'
+        name: Push the multi-arch image
+        run: |
+          image=ghcr.io/${{ github.repository }}
+          docker buildx build --build-arg BINARY=dist --platform linux/amd64,linux/arm64 \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.version=${{ needs.version.outputs.version }} \
+            -t "$image:${{ needs.version.outputs.version }}" -t "$image:latest" --push .
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, linux, macos, systemd, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: out
+      - name: Checksums and notes
+        run: |
+          cd out && sha256sum nameokv-*.tar.gz > SHA256SUMS && cat SHA256SUMS && cd ..
+          version=${{ needs.version.outputs.version }}
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }' CHANGELOG.md > notes.md
+          cat notes.md
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" out/* \
+            --title "NameoKV ${{ needs.version.outputs.version }}" --notes-file notes.md

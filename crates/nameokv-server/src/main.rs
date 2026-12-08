@@ -7,7 +7,7 @@ use std::time::Duration;
 use nameokv_server::alloc::Counting;
 use nameokv_server::conffile::{self, Loaded};
 use nameokv_server::config::{DEFAULT_SAVE, validate_file_name};
-use nameokv_server::{Db, VERSION, evict, persist, serve_all};
+use nameokv_server::{Db, evict, long_version, persist, serve_all};
 use tokio::net::{TcpListener, TcpSocket};
 
 /// Counts heap bytes for `maxmemory` and `INFO memory`.
@@ -69,7 +69,7 @@ fn parse_args() -> Result<Option<Loaded>, String> {
     match args.first().map(String::as_str) {
         Some("--version" | "-v") => {
             // A closed pipe (`| head`) isn't worth a panic.
-            let _ = writeln!(io::stdout(), "nameokv-server {VERSION}");
+            let _ = writeln!(io::stdout(), "nameokv-server {}", long_version());
             return Ok(None);
         }
         Some("--help" | "-h") => {
@@ -323,7 +323,10 @@ async fn main() -> ExitCode {
         }
     }
 
-    eprintln!("NameoKV {VERSION} by NameOcean, listening on {addr}");
+    eprintln!(
+        "NameoKV {} by NameOcean, listening on {addr}",
+        long_version()
+    );
     let cfg = &db.persistence().config;
     let pidfile = PidFile::write(cfg.pidfile.as_deref());
     if cfg.requirepass.is_none() {

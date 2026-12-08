@@ -13,6 +13,49 @@ It is a clean-room implementation: written from the protocol and documented comm
 - **Multi-core by design:** the goal is a thread-per-core architecture instead of a single event loop.
 - **Truly open source:** BSD-3-Clause, forever. NameOcean builds and sponsors it as part of giving back to open source.
 
+## Install
+
+Each release on GitHub carries static Linux binaries (x86_64 and aarch64,
+musl and mimalloc, no dependencies) and macOS binaries (Apple Silicon and
+Intel), with `SHA256SUMS`:
+
+```bash
+curl -LO https://github.com/nameocean/nameokv/releases/download/v0.1.0/nameokv-0.1.0-x86_64-unknown-linux-musl.tar.gz
+tar xzf nameokv-0.1.0-x86_64-unknown-linux-musl.tar.gz
+./nameokv-0.1.0-x86_64-unknown-linux-musl/nameokv-server --version
+```
+
+**Container image** (distroless, non-root, data in `/data`; flags after the
+image name are passed to the server):
+
+```bash
+docker run -d -p 6379:6379 -v nameokv:/data ghcr.io/nameocean/nameokv --requirepass change-me
+```
+
+The image's config (`packaging/docker.conf`) listens on every interface with
+protected mode off, so set a password or keep the port private. Build it
+yourself with `docker build -t nameokv .`.
+
+**systemd** (the unit runs as a dynamic user with its data in
+`/var/lib/nameokv`; RDB and AOF on, listening on localhost):
+
+```bash
+sudo install -m 755 nameokv-server /usr/local/bin/
+sudo install -Dm 644 packaging/nameokv.conf /etc/nameokv/nameokv.conf
+sudo install -m 644 packaging/nameokv.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nameokv
+```
+
+**From source** with Cargo (Rust 1.85 or newer):
+
+```bash
+cargo install --locked --git https://github.com/nameocean/nameokv nameokv-server
+cargo install --locked --path crates/nameokv-server   # from a checkout
+```
+
+`nameokv-server --version` and `INFO server` report the version, the git
+commit and the build target. Changes per release: [CHANGELOG.md](CHANGELOG.md).
+
 ## Quick start
 
 ```bash
@@ -215,6 +258,7 @@ Every push runs real client libraries against a release build, through their own
 - [x] RDB snapshots (Redis/Valkey compatible)
 - [x] AOF persistence (Redis/Valkey 7+ multi-part format)
 - [x] RESP3 (`HELLO 3`, maps, sets, doubles, push messages)
+- [x] Release builds: static Linux and macOS binaries, container image, systemd unit
 - [ ] Client-side caching (`CLIENT TRACKING`)
 - [ ] Streams (required by BullMQ)
 - [ ] Thread-per-core sharded keyspace
@@ -228,6 +272,7 @@ crates/
   nameokv-server/     the server binary and command implementations
 compat/               client library and job queue suites (compat/run.sh)
 fuzz/                 cargo-fuzz targets and seed files
+packaging/            config files and the systemd unit
 scripts/              soak test, command table generator
 ```
 
