@@ -7,7 +7,8 @@ checking that memory stops growing.
 The workload touches every data type, expiries, MULTI/WATCH, Lua, pub/sub,
 blocking pops, SCAN, short-lived connections, AOF with rewrites and
 BGSAVE, over a fixed range of keys, so the data set has a steady size once
-warm. After a warm-up (the first 20% of the run) the test fails if the
+warm (member and field ranges are kept small so collections reach their
+steady size within the warm-up). After a warm-up (the first 20% of the run) the test fails if the
 process's RSS or its own `used_memory` count grows by more than
 --max-growth percent between the first and the last quarter of the
 measured window, if the key count drifts, or if the server stops. Needs
@@ -57,8 +58,8 @@ def worker(port, stop, errors, seed):
                 r.get(f"str:{k}")
             elif op == 2:
                 p = r.pipeline(transaction=False)
-                p.hset(f"hash:{k % 2000}", f"f{rnd.randrange(300)}", rnd.random())
-                p.hdel(f"hash:{k % 2000}", f"f{rnd.randrange(300)}")
+                p.hset(f"hash:{k % 2000}", f"f{rnd.randrange(40)}", rnd.random())
+                p.hdel(f"hash:{k % 2000}", f"f{rnd.randrange(40)}")
                 p.execute()
             elif op == 3:
                 key = f"list:{k % 500}"
@@ -67,12 +68,12 @@ def worker(port, stop, errors, seed):
             elif op == 4:
                 r.lpop(f"list:{k % 500}", 5)
             elif op == 5:
-                r.sadd(f"set:{k % 1000}", *[rnd.randrange(5000) for _ in range(5)])
-                r.srem(f"set:{k % 1000}", *[rnd.randrange(5000) for _ in range(5)])
+                r.sadd(f"set:{k % 1000}", *[rnd.randrange(200) for _ in range(5)])
+                r.srem(f"set:{k % 1000}", *[rnd.randrange(200) for _ in range(5)])
             elif op == 6:
                 key = f"zset:{k % 300}"
-                r.zadd(key, {f"m{rnd.randrange(2000)}": rnd.random() for _ in range(5)})
-                r.zremrangebyrank(key, 0, -1001)
+                r.zadd(key, {f"m{rnd.randrange(400)}": rnd.random() for _ in range(5)})
+                r.zremrangebyrank(key, 0, -201)
                 r.zrange(key, 0, 10, withscores=True)
             elif op == 7:
                 r.zrangebyscore(f"zset:{k % 300}", 0.2, 0.4, start=0, num=20)
@@ -97,7 +98,7 @@ def worker(port, stop, errors, seed):
             elif op == 12:
                 r.scan(cursor=rnd.randrange(1 << 20) << 40, count=50)
             elif op == 13:
-                r.setbit(f"bits:{k % 100}", rnd.randrange(100000), 1)
+                r.setbit(f"bits:{k % 100}", rnd.randrange(8000), 1)
                 r.expire(f"bits:{k % 100}", 600)
             elif op == 14:
                 c = redis.Redis(port=port, protocol=2)

@@ -123,8 +123,11 @@ the reference server.
     - Fuzzing found one bug, fixed: a crafted RDB/`RESTORE` payload with a
       huge LZF output length made the loader reserve that much memory up
       front (abort). Then about 15M runs without findings.
-    - The 24-hour soak runs on our own machine (GitHub-hosted jobs stop at
-      6 hours); the weekly workflow runs 4 hours.
+    - Soak, 12 minutes locally (6M operations, 8 workers, AOF on): after
+      warm-up RSS 79 -> 82 MB (+2.9%), `used_memory` 30.3 -> 30.8 MB
+      (+1.7%), keys flat. The 24-hour run is still to do; it runs on our
+      own machine (GitHub-hosted jobs stop at 6 hours; the weekly workflow
+      runs 4 hours).
 13. [ ] **Packaging and release**: static Linux binaries (x86_64 and
     aarch64) and macOS builds via GitHub Releases, a Docker image, a systemd
     unit, `cargo install`, version and commit in `INFO server`, and a
