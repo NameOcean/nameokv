@@ -111,9 +111,10 @@ def bench_run(ctx, workload, servers="", quick=False, allow_busy=False, env=""):
     if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
         raise SystemExit("a benchmark is already running: fab bench-status")
     logf = f"{ROOT}/logs/{workload}-$(date +%F-%H%M%S).log"
-    c.run(f"mkdir -p {ROOT}/logs && cd {ROOT} && {env} setsid nohup bash -c "
+    # setsid -f forks the run off this SSH session, so the command returns at once.
+    c.run(f"mkdir -p {ROOT}/logs && cd {ROOT} && {env} setsid -f bash -c "
           f"'exec -a kvbench-run bash {SCRIPTS}/run.sh {workload} {servers}' "
-          f"> {logf} 2>&1 < /dev/null & sleep 2; ls -t {ROOT}/logs | head -1")
+          f"> {logf} 2>&1 < /dev/null; sleep 2; ls -t {ROOT}/logs | head -1")
     print(f"started {workload} (scripts {commit[:12]}); follow with: fab bench-status")
 
 
