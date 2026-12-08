@@ -2,3 +2,7 @@ target/
 corpus/
 artifacts/
 coverage/
+
+# Seeds are real dump and log files; the root .gitignore excludes those.
+!seeds/**/*.rdb
+!seeds/**/*.aof
