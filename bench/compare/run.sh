@@ -356,17 +356,19 @@ aof() {
 }
 
 startup() {
-  # One RDB written by Redis (DEBUG POPULATE, 100 B values), loaded by each
-  # server with a warm page cache. Time from exec to the first PONG.
+  # One RDB loaded by every server with a warm page cache; time from exec to
+  # the first PONG. NameoKV writes it (RDB 11, memtier-filled, 100 B values):
+  # Redis 8.12 writes RDB 17, which Valkey 9.2 and NameoKV can't read.
   local rdb="$DATA/startup-$STARTUP_KEYS.rdb"
   if [[ ! -f $rdb ]]; then
-    local keep=$CUR; CUR=redis
-    start_server redis "$DATA/gen"
-    cli debug populate "$STARTUP_KEYS" key 100 >/dev/null
+    local keep=$CUR; CUR=gen
+    start_server nameokv "$DATA/gen"
+    prefill "$STARTUP_KEYS" 100
     cli save >/dev/null
     stop_server
     mv "$DATA/gen/dump.rdb" "$rdb"; rm -rf "$DATA/gen"; CUR=$keep
   fi
+  echo "# startup RDB: $(head -c 9 "$rdb"), $(stat -c %s "$rdb") bytes" >>"$OUT/$WORKLOAD.meta"
   cat "$rdb" >/dev/null
   local r t0 extra
   case $CUR in
@@ -379,7 +381,7 @@ startup() {
     if ! READY_TIMEOUT=900 start_server "$CUR" "$DATA/$CUR" "${extra[@]}"; then
       stop_server; valrow "load failed" "$r" "" ""; continue
     fi
-    valrow "load $(( $(stat -c %s "$rdb") / 1000000 )) MB RDB, $STARTUP_KEYS keys" "$r" \
+    valrow "load $(( $(stat -c %s "$rdb") / 1000000 )) MB RDB with $STARTUP_KEYS keys" "$r" \
       "$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')" seconds
     valrow "keys after load" "$r" "$(dbsize)" keys
     stop_server
