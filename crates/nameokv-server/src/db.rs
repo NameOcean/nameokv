@@ -163,16 +163,19 @@ impl Entry {
 /// One stripe of a database: the keys whose hash picks it (see
 /// [`Store`]). Expired keys are removed lazily on access and by a
 /// background sweeper that walks an index ordered by deadline.
+// `repr(C)`, counters first: they share the cache line of the stripe's
+// lock (see `Stripe`), which every command takes anyway.
 #[derive(Default, Clone)]
+#[repr(C)]
 pub struct Part {
+    /// Reads of read-only commands that found their key, or didn't.
+    pub hits: u64,
+    pub misses: u64,
     /// Keys and entries, in a table whose hash order serves SCAN and
     /// RANDOMKEY directly.
     map: Table<(Box<[u8]>, Entry)>,
     /// Exactly one `(deadline, key)` per key that has a TTL.
     expiries: BTreeSet<(Instant, Vec<u8>)>,
-    /// Reads of read-only commands that found their key, or didn't.
-    pub hits: u64,
-    pub misses: u64,
     /// Keys deleted because their TTL passed.
     pub expired: u64,
 }
@@ -217,7 +220,12 @@ impl Part {
         self.hits += counting as u64;
         let entry = &mut self.map.at_mut(i).1;
         if flags & crate::stats::NO_TOUCH == 0 {
-            entry.access = crate::evict::on_access(entry.access, crate::evict::now());
+            // Stamps change every 100 ms at most: storing an unchanged one
+            // would still take the entry's cache line from other cores.
+            let stamp = crate::evict::on_access(entry.access, crate::evict::now());
+            if stamp != entry.access {
+                entry.access = stamp;
+            }
         }
         Some(entry)
     }
@@ -592,7 +600,15 @@ pub fn stripe_of(key: &[u8]) -> usize {
 /// [`Store::lock_stripes`]. A `&Store` is only handed out to exclusive
 /// holders and to owned copies (snapshots), which is what makes the
 /// `&self` methods below sound.
+///
+/// Aligned to a cache line so neighbouring stripes, which other cores lock,
+/// never share one with it; the lock comes first and the part's counters
+/// right after it, so a read dirties only the line its lock took. Linux
+/// only: there the futex mutex keeps a stripe at two lines; macOS's
+/// 16-byte mutex would round it up to three.
 #[derive(Default)]
+#[repr(C)]
+#[cfg_attr(target_os = "linux", repr(align(64)))]
 struct Stripe {
     lock: Mutex<()>,
     part: std::cell::UnsafeCell<Part>,
@@ -1550,6 +1566,18 @@ impl Shared<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stripe_lock_and_counters_share_a_cache_line() {
+        use std::mem::offset_of;
+        let counters_end = offset_of!(Stripe, part) + offset_of!(Part, misses) + 8;
+        assert!(counters_end <= 64, "counters end at byte {counters_end}");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(std::mem::align_of::<Stripe>(), 64);
+            assert_eq!(std::mem::size_of::<Stripe>(), 128);
+        }
+    }
 
     #[test]
     fn stripe_masks() {
