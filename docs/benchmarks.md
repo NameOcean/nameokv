@@ -99,16 +99,64 @@ neither Valkey 9.2 nor NameoKV loads. Small hashes cost NameoKV three times
 as much: the others pack them into one listpack, NameoKV gives every field
 its own table entry.
 
+### After the striped keyspace (2026-12-09)
+
+The numbers above are NameoKV `38fc9d50`, with one lock around the whole
+keyspace. Since then (commits `915aeeb` to `2d49110`): foldhash instead of
+SipHash, one table lookup per GET/SET, and a striped keyspace: each
+database is 64 stripes, and commands whose keys are all in their
+arguments hold the keyspace shared and lock only their keys' stripes, so
+connections run side by side. Scripts, MULTI/EXEC, SCAN/KEYS and other
+whole-keyspace commands still take it exclusively.
+
+Quick run (`run.sh --quick`: one 10-second run per case, 10k-100k keys),
+same machine and settings; `nameokv` is `38fc9d50`, `nameokv-dev` the new
+build (`2d49110`). Raw CSVs in `bench/compare/results/2026-12-09-quick/`.
+
+GET/SET 10:1, 32 B values, 100k keys, 200 connections (ops/s):
+
+| | NameoKV before | NameoKV now | Valkey io8 | Dragonfly |
+|---|---:|---:|---:|---:|
+| no pipelining | 849k | 944k | 1.04M | 1.10M |
+| `-P 16` | 1.39M | **7.37M** | 3.50M | 5.82M |
+| `-P 16`, 1 KB values, 10k keys | 1.75M | **6.74M** | 4.06M | 4.52M |
+
+Data types, 200 connections (ops/s):
+
+| Case | NameoKV before | NameoKV now | Valkey io8 | Dragonfly |
+|---|---:|---:|---:|---:|
+| LPUSH+RPOP | 950k | 947k | 1.04M | 1.08M |
+| HSET+HGET | 895k | 936k | 1.03M | 1.10M |
+| ZADD+ZRANGEBYSCORE, one key | 671k | 830k | 775k | 791k |
+| SADD+SISMEMBER, one key | 948k | 961k | 1.02M | 840k |
+| MSET 10 keys | 369k | **621k** | 488k | 553k |
+| EVALSHA (INCR+EXPIRE) | 323k | 334k | 673k | 869k |
+| MULTI + 5 commands + EXEC | 975k | 941k | 1.03M | 987k |
+| *with `-P 16`:* | | | | |
+| LPUSH+RPOP | 1.45M | **6.39M** | 2.59M | 5.28M |
+| HSET+HGET | 1.46M | **6.26M** | 3.31M | 5.48M |
+| ZADD+ZRANGEBYSCORE, one key | 895k | **1.20M** | 897k | 1.12M |
+| SADD+SISMEMBER, one key | 2.01M | 3.87M | 3.89M | 2.54M |
+| MSET 10 keys | 396k | 630k | 619k | 879k |
+| EVALSHA (INCR+EXPIRE) | 430k | 371k | 896k | 2.62M |
+| MULTI + 5 commands + EXEC | 1.70M | 2.60M | 3.06M | 2.38M |
+
+Single runs: treat differences under ~10% as noise. The full run (3 x 60 s)
+is still to do and will replace both tables.
+
 ### What it means for NameoKV
 
-- Unpipelined traffic, the common case for web apps: competitive in most
-  cases, 70-90% of Redis/Valkey with I/O threads and Dragonfly (hashes about
-  50%), and well ahead of single-threaded Redis and Valkey.
-- Pipelined traffic: the single keyspace lock is the limit (1-1.5 cores of
-  8). This is the data the "thread-per-core sharded keyspace" item in
-  TODO.md was waiting for.
-- `MSET`, Lua scripts and hashes are slow even without pipelining; small
-  hashes need a compact encoding.
+- Pipelined traffic: NameoKV is now the fastest of the four for GET/SET,
+  lists, hashes and sorted sets (1.1-2x Valkey with 8 I/O threads, ahead of
+  Dragonfly), level with Valkey on sets.
+- Unpipelined traffic: 90-95% of Valkey io8 and Dragonfly for most
+  commands (the client's round trips set the pace there), ahead on MSET and
+  the single-key sorted set.
+- Still weak: Lua scripts (EVALSHA about 40-50% unpipelined, 15% of
+  Dragonfly pipelined: scripts take the whole keyspace and share one Lua
+  state), MULTI/EXEC pipelined (85% of Valkey), and memory for small hashes
+  (three times the others, measured 2026-12-08). Both are tasks in
+  TODO.md ("Next: performance").
 
 ## Laptop measurements (M3 Max)
 

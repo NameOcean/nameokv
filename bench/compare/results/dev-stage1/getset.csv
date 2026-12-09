@@ -1,0 +1,5 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+getset,nameokv,set:get=1:10 size=32 keys=1000000 P=1 conns=200,1,703624,0.279,0.583,0.751,3.679,577,41,,
+getset,nameokv,set:get=1:10 size=32 keys=1000000 P=16 conns=200,1,952985,3.327,6.975,8.255,10.367,122,4,,
+getset,nameokv-dev,set:get=1:10 size=32 keys=1000000 P=1 conns=200,1,797268,0.239,0.519,0.727,3.311,620,47,,
+getset,nameokv-dev,set:get=1:10 size=32 keys=1000000 P=16 conns=200,1,1083712,2.927,6.175,7.135,9.727,126,5,,

@@ -1,0 +1,7 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+getset,nameokv-dev,set:get=1:10 size=32 keys=1000000 P=1 conns=200,1,910436,0.215,0.455,1.167,3.679,651,50,,
+getset,nameokv-dev,set:get=1:10 size=32 keys=1000000 P=16 conns=200,1,5373054,0.583,1.223,1.623,5.119,731,38,,
+getset,valkey-io8,set:get=1:10 size=32 keys=1000000 P=1 conns=200,1,1031291,0.199,0.287,0.439,3.119,797,58,,
+getset,valkey-io8,set:get=1:10 size=32 keys=1000000 P=16 conns=200,1,3656154,0.871,1.063,1.471,1.815,770,28,,
+getset,dragonfly,set:get=1:10 size=32 keys=1000000 P=1 conns=200,1,1050185,0.191,0.343,0.447,3.215,777,58,,
+getset,dragonfly,set:get=1:10 size=32 keys=1000000 P=16 conns=200,1,5148260,0.591,1.367,1.935,5.759,778,39,,

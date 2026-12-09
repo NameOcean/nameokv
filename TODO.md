@@ -205,11 +205,12 @@ Benchmarking rules for whoever picks up a task below:
 
 ### Task A: Lua scripts (EVAL/EVALSHA) fast and parallel
 
-Where we stand (2026-12-08, before the striped keyspace): `EVALSHA` doing
-INCR+EXPIRE on one key (`bench/compare/run.sh`, "Rate limiter") reached
-254k ops/s unpipelined (Valkey io8 637k, Redis io8 773k, Dragonfly 839k)
-and 348k with `-P 16` (Dragonfly 2.32M), using ~2.7 cores. Re-measure
-first: the `types` workload on the current build gives the new baseline.
+Where we stand: `EVALSHA` doing INCR+EXPIRE on one key
+(`bench/compare/run.sh`, "Rate limiter"), after the striped keyspace
+(2026-12-09 quick run): 334k ops/s unpipelined (Valkey io8 673k, Dragonfly
+869k) and 371k with `-P 16` (Valkey io8 896k, Dragonfly 2.62M), using
+~1.4-2.8 cores. Everything else is now on the parallel path, so this is the
+largest gap left.
 
 Why it is slow:
 1. **Everything is serialized twice.** `EVAL*` is in `KEYSPACE_WIDE`
@@ -278,10 +279,11 @@ scripting.
 
 ### Task B: Hashes (speed and memory: compact small hashes)
 
-Where we stand (2026-12-08, before the striped keyspace): HSET+HGET, one
-field per key, 1M keys: 515k ops/s unpipelined (Valkey io8 1.02M,
-Dragonfly 1.03M); `-P 16` 632k (Valkey io8 2.16M, Dragonfly 4.53M; part of
-that was the old global lock, so re-measure first). Memory: 1M hashes of
+Where we stand: speed is no longer the problem. The 2026-12-08 run
+(global lock) had HSET+HGET at 515k / 632k (`-P 16`); after the striped
+keyspace (2026-12-09 quick run, `docs/benchmarks.md`) it is 936k
+unpipelined (Valkey io8 1.03M, Dragonfly 1.10M) and 6.26M with `-P 16`
+(Valkey io8 3.31M, Dragonfly 5.48M). Memory is the gap: 1M hashes of
 10 x 32 B fields cost **1,615 RSS bytes per key** (Redis 505, Valkey 511,
 Dragonfly 530).
 
@@ -341,8 +343,8 @@ What to do:
    (affects new conversions only).
 
 Done when: `fab bench-run --workload memory` shows 1M hashes of 10 x 32 B
-at or below ~550 B/key, HSET+HGET unpipelined at or above Valkey io8 and
-`-P 16` at or above Valkey io8, no command slower than today on big
+at or below ~550 B/key, HSET+HGET no slower than today (936k unpipelined,
+6.26M with `-P 16` in the quick run), no command slower than today on big
 hashes; numbers in `docs/benchmarks.md`.
 
 Tasks A and B touch different files (A: `cmd/script.rs`, `script/`,
