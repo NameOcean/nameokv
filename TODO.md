@@ -676,7 +676,16 @@ Ordered by expected gain for the effort:
    runtime change only; blocking ops, pub/sub, CLIENT KILL and the
    background jobs must keep working across runtimes. (d) Later, maybe:
    io_uring (monoio / tokio-uring) to batch the read/send syscalls, which
-   are ~35% of CPU. Note: on hizir part of the kernel time is netfilter on
+   are ~35% of CPU. Estimated 2026-12-09 from the unpipelined profile
+   (`nameokv-dev-2026-12-09-161021`, see "Structural options weighed"
+   under Progress): at most ~10% of CPU, the syscall entries/exits and
+   `epoll_wait` (7.2%); the TCP work inside `sendto` (62%, of which 37%
+   is loopback delivery to the client that a real network puts on the
+   client's machine) stays. Needs a runtime switch for the connection
+   threads (monoio or tokio-uring instead of tokio's `current_thread`;
+   `Notify`, timers, blocking wake-ups, pub/sub and CLIENT KILL across
+   threads to port). Not worth it before the release; revisit if
+   unpipelined throughput on a real network matters more than now. Note: on hizir part of the kernel time is netfilter on
    loopback (`nft_do_chain`, Docker's rules); it costs every server the
    same, don't optimize for it.
 4. **MULTI/EXEC on the parallel path** (pipelined MULTI: 2.60M vs Valkey
