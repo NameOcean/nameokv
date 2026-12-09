@@ -43,10 +43,14 @@ current `main` and a first release we use ourselves, in order.
   `connection-threads` directive, the string memory fix, the speed
   changes) and the known limits (no streams/BullMQ, replication, TLS, ACL
   users, keyspace notifications, cluster).
-- [ ] **README.md**: check the command count, the supported-libraries list
-  and the benchmark summary against the new numbers.
-- [ ] Regenerate `docs/commands.md` (`scripts/gen_command_docs.py`) if any
-  command changed.
+- [x] **README.md** (2026-12-09): multi-core described as it is now
+  (stripes, thread-per-core, `connection-threads`), the old claim that a
+  pipeline keeps the keyspace lock removed, the roadmap item checked; the
+  stale memory-per-key and growth-latency numbers now point to
+  docs/benchmarks.md. After the full run, put the memory figures back if
+  the README should quote them.
+- [x] `docs/commands.md` regenerated against Redis 8.6.2 on 2026-12-09: no
+  change (174 supported, 15 partial, 86 missing).
 
 ## 3. Tag v0.1.0
 

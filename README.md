@@ -10,7 +10,7 @@ It is a clean-room implementation: written from the protocol and documented comm
 ## Why
 
 - **Memory safety:** no use-after-free or buffer overflows in the hot path.
-- **Multi-core by design:** the goal is a thread-per-core architecture instead of a single event loop.
+- **Multi-core:** clients are served thread-per-core and each database is split into 1024 independently locked stripes, so commands on different keys run in parallel instead of in one event loop.
 - **Truly open source:** BSD-3-Clause, forever. NameOcean builds and sponsors it as part of giving back to open source.
 
 ## Documentation
@@ -100,7 +100,7 @@ Every config-file directive also works as an option: `--hz`, `--slowlog-log-slow
 `nameokv-server [config-file] [--directive value ...]` reads a config file in the reference server's syntax (`-` reads it from standard input), then applies the command-line options, so they override it.
 
 - One directive per line, `#` comments, case-insensitive names, `"..."` and `'...'` quoting with the reference escapes. `include <path>` reads another file in place; a `*` in the file name reads every match in name order.
-- Supported: `bind`, `port`, `databases`, `dir`, `dbfilename`, `save`, `appendonly`, `appendfsync`, `appenddirname`, `appendfilename`, `requirepass`, `protected-mode`, `maxclients`, `timeout`, `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `busy-reply-threshold` (`lua-time-limit`), `hz`, `slowlog-log-slower-than`, `slowlog-max-len`, `pidfile`, `logfile`, `include`. As upstream, the first `save` line replaces the default rules and later ones (command line included) add to them; `save ""` clears them.
+- Supported: `bind`, `port`, `databases`, `dir`, `dbfilename`, `save`, `appendonly`, `appendfsync`, `appenddirname`, `appendfilename`, `requirepass`, `protected-mode`, `maxclients`, `timeout`, `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `busy-reply-threshold` (`lua-time-limit`), `connection-threads`, `hz`, `slowlog-log-slower-than`, `slowlog-max-len`, `pidfile`, `logfile`, `include`. As upstream, the first `save` line replaces the default rules and later ones (command line included) add to them; `save ""` clears them.
 - The reference server's other directives (encoding and defrag tuning, lazyfree, replication timeouts, ...) are accepted, have no effect, and are listed once at startup. Its stock config file starts unchanged.
 - Directives whose silent omission would change what clients see or who may connect stop startup with an error: `rename-command`, `user`, `aclfile`, `unixsocket`, `tls-port`, `replicaof`, `loadmodule`, `cluster-enabled yes`, `notify-keyspace-events` with events, `daemonize yes` (run under a service manager instead).
 - Errors are fatal and point at the line, in the reference format (`*** FATAL CONFIG FILE ERROR ***`, `>>> 'port abc'`).
@@ -177,9 +177,9 @@ Only the `default` user exists, as with `requirepass` upstream; ACL users are pl
 - Every key carries an LRU clock (100 ms resolution) or an LFU counter (logarithmic, decaying once a minute). Reads and writes update it; `OBJECT` doesn't.
 - `INFO` reports `used_memory`, `used_memory_peak`, `maxmemory`, `maxmemory_policy` and `evicted_keys`. `MEMORY USAGE key [SAMPLES n]` estimates one key; `MEMORY STATS|DOCTOR|PURGE|MALLOC-STATS|HELP` exist.
 
-Per key, NameoKV uses somewhat more memory than the reference server (about 180–200 bytes against 158 for a 100-byte string value, 90–107 against 62 for a tiny one; see [benchmarks](docs/benchmarks.md#memory-per-key)), so the same `maxmemory` holds a little fewer keys.
+Per string key, NameoKV uses somewhat more memory than the reference server (see [benchmarks](docs/benchmarks.md#memory-per-key)), so the same `maxmemory` holds a little fewer keys.
 
-The keyspace, hashes and sets grow and shrink incrementally: a resize moves a few slots on each write instead of all at once, so there is no pause and no one-off memory spike when a table doubles at millions of keys (p99 `SET` latency while growing to 4M keys: 0.06 ms, the same as the reference server).
+The keyspace, hashes and sets grow and shrink incrementally: a resize moves a few slots on each write instead of all at once, so there is no pause and no one-off memory spike when a table doubles at millions of keys.
 
 ## Blocking commands
 
@@ -224,7 +224,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`).
 - `CLIENT LIST|INFO|KILL|SETNAME|GETNAME|SETINFO|ID|PAUSE|UNPAUSE|UNBLOCK|NO-EVICT|NO-TOUCH|GETREDIR|HELP` behave like the reference server, including the `CLIENT LIST` line format and both `CLIENT KILL` forms. `CLIENT PAUSE ... WRITE` holds back writes (and `EVAL`, `PUBLISH`, `EXEC` with writes), stops expiry and eviction; reads go on.
 - `COMMAND`, `COMMAND COUNT|INFO|DOCS|LIST [FILTERBY ...]|GETKEYS|GETKEYSANDFLAGS` answer from metadata generated from the reference server (`scripts/gen_command_meta.py`). Key specs and documentation text are not included.
 - `INFO` has the server, clients, memory, persistence, stats, replication (a master with no replicas), cpu, modules, commandstats, errorstats, cluster and keyspace sections, with `default`, `all` and `everything`.
-- Command statistics count execution time with the keyspace lock held, and calls refused before running (wrong arity, `NOAUTH`, `OOM`, ...) as rejected, like the reference server. `SLOWLOG GET|LEN|RESET` records slow commands (`slowlog-log-slower-than`, `slowlog-max-len`).
+- Command statistics count execution time with the command's locks held, and calls refused before running (wrong arity, `NOAUTH`, `OOM`, ...) as rejected, like the reference server. `SLOWLOG GET|LEN|RESET` records slow commands (`slowlog-log-slower-than`, `slowlog-max-len`).
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `timeout`, `maxclients`, `protected-mode`, `requirepass`, `busy-reply-threshold` (`lua-time-limit`), `save`, `appendfsync`, `slowlog-*` and `hz` at runtime; every pair is validated before any is applied. Listen address, data paths and `databases` are immutable. `CONFIG RESETSTAT` resets the counters; `CONFIG REWRITE` updates the config file (an error when the server started without one).
 
 ## Supported commands (v0.1)
@@ -250,7 +250,7 @@ Every command of the reference server, with what NameoKV does with it: [docs/com
 
 HyperLogLog values use the reference server's string format (sparse and dense encodings, cached count), byte for byte, so `GET`/`SET` and `DUMP`/`RESTORE` move them between servers. `RESTORE` accepts payloads from other servers in any RDB encoding (listpack, intset, quicklist, ...); `DUMP` writes RDB 11, which servers from 7.2 on load. `WAIT` returns 0 (no replicas); `WAITAOF` fsyncs the AOF and reports it.
 
-Pipelining and inline commands are supported. A connection keeps the keyspace lock across its pipelined commands (giving it up every 128 commands so others get a turn), so pipelined load from many clients costs one lock handoff per batch rather than per command. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
+Pipelining and inline commands are supported. Each command locks only the stripes of the keys it names, so clients working on different keys don't wait for each other; commands that span the keyspace (`KEYS`, `FLUSHALL`, `EXEC`, ...) take it exclusively. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 
 ## Compatibility testing
 
@@ -273,7 +273,7 @@ Every push runs real client libraries against a release build, through their own
 - [x] Release builds: static Linux and macOS binaries, container image, systemd unit
 - [ ] Client-side caching (`CLIENT TRACKING`)
 - [ ] Streams (required by BullMQ)
-- [ ] Thread-per-core sharded keyspace
+- [x] Multi-core: thread-per-core connections, striped keyspace
 - [ ] Replication
 
 ## Layout
