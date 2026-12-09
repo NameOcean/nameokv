@@ -1,0 +1,54 @@
+== start 2026-12-08T18:44:34Z
+# kvbench manifest, written 2026-12-08T18:38:09Z
+host: hizir  kernel: 7.1.0-070100-generic
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S  threads: 32  smt: on
+memory: 30 GB  thp: always [madvise] never
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3  sha256 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc  sha256 fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+dragonfly: dragonfly [0;32mv2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85[m  sha256 99c4abdfb0f08de9b228e6bea943ba549e7432ac58386279d6ae08b845f31ae5
+nameokv: nameokv-server 0.1.0 (38fc9d50, x86_64-unknown-linux-musl)  commit 38fc9d50780e8b297c135167e8fdf27627d446b4  sha256 896da26432ee0e34fe82eb1f044c5fa8c55bfb5a9606d9d68784540827160a16
+memtier: redislabs/memtier_benchmark@sha256:d0357c31a77f38197635166826b67a736dc3b8ec16688d7a7cdc644f24cc1fb8
+env: RUNS=1 TIME=5 WARMUP=1 SERVER_CPUS=0-7 CLIENT_CPUS=8-15,24-31 THREADS=8 QUICK=1
+servers: redis redis-io8 valkey valkey-io8 dragonfly nameokv
+loadavg: 6.89 6.02 4.00 2/3031 388306
+governor: performance
+top cpu:
+%CPU   RSS COMMAND
+ 118 8860792 macos-sequoia
+73.0 3002444 AppRun
+ 3.8  4508 bash
+ 2.8 81080 gamescope-wl
+ 1.1 72776 Xwayland
+# redis P=1 cmdstat_exec:calls=152520,usec=222956,usec_per_call=1.46,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=152907,usec=3367,usec_per_call=0.02,rejected_calls=0,failed_calls=0 
+# redis P=16 cmdstat_multi:calls=1443395,usec=23861,usec_per_call=0.02,rejected_calls=0,failed_calls=0 cmdstat_exec:calls=1443150,usec=1228670,usec_per_call=0.85,rejected_calls=0,failed_calls=0 
+# redis-io8 P=1 cmdstat_exec:calls=808130,usec=1435732,usec_per_call=1.78,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=808458,usec=26009,usec_per_call=0.03,rejected_calls=0,failed_calls=0 
+# redis-io8 P=16 cmdstat_exec:calls=3448250,usec=3505670,usec_per_call=1.02,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=3448609,usec=59002,usec_per_call=0.02,rejected_calls=0,failed_calls=0 
+# valkey P=1 cmdstat_multi:calls=147342,usec=3873,usec_per_call=0.03,rejected_calls=0,failed_calls=0 cmdstat_exec:calls=146954,usec=228860,usec_per_call=1.56,rejected_calls=0,failed_calls=0 
+# valkey P=16 cmdstat_exec:calls=1346730,usec=1335290,usec_per_call=0.99,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=1347085,usec=29117,usec_per_call=0.02,rejected_calls=0,failed_calls=0 
+# valkey-io8 P=1 cmdstat_exec:calls=750534,usec=1392327,usec_per_call=1.86,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=750877,usec=29675,usec_per_call=0.04,rejected_calls=0,failed_calls=0 
+# valkey-io8 P=16 cmdstat_exec:calls=2668318,usec=3206890,usec_per_call=1.20,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=2668651,usec=79063,usec_per_call=0.03,rejected_calls=0,failed_calls=0 
+# dragonfly P=1 cmdstat_exec:calls=532633,usec=885791176,usec_per_call=1663.04 cmdstat_multi:calls=532704,usec=19934570,usec_per_call=37.4215 
+# dragonfly P=16 cmdstat_exec:calls=1055850,usec=1138124843,usec_per_call=1077.92 cmdstat_multi:calls=1056187,usec=1377958,usec_per_call=1.30465 
+# nameokv P=1 cmdstat_exec:calls=743746,usec=0,usec_per_call=0.00,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=744078,usec=0,usec_per_call=0.00,rejected_calls=0,failed_calls=0 
+# nameokv P=16 cmdstat_exec:calls=1423488,usec=0,usec_per_call=0.00,rejected_calls=0,failed_calls=0 cmdstat_multi:calls=1423835,usec=0,usec_per_call=0.00,rejected_calls=0,failed_calls=0 
+== end 2026-12-08T18:46:20Z
+# kvbench manifest, written 2026-12-08T18:38:09Z
+host: hizir  kernel: 7.1.0-070100-generic
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S  threads: 32  smt: on
+memory: 30 GB  thp: always [madvise] never
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3  sha256 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc  sha256 fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+dragonfly: dragonfly [0;32mv2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85[m  sha256 99c4abdfb0f08de9b228e6bea943ba549e7432ac58386279d6ae08b845f31ae5
+nameokv: nameokv-server 0.1.0 (38fc9d50, x86_64-unknown-linux-musl)  commit 38fc9d50780e8b297c135167e8fdf27627d446b4  sha256 896da26432ee0e34fe82eb1f044c5fa8c55bfb5a9606d9d68784540827160a16
+memtier: redislabs/memtier_benchmark@sha256:d0357c31a77f38197635166826b67a736dc3b8ec16688d7a7cdc644f24cc1fb8
+env: RUNS=1 TIME=5 WARMUP=1 SERVER_CPUS=0-7 CLIENT_CPUS=8-15,24-31 THREADS=8 QUICK=1
+servers: redis redis-io8 valkey valkey-io8 dragonfly nameokv
+loadavg: 7.68 6.40 4.34 2/3035 393619
+governor: performance
+top cpu:
+%CPU   RSS COMMAND
+ 118 8832784 macos-sequoia
+73.0 3002444 AppRun
+ 2.8 81080 gamescope-wl
+ 1.1 72776 Xwayland
+ 1.0 181316 sunshine

@@ -1,0 +1,13 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+getset,redis,set:get=1:10 size=32 keys=10000 P=1 conns=50,1,185843,0.263,0.527,0.551,1.143,95,0,,
+getset,redis,set:get=1:10 size=32 keys=10000 P=16 conns=50,1,1797008,0.415,0.855,1.007,2.095,80,0,,
+getset,redis-io8,set:get=1:10 size=32 keys=10000 P=1 conns=50,1,854505,0.055,0.183,0.239,2.991,690,0,,
+getset,redis-io8,set:get=1:10 size=32 keys=10000 P=16 conns=50,1,4980617,0.159,0.327,0.503,2.703,422,0,,
+getset,valkey,set:get=1:10 size=32 keys=10000 P=1 conns=50,1,180529,0.263,0.543,0.799,1.623,95,0,,
+getset,valkey,set:get=1:10 size=32 keys=10000 P=16 conns=50,1,1702613,0.447,0.903,0.927,1.375,95,0,,
+getset,valkey-io8,set:get=1:10 size=32 keys=10000 P=1 conns=50,1,892460,0.055,0.087,0.183,3.407,786,0,,
+getset,valkey-io8,set:get=1:10 size=32 keys=10000 P=16 conns=50,1,3636104,0.215,0.319,0.631,0.791,673,0,,
+getset,dragonfly,set:get=1:10 size=32 keys=10000 P=1 conns=50,1,880878,0.055,0.199,0.271,2.895,739,0,,
+getset,dragonfly,set:get=1:10 size=32 keys=10000 P=16 conns=50,1,4846164,0.127,0.711,3.375,14.079,671,0,,
+getset,nameokv,set:get=1:10 size=32 keys=10000 P=1 conns=50,1,629417,0.071,0.375,0.455,2.879,452,0,,
+getset,nameokv,set:get=1:10 size=32 keys=10000 P=16 conns=50,1,2067608,0.383,0.735,0.895,3.343,196,0,,

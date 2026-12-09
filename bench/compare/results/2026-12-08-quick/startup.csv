@@ -1,0 +1,31 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+startup,redis,load 6 MB RDB, 200000 keys,1,,,,,,,,0.11,seconds
+startup,redis,keys after load,1,,,,,,,,200000,keys
+startup,redis-io8,load 6 MB RDB, 200000 keys,1,,,,,,,,0.12,seconds
+startup,redis-io8,keys after load,1,,,,,,,,200000,keys
+startup,valkey,load failed,1,,,,,,,,,
+startup,valkey-io8,load failed,1,,,,,,,,,
+startup,dragonfly,load 6 MB RDB, 200000 keys,1,,,,,,,,0.08,seconds
+startup,dragonfly,keys after load,1,,,,,,,,200000,keys
+startup,nameokv,load failed,1,,,,,,,,,
+startup,redis,load 6 MB RDB with 200000 keys,1,,,,,,,,0.11,seconds
+startup,redis,keys after load,1,,,,,,,,200000,keys
+startup,redis-io8,load 6 MB RDB with 200000 keys,1,,,,,,,,0.12,seconds
+startup,redis-io8,keys after load,1,,,,,,,,200000,keys
+startup,valkey,load failed,1,,,,,,,,,
+startup,valkey-io8,load failed,1,,,,,,,,,
+startup,dragonfly,load 6 MB RDB with 200000 keys,1,,,,,,,,0.08,seconds
+startup,dragonfly,keys after load,1,,,,,,,,200000,keys
+startup,nameokv,load failed,1,,,,,,,,,
+startup,redis,load 23 MB RDB with 200000 keys,1,,,,,,,,0.08,seconds
+startup,redis,keys after load,1,,,,,,,,200000,keys
+startup,redis-io8,load 23 MB RDB with 200000 keys,1,,,,,,,,0.08,seconds
+startup,redis-io8,keys after load,1,,,,,,,,200000,keys
+startup,valkey,load 23 MB RDB with 200000 keys,1,,,,,,,,0.10,seconds
+startup,valkey,keys after load,1,,,,,,,,200000,keys
+startup,valkey-io8,load 23 MB RDB with 200000 keys,1,,,,,,,,0.11,seconds
+startup,valkey-io8,keys after load,1,,,,,,,,200000,keys
+startup,dragonfly,load 23 MB RDB with 200000 keys,1,,,,,,,,0.08,seconds
+startup,dragonfly,keys after load,1,,,,,,,,200000,keys
+startup,nameokv,load 23 MB RDB with 200000 keys,1,,,,,,,,0.08,seconds
+startup,nameokv,keys after load,1,,,,,,,,200000,keys

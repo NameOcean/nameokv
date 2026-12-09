@@ -1,0 +1,42 @@
+== start 2026-12-08T18:41:38Z
+# kvbench manifest, written 2026-12-08T18:38:09Z
+host: hizir  kernel: 7.1.0-070100-generic
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S  threads: 32  smt: on
+memory: 30 GB  thp: always [madvise] never
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3  sha256 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc  sha256 fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+dragonfly: dragonfly [0;32mv2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85[m  sha256 99c4abdfb0f08de9b228e6bea943ba549e7432ac58386279d6ae08b845f31ae5
+nameokv: nameokv-server 0.1.0 (38fc9d50, x86_64-unknown-linux-musl)  commit 38fc9d50780e8b297c135167e8fdf27627d446b4  sha256 896da26432ee0e34fe82eb1f044c5fa8c55bfb5a9606d9d68784540827160a16
+memtier: redislabs/memtier_benchmark@sha256:d0357c31a77f38197635166826b67a736dc3b8ec16688d7a7cdc644f24cc1fb8
+env: RUNS=1 TIME=5 WARMUP=1 SERVER_CPUS=0-7 CLIENT_CPUS=8-15,24-31 THREADS=8 QUICK=1
+servers: redis redis-io8 valkey valkey-io8 dragonfly nameokv
+loadavg: 3.40 4.56 3.19 4/3036 380503
+governor: performance
+top cpu:
+%CPU   RSS COMMAND
+ 118 8864220 macos-sequoia
+73.0 3002444 AppRun
+ 3.5  4488 bash
+ 2.8 81080 gamescope-wl
+ 1.1 72776 Xwayland
+== end 2026-12-08T18:44:06Z
+# kvbench manifest, written 2026-12-08T18:38:09Z
+host: hizir  kernel: 7.1.0-070100-generic
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S  threads: 32  smt: on
+memory: 30 GB  thp: always [madvise] never
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3  sha256 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc  sha256 fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+dragonfly: dragonfly [0;32mv2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85[m  sha256 99c4abdfb0f08de9b228e6bea943ba549e7432ac58386279d6ae08b845f31ae5
+nameokv: nameokv-server 0.1.0 (38fc9d50, x86_64-unknown-linux-musl)  commit 38fc9d50780e8b297c135167e8fdf27627d446b4  sha256 896da26432ee0e34fe82eb1f044c5fa8c55bfb5a9606d9d68784540827160a16
+memtier: redislabs/memtier_benchmark@sha256:d0357c31a77f38197635166826b67a736dc3b8ec16688d7a7cdc644f24cc1fb8
+env: RUNS=1 TIME=5 WARMUP=1 SERVER_CPUS=0-7 CLIENT_CPUS=8-15,24-31 THREADS=8 QUICK=1
+servers: redis redis-io8 valkey valkey-io8 dragonfly nameokv
+loadavg: 9.38 6.37 4.06 2/3036 386981
+governor: performance
+top cpu:
+%CPU   RSS COMMAND
+ 118 8869652 macos-sequoia
+73.0 3002444 AppRun
+ 2.8 81080 gamescope-wl
+ 1.1 72776 Xwayland
+ 1.0 181316 sunshine
