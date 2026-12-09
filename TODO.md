@@ -585,6 +585,11 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   gets only 2.45M from here), a redesign of the execution model.
   Decided 2026-12-09: accepted for now (behind only Redis io8 there;
   level with or ahead of Valkey io8 and Dragonfly).
+- Tried and reverted (`c90bbc8`): per-command counters (client `cmds`,
+  command `calls`/`nanos`) as plain load+store on per-thread shards
+  instead of locked adds. Quick runs against `78e6485`: +0.1% / -0.4%.
+  The samples after a locked add are the wait for the command's earlier
+  stores; removing it moves the wait to the next barrier.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
