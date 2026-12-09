@@ -519,6 +519,14 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   on a slow script (`busy-reply-threshold`) holds its whole thread, as the
   reference server holds everything. Still open from item 3: (a) the
   4-branch `select!` per loop turn, (d) io_uring.
+- Item 1 done (`d9496b0`): the keyspace lock is a `ShardedRwLock`
+  (readers count on their thread's own 128-byte line, a writer raises a
+  flag and waits for every shard to drain; readers that meet a writer
+  sleep on its mutex) and `dirty` a `ShardedCounter`. Quick hizir runs
+  against `3ed967f`: GET/SET +3.9% over 36 cases, `-P 16` 32 B +7 to
+  +12.6% (1:1 200 conns 7.91M -> 8.91M), 1 KB `-P 16` +2 to +5%;
+  types +2.2% (LPUSH+RPOP `-P 16` +11.4%, HSET+HGET +8.9%, SADD +5.2%);
+  unpipelined unchanged (±2%). `perf c2c` not run: the A/B settles it.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
