@@ -25,7 +25,13 @@ current `main` and a first release we use ourselves, in order.
   and checks 1000 control keys. (Right after an AOF load `DBSIZE` also
   counts keys that expired during the restart, until active expiry
   removes them; Redis does the same. Not data coming back.) Coordinate with the
-  benchmark rule: one load on hizir at a time.
+  benchmark rule: one load on hizir at a time. Since 2026-12-09 the
+  workload includes streams (capped logs with `MAXLEN ~`/`MINID`, XDEL,
+  reads, `XREAD BLOCK`, RQ-style result streams) and a control stream is
+  checked after both restarts; 12 minutes locally passed. Queued behind the
+  benchmark on the release build of `dc22805` (log
+  `/opt/kvbench/logs/soak-2026-12-09-195622.log`; expected to end around
+  2026-12-11 morning).
 - [ ] **Remeasure the growth latency** (TODO.md item 11: 0.25 ms worst-case
   `SET` while growing to 4M keys) on hizir instead of a busy laptop.
 
