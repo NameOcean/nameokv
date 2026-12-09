@@ -307,6 +307,35 @@ scripting.
 
 ### Task B: Hashes (speed and memory: compact small hashes)
 
+**Done 2026-12-09** (`fc42058`). Full hizir memory run: 1M hashes of
+10 x 32 B at 530-544 RSS bytes/key (was 1,615; Redis 505, Valkey 511,
+Dragonfly 530), `used_memory` 456. Quick `types` run: HSET+HGET 960k
+unpipelined, 6.98M with `-P 16` (was 936k / 6.26M). Numbers in
+`docs/benchmarks.md` ("Small hashes packed"). What was done:
+- `dict.rs`: `Dict` is `Packed(Box<[u8]>)` (u32 count, then varint-length
+  field/value pairs, linear search) or `Table(Box<Table>)`, 16 bytes, held
+  in `Value::Hash` without the old box (`size_of::<Value>()` stays 24, a
+  test checks both). Converts on the write that passes a limit, never back.
+  The API gives `&[u8]`; `insert_from` copies only into the buffer.
+- Limits are process-wide atomics (`dict::limits`/`set_limits`, set at
+  startup from the config and by `CONFIG SET`); in tests they are per
+  thread, so a test can run with limits 0 (`hash_commands_on_tables` reruns
+  the hash tests that way). Config file, CLI flags, `CONFIG GET/SET/
+  REWRITE`, `ziplist` aliases.
+- RDB/DUMP write packed hashes as `TYPE_HASH_LISTPACK` (integers in the
+  integer encodings, `packed::encode_listpack`); Redis 8.6 loads our RDB
+  and DUMP payloads and we load its (checked locally). Loading builds the
+  packed buffer in one go (`Dict::from_pairs`). Listpack back-length sizes
+  now follow `lpEncodeBacklen` (2 bytes below 16383, not up to it).
+- `OBJECT ENCODING` reports the real encoding; `MEMORY USAGE` counts the
+  packed buffer.
+- Linear search at 512 fields: `HGET` of the last of 500 fields on one hot
+  key 264k ops/s locally (Redis 8.6: 237k; as a table: 928k), so the
+  defaults stay as upstream's.
+- Not done: step 5 (small sets and sorted sets packed), not measured yet.
+
+The plan as it was written:
+
 Where we stand: speed is no longer the problem. The 2026-12-08 run
 (global lock) had HSET+HGET at 515k / 632k (`-P 16`); after the striped
 keyspace (2026-12-09 quick run, `docs/benchmarks.md`) it is 936k

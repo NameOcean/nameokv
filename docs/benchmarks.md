@@ -96,8 +96,9 @@ even without pipelining: `MSET` (1.8 cores used), Lua (2.7 cores) and
 
 The RDB was written by NameoKV (RDB 11): Redis 8.12 writes RDB 17, which
 neither Valkey 9.2 nor NameoKV loads. Small hashes cost NameoKV three times
-as much: the others pack them into one listpack, NameoKV gives every field
-its own table entry.
+as much: the others pack them into one listpack, NameoKV gave every field
+its own table entry. Fixed since `fc42058`: 530-544 bytes/key, see "Small
+hashes packed" below.
 
 ### After the striped keyspace (2026-12-09)
 
@@ -180,6 +181,42 @@ same machine and settings as above (ops/s). Raw CSVs in
 Server CPU with `-P 16` went from ~1.4 to ~6.3 of the 8 cores. The other
 cases of the `types` workload didn't change (within noise).
 
+### Small hashes packed (2026-12-09)
+
+Since `fc42058` a hash starts packed: one buffer holding a count and the
+fields and values with varint lengths, found by comparing fields in order,
+as the others' listpack. It becomes a table once it passes
+`hash-max-listpack-entries` (512) or a field or value passes
+`hash-max-listpack-value` (64 bytes), and never goes back. Both limits work
+as in the reference server (config file, `CONFIG SET`, the `ziplist`
+names), `OBJECT ENCODING` reports `listpack` or `hashtable`, and RDB/`DUMP`
+write packed hashes as listpacks, which Redis 8 loads. A packed hash is a
+single allocation: the hash is held in the key's value directly (16 bytes),
+without the box it had.
+
+1M hashes of 10 x 32 B fields, full run (3 runs), RSS bytes per key; the
+others are from the 2026-12-08 comparison above. Raw CSVs in
+`bench/compare/results/dev-hash/`:
+
+| | NameoKV `2d49110` | NameoKV `fc42058` | Redis | Valkey | Dragonfly |
+|---|---:|---:|---:|---:|---:|
+| RSS bytes/key | 1,615 | **530-544** | 505 | 511 | 530 |
+| `used_memory` bytes/key | | 456 | | | |
+
+Speed, quick run, same settings as the tables above (ops/s):
+
+| HSET+HGET | NameoKV `2d49110` | NameoKV `fc42058` | Valkey io8 | Dragonfly |
+|---|---:|---:|---:|---:|
+| no pipelining | 936k | 960k | 1.03M | 1.10M |
+| `-P 16` | 6.26M | **6.98M** | 3.31M | 5.48M |
+
+Linear search has a price on big packed hashes, as in the reference server:
+on a laptop, `HGET` of the last field of a 500-field packed hash (one key,
+50 connections, `-P 16`) ran at 264k ops/s, against 237k for Redis 8.6 on
+the same hash and 928k for NameoKV with the hash as a table. Keys spread
+over stripes are unaffected; lower `hash-max-listpack-entries` for big hot
+hashes. Other cases of the `types` workload didn't change (within noise).
+
 ### What it means for NameoKV
 
 - Pipelined traffic: NameoKV is now the fastest of the four for GET/SET,
@@ -190,8 +227,8 @@ cases of the `types` workload didn't change (within noise).
   the single-key sorted set.
 - Lua scripts: no longer weak since `602428c` (see above): EVALSHA is
   ahead of Valkey io8 unpipelined and level with Dragonfly pipelined.
-- Still weak: MULTI/EXEC pipelined (85% of Valkey), and memory for small
-  hashes (three times the others, measured 2026-12-08; TODO.md task B).
+- Small hashes: as compact as the others since `fc42058` (see above).
+- Still weak: MULTI/EXEC pipelined (85% of Valkey).
 
 ## Laptop measurements (M3 Max)
 

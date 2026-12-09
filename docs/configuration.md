@@ -49,6 +49,8 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 | `maxmemory <bytes>` | `0` | yes | Memory limit; `0` none. Takes units: `100mb`, `2gb`, `512k`. |
 | `maxmemory-policy <policy>` | `noeviction` | yes | At the limit: `noeviction` (writes get `OOM`), `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl`. |
 | `maxmemory-samples <n>` | `5` | yes | Keys sampled per database per eviction round (1 to 64). |
+| `hash-max-listpack-entries <n>` | `512` | yes | A hash with more fields than this is stored as a hash table instead of packed. `hash-max-ziplist-entries` is the old name. |
+| `hash-max-listpack-value <bytes>` | `64` | yes | Likewise for a field or value longer than this. A hash converts on the write that passes a limit, and never converts back; changing a limit affects later writes only. `hash-max-ziplist-value` is the old name. |
 
 ### Scripts, background work, diagnostics
 
@@ -82,8 +84,9 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 The reference server's own config file loads unchanged.
 
 - **Accepted and ignored** (about 180): tuning knobs of the reference
-  implementation with no equivalent here, such as encoding thresholds
-  (`hash-max-listpack-entries`, ...), defragmentation, lazy freeing, I/O
+  implementation with no equivalent here, such as the encoding thresholds
+  of sets, sorted sets and lists (`set-max-listpack-entries`, ...),
+  defragmentation, lazy freeing, I/O
   threads, replication and cluster timeouts, `loglevel`. They're listed once
   at startup so nothing is silently dropped; the full list is `IGNORED` in
   [conffile.rs](../crates/nameokv-server/src/conffile.rs).

@@ -1,0 +1,16 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+memory,nameokv-dev,strings 32 B rss,1,,,,,,,,131,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,1,,,,,,,,119,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,1,,,,,,,,530,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,1,,,,,,,,456,bytes/key
+memory,nameokv-dev,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,nameokv-dev,strings 32 B rss,2,,,,,,,,132,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,2,,,,,,,,120,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,2,,,,,,,,531,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,2,,,,,,,,455,bytes/key
+memory,nameokv-dev,hashes keys loaded,2,,,,,,,,1000000,keys
+memory,nameokv-dev,strings 32 B rss,3,,,,,,,,132,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,3,,,,,,,,120,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,3,,,,,,,,544,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,3,,,,,,,,456,bytes/key
+memory,nameokv-dev,hashes keys loaded,3,,,,,,,,1000000,keys
