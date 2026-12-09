@@ -39,9 +39,12 @@ The first release, still unreleased. Everything below is new.
 - **Performance:** sorted sets on a counted B+tree (O(log n) ranks), one
   hash-ordered table for the keyspace, hashes and sets, with incremental
   resizing, so a growing table never stalls a write (see docs/benchmarks.md).
-  Multi-core: the keyspace is striped so commands on different keys run in
+  Multi-core: each database is split into 1024 stripes so commands on
+  different keys, multi-key commands such as `MSET` and Lua scripts run in
   parallel, and clients are served thread-per-core (`connection-threads`,
-  one pinned thread per CPU by default).
+  one pinned thread per CPU by default). Small hashes, sets (including
+  integer sets) and sorted sets use packed encodings. Commands are timed
+  with the CPU's time stamp counter where it runs at a constant rate.
 - **Packaging:** static Linux binaries (x86_64, aarch64; mimalloc
   underneath), macOS binaries, a container image, a systemd unit.
 - **Upgrades:** a single-file AOF from before 7.0 is moved into the
@@ -51,3 +54,15 @@ The first release, still unreleased. Everything below is new.
 - **Testing:** client suites in CI (redis-py, Celery, ioredis, node-redis,
   go-redis, Jedis, Sidekiq), fuzzing of the RESP parser and RDB/AOF loaders,
   a soak test.
+
+### Known limitations
+
+- Not yet supported: streams (so BullMQ doesn't run), replication, TLS,
+  ACL users, keyspace notifications, cluster mode, hash field TTLs,
+  client-side caching, `FUNCTION`/`FCALL`, `SORT`, geo commands. A config
+  file that turns on replication, TLS, ACL users or keyspace notifications
+  stops startup instead of being ignored. See `docs/commands.md`.
+- Many clients pipelining commands on one single key are slower than on
+  Redis with I/O threads: the key's data passes between cores.
+- A string key takes more memory than in Redis or Valkey, and loading a
+  large RDB at startup takes longer (see docs/benchmarks.md).

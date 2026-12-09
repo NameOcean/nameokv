@@ -34,7 +34,7 @@ current `main` and a first release we use ourselves, in order.
   memory per key and startup, and say plainly where NameoKV is behind:
   one hot key with pipelining (Redis io8 faster), memory per string key,
   startup time.
-- [ ] **CHANGELOG.md**: the 2026-12-09 work under Unreleased (striped
+- [x] **CHANGELOG.md** (done 2026-12-09; numbers stay in docs/benchmarks.md): the 2026-12-09 work under Unreleased (striped
   keyspace with 1024 stripes, thread-per-core connections and the
   `connection-threads` directive, the string memory fix, the speed
   changes) and the known limits (no streams/BullMQ, replication, TLS, ACL
