@@ -7,7 +7,9 @@ checking that memory stops growing.
 The workload touches every data type, expiries, MULTI/WATCH, Lua, pub/sub,
 blocking pops, SCAN, short-lived connections, AOF with rewrites and
 BGSAVE, and streams: capped logs trimmed with `MAXLEN ~` and `MINID`, XDEL,
-XRANGE/XREVRANGE/XREAD, `XREAD BLOCK` waiting on new entries, and RQ's
+XRANGE/XREVRANGE/XREAD, `XREAD BLOCK` waiting on new entries, consumer
+groups (XREADGROUP BLOCK, XACK, and XAUTOCLAIM taking over entries left
+unacknowledged, as a worker pool does), and RQ's
 pattern of one short-lived result stream per job (XADD, EXPIRE, XREVRANGE
 COUNT 1), over a fixed range of keys, so the data set has a steady size once
 warm (member and field ranges are kept small so collections reach their
@@ -15,7 +17,8 @@ steady size within the warm-up). After a warm-up (the first 20% of the run) the 
 process's RSS or its own `used_memory` count grows by more than
 --max-growth percent between the first and the last quarter of the
 measured window, if the key count drifts, or if the server stops. At the
-end it writes control keys (strings and a stream), saves, and restarts the
+end it writes control keys (strings, a stream and a group reading it),
+saves, and restarts the
 server twice on the same directory, from the AOF and then from the RDB;
 the test fails unless every control key comes back. Needs
 redis-py (compat/python/requirements.txt).
@@ -57,7 +60,7 @@ def worker(port, stop, errors, seed):
     while not stop.is_set():
         try:
             k = rnd.randrange(KEYS)
-            op = rnd.randrange(20)
+            op = rnd.randrange(21)
             if op == 0:
                 r.set(f"str:{k}", os.urandom(rnd.randrange(1, 512)), ex=rnd.randrange(1, 120))
             elif op == 1:
@@ -143,6 +146,37 @@ def worker(port, stop, errors, seed):
                     r.xread({key: "$"}, block=20, count=10)
                 else:
                     r.xadd(key, {"v": k}, maxlen=200)
+            elif op == 19:
+                # A worker pool: consumers of one group read, acknowledge
+                # most entries, and take over the ones left too long.
+                key = f"gstream:{k % 10}"
+                consumer = f"worker-{rnd.randrange(8)}"
+                if rnd.random() < 0.4:
+                    r.xadd(key, {"job": k, "body": os.urandom(rnd.randrange(1, 100))},
+                           maxlen=500, approximate=True)
+                    continue
+                try:
+                    got = r.xreadgroup("workers", consumer, {key: ">"}, count=10, block=20)
+                except redis.ResponseError as e:
+                    if "NOGROUP" not in str(e):
+                        raise
+                    try:
+                        r.xgroup_create(key, "workers", id="0", mkstream=True)
+                    except redis.ResponseError as e:
+                        if "BUSYGROUP" not in str(e):
+                            raise
+                    continue
+                ids = [i for _, entries in got or [] for i, _ in entries]
+                done = [i for i in ids if rnd.random() < 0.9]
+                if done:
+                    r.xack(key, "workers", *done)
+                if rnd.random() < 0.1:
+                    _, claimed, _ = r.xautoclaim(key, "workers", consumer, 1000, count=20)
+                    if claimed:
+                        r.xack(key, "workers", *[i for i, _ in claimed])
+                if rnd.random() < 0.02:
+                    r.xpending(key, "workers")
+                    r.xinfo_groups(key)
             else:
                 # RQ: one result stream per job, gone after its TTL.
                 key = f"rq:results:{k % 5000}"
@@ -164,6 +198,13 @@ def worker(port, stop, errors, seed):
 CHECK_KEYS = 1000
 
 
+def check_group(r):
+    """The control group's state, without the idle times."""
+    pending = r.xpending_range("soak:check:stream", "check", "-", "+", 100)
+    return (r.xinfo_groups("soak:check:stream"),
+            [(p["message_id"], p["consumer"], p["times_delivered"]) for p in pending])
+
+
 def restart_check(r, server, start_server):
     """Writes control keys, saves an RDB, and restarts from the AOF, then
     from the RDB; returns a failure message or None."""
@@ -173,6 +214,10 @@ def restart_check(r, server, start_server):
         p.xadd("soak:check:stream", {"i": i}, maxlen=600, approximate=True)
     p.execute()
     stream = r.xrange("soak:check:stream")
+    r.xgroup_create("soak:check:stream", "check", id="0")
+    read = r.xreadgroup("check", "reader", {"soak:check:stream": ">"}, count=100)
+    r.xack("soak:check:stream", "check", *[i for i, _ in read[0][1][::2]])
+    group = check_group(r)
     before = r.lastsave()
     r.bgsave()
     deadline = time.time() + 300
@@ -189,12 +234,15 @@ def restart_check(r, server, start_server):
             return f"server did not start from the {source}"
         got = c.mget([f"soak:check:{i}" for i in range(CHECK_KEYS)])
         got_stream = c.xrange("soak:check:stream")
+        got_group = check_group(c)
         server.terminate()
         server.wait(timeout=60)
         if got != [f"value-{i}".encode() for i in range(CHECK_KEYS)]:
             return f"control keys lost after restarting from the {source}"
         if got_stream != stream or not stream:
             return f"control stream differs after restarting from the {source}"
+        if got_group != group:
+            return f"control group differs after restarting from the {source}"
         print(f"restart from the {source}: control keys intact")
     return None
 

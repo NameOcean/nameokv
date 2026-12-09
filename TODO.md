@@ -845,6 +845,14 @@ reference server, `docs/commands.md` regenerated.
   loadable by 7.0+ and inside RDB 11); `DUMP`/`RESTORE`. AOF rewrite emits
   `XADD` runs, `XSETID`, `XGROUP CREATE`, `XCLAIM` for PEL entries. Then the
   BullMQ compat suite becomes required in CI.
+  **Done 2026-12-09** except the Redis 8.2-8.6 additions (`XACKDEL`,
+  `XDELEX`, `KEEPREF`/`DELREF`/`ACKED`, `XREADGROUP CLAIM`, IDMP): entries
+  in a `BTreeMap` with the upstream node boundaries kept beside it (for
+  `~` trimming and `radix-tree-*`), groups and PELs as `BTreeMap`s. Group
+  reads log their effects (`XCLAIM … FORCE JUSTID`, `XGROUP SETID`) the
+  way upstream propagates them; AOF rewrite goes through the RDB preamble.
+  Checked with `compat/diff/streams.txt` and `compat/diff/groups.txt`
+  against Redis 8.6.2 (0 differences).
 - **Hash field TTLs**: per-field expiry in hashes (a side map field->ms plus
   a min-heap or sorted index per key for active expiry; keys with any
   field TTL tracked in a per-db set). `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,

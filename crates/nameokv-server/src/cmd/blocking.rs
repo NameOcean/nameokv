@@ -35,9 +35,10 @@ pub(super) const BLOCKING: &[&[u8]] = &[
     b"BZMPOP",
 ];
 
-/// Whether this call may wait: the blocking pops, and `XREAD` with `BLOCK`.
+/// Whether this call may wait: the blocking pops, and `XREAD` and
+/// `XREADGROUP` with `BLOCK`.
 pub(super) fn blocks(name: &[u8], a: &Args) -> bool {
-    BLOCKING.contains(&name) || (name == b"XREAD" && stream::read_blocks(a))
+    BLOCKING.contains(&name) || (matches!(name, b"XREAD" | b"XREADGROUP") && stream::read_blocks(a))
 }
 
 /// Every command handled here (they all pop, so they all write).
@@ -68,6 +69,10 @@ enum Kind {
     ZMPop { max: bool, count: usize },
     /// XREAD BLOCK: the reply of XREAD (the call is in `Spec::args`).
     XRead,
+    /// XREADGROUP BLOCK: run again through the write path, since it
+    /// hands entries out. Also answers when the key or the group goes
+    /// (with the error a fresh call would give).
+    XReadGroup,
 }
 
 struct Spec {
@@ -215,10 +220,14 @@ fn parse(name: &[u8], a: &Args) -> Result<Spec, Frame> {
             };
             spec(kind, keys, timeout)
         }
-        b"XREAD" => {
+        b"XREAD" | b"XREADGROUP" => {
             let r = stream::parse_read(a)?;
             Spec {
-                kind: Kind::XRead,
+                kind: if name == b"XREAD" {
+                    Kind::XRead
+                } else {
+                    Kind::XReadGroup
+                },
                 keys: r.keys(a).to_vec(),
                 dst: None,
                 timeout: r.block,
@@ -247,6 +256,12 @@ fn try_serve(
     client: &mut Client,
     serving: bool,
 ) -> Option<Frame> {
+    if let Kind::XReadGroup = spec.kind {
+        return match run_locked(b"XREADGROUP", &spec.args, ks, db, client) {
+            Frame::NullArray => None,
+            reply => Some(reply),
+        };
+    }
     if let Kind::XRead = spec.kind {
         // Nothing is taken, so nothing goes through the write path.
         return match stream::xread(ks.db(client.db), &spec.args) {
@@ -332,7 +347,7 @@ fn try_serve(
                     other => other,
                 }
             }
-            Kind::XRead => unreachable!("handled above"),
+            Kind::XRead | Kind::XReadGroup => unreachable!("handled above"),
         };
         return Some(reply);
     }
@@ -417,14 +432,16 @@ pub(super) fn serve_ready(ks: &mut Keyspace, db: &Db) {
     let mut helper: Option<(Client, crate::pubsub::Inbox)> = None;
     while let Some((d, key)) = ks.take_ready() {
         for id in ks.waiting_on(d, &key) {
-            if !ks.db(d).contains(&key) {
-                break;
-            }
             let Some(waiter) = ks.waiter(id) else {
                 continue;
             };
             let args = waiter.args.clone();
             let name = args[0].to_ascii_uppercase();
+            // A group reader learns that its key is gone; others keep
+            // waiting.
+            if !ks.db(d).contains(&key) && name != b"XREADGROUP" {
+                continue;
+            }
             let Ok(spec) = parse(&name, &args) else {
                 continue;
             };

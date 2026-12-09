@@ -3043,3 +3043,48 @@ fn dump_and_restore() {
     assert_eq!(run(&db, &["DUMP", "nokey"]), Frame::Null);
     assert_eq!(run(&db, &["WAIT", "0", "0"]), Frame::Integer(0));
 }
+
+#[test]
+fn group_reads_log_their_effects() {
+    let db = Db::new();
+    run(&db, &["XGROUP", "CREATE", "s", "g", "$", "MKSTREAM"]);
+    run(&db, &["XADD", "s", "1-1", "f", "v"]);
+    run(&db, &["XADD", "s", "2-1", "f", "v"]);
+    let reply = run(&db, &["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"]);
+    assert!(!reply.is_error());
+    let effects = aof_entries(b"XREADGROUP", &[b"XREADGROUP".to_vec()], &reply);
+    let words = |e: &Vec<Vec<u8>>| -> Vec<String> {
+        e.iter()
+            .map(|w| String::from_utf8_lossy(w).into())
+            .collect()
+    };
+    // One forced claim per entry handed out, then the group's position.
+    assert_eq!(effects.len(), 3);
+    let claim = words(&effects[0]);
+    assert_eq!(&claim[..6], ["XCLAIM", "s", "g", "c", "0", "1-1"]);
+    assert_eq!(
+        &claim[8..],
+        ["RETRYCOUNT", "1", "FORCE", "JUSTID", "LASTID", "0-0"]
+    );
+    assert_eq!(
+        words(&effects[2]),
+        ["XGROUP", "SETID", "s", "g", "2-1", "ENTRIESREAD", "2"]
+    );
+    // Reading the history again changes nothing a replica must see.
+    let reply = run(&db, &["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", "0"]);
+    assert!(aof_entries(b"XREADGROUP", &[b"XREADGROUP".to_vec()], &reply).is_empty());
+    // Replaying the effects on a fresh database gives the same group.
+    let replica = Db::new();
+    run(&replica, &["XADD", "s", "1-1", "f", "v"]);
+    run(&replica, &["XADD", "s", "2-1", "f", "v"]);
+    run(&replica, &["XGROUP", "CREATE", "s", "g", "0"]);
+    for e in &effects {
+        let parts = words(e);
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        assert!(!run(&replica, &parts).is_error());
+    }
+    let pending = |db: &Db| run(db, &["XPENDING", "s", "g"]);
+    assert_eq!(pending(&replica), pending(&db));
+    let groups = |db: &Db| run(db, &["XINFO", "GROUPS", "s"]);
+    assert_eq!(groups(&replica), groups(&db));
+}

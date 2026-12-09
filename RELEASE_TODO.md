@@ -108,7 +108,7 @@ current `main` and a first release we use ourselves, in order.
 ## Not blocking the release
 
 From TODO.md "After MVP", in order of how many users each unblocks:
-stream consumer groups and `XINFO` (no workload of ours uses them yet), keyspace notifications, TLS, ACL users, replication
+keyspace notifications, TLS, ACL users, replication
 (zero-downtime migration from Redis), hash field TTLs, client-side
 caching, cluster; and the open speed and memory items (TODO.md task C:
 memory per string key, startup, the rest of item 2).

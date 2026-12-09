@@ -274,6 +274,8 @@ pub const DENY_OOM: &[&[u8]] = &[
     b"SETRANGE",
     b"SINTERSTORE",
     b"SUNIONSTORE",
+    b"XADD",
+    b"XSETID",
     b"ZADD",
     b"ZDIFFSTORE",
     b"ZINCRBY",

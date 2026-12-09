@@ -9,14 +9,14 @@ use super::{Args, not_integer, parse_i64, syntax_error, wrong_args, wrong_type};
 use crate::db::{Bytes, Entry, Keys, Value};
 use crate::stream::{Stream, StreamId, Threshold, Trim};
 
-fn invalid_id() -> Frame {
+pub(super) fn invalid_id() -> Frame {
     Frame::error("ERR Invalid stream ID specified as stream command argument")
 }
 
 /// `ms` or `ms-seq` (`missing_seq` when there is no sequence part). With
 /// `allow_star`, `ms-*` gives `(id, false)`: the sequence is to be chosen.
 /// `-` and `+` only when not `strict`.
-fn parse_id(
+pub(super) fn parse_id(
     raw: &[u8],
     missing_seq: u64,
     strict: bool,
@@ -50,20 +50,20 @@ fn parse_id(
     }
 }
 
-fn strict_id(raw: &[u8]) -> Result<StreamId, Frame> {
+pub(super) fn strict_id(raw: &[u8]) -> Result<StreamId, Frame> {
     parse_id(raw, 0, true, false)
         .map(|(id, _)| id)
         .ok_or_else(invalid_id)
 }
 
-fn entry_frame(id: StreamId, fields: &[Bytes]) -> Frame {
+pub(super) fn entry_frame(id: StreamId, fields: &[Bytes]) -> Frame {
     Frame::Array(vec![
         Frame::Bulk(id.to_bytes()),
         Frame::Array(fields.iter().cloned().map(Frame::Bulk).collect()),
     ])
 }
 
-fn entries_frame(entries: Vec<(StreamId, &[Bytes])>) -> Frame {
+pub(super) fn entries_frame(entries: Vec<(StreamId, &[Bytes])>) -> Frame {
     Frame::Array(
         entries
             .into_iter()
@@ -73,7 +73,10 @@ fn entries_frame(entries: Vec<(StreamId, &[Bytes])>) -> Frame {
 }
 
 /// The stream at `key`: `Ok(None)` if missing, WRONGTYPE for another type.
-fn stream_at<'a>(s: &'a mut dyn Keys, key: &[u8]) -> Result<Option<&'a mut Stream>, Frame> {
+pub(super) fn stream_at<'a>(
+    s: &'a mut dyn Keys,
+    key: &[u8],
+) -> Result<Option<&'a mut Stream>, Frame> {
     match s.get(key) {
         None => Ok(None),
         Some(e) => e.value.as_stream_mut().map(Some).ok_or_else(wrong_type),
@@ -251,7 +254,7 @@ pub(super) fn xlen(s: &mut dyn Keys, a: &Args) -> Frame {
 }
 
 /// One end of an `XRANGE` interval: `-`, `+`, an ID, or `(id` (exclusive).
-fn range_bound(raw: &[u8], start: bool) -> Result<StreamId, Frame> {
+pub(super) fn range_bound(raw: &[u8], start: bool) -> Result<StreamId, Frame> {
     let missing = if start { 0 } else { u64::MAX };
     if raw.len() > 1 && raw[0] == b'(' {
         let (id, _) = parse_id(&raw[1..], missing, true, false).ok_or_else(invalid_id)?;
@@ -326,6 +329,9 @@ pub(super) fn xtrim(s: &mut dyn Keys, a: &Args) -> Frame {
 /// A parsed `XREAD`: options and where the keys and IDs are.
 pub(super) struct Read {
     pub count: usize,
+    /// XREADGROUP: the group and consumer.
+    pub group: Option<(Bytes, Bytes)>,
+    pub noack: bool,
     /// `Some(None)`: block forever; `None`: don't block.
     pub block: Option<Option<std::time::Duration>>,
     /// Index of the first key; the IDs follow the keys.
@@ -339,10 +345,15 @@ impl Read {
     }
 }
 
-/// Parses `XREAD [COUNT n] [BLOCK ms] STREAMS key ... id ...`.
+/// Parses `XREAD [COUNT n] [BLOCK ms] STREAMS key ... id ...` and
+/// `XREADGROUP GROUP group consumer [COUNT n] [BLOCK ms] [NOACK] STREAMS ...`
+/// (which one is told by the name in `a[0]`).
 pub(super) fn parse_read(a: &Args) -> Result<Read, Frame> {
+    let group_cmd = a[0].eq_ignore_ascii_case(b"XREADGROUP");
     let mut count = 0usize;
     let mut block = None;
+    let mut group = None;
+    let mut noack = false;
     let mut i = 1;
     while i < a.len() {
         let more = a.len() - i - 1;
@@ -361,24 +372,38 @@ pub(super) fn parse_read(a: &Args) -> Result<Read, Frame> {
         } else if opt == b"STREAMS" && more > 0 {
             let rest = a.len() - (i + 1);
             if rest % 2 != 0 {
-                return Err(Frame::error(
-                    "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified.",
-                ));
+                return Err(Frame::error(if group_cmd {
+                    "ERR Unbalanced 'xreadgroup' list of streams: for each stream key an ID or '>' must be specified."
+                } else {
+                    "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified."
+                }));
+            }
+            if group_cmd && group.is_none() {
+                return Err(Frame::error("ERR Missing GROUP option for XREADGROUP"));
             }
             return Ok(Read {
                 count,
+                group,
+                noack,
                 block,
                 streams_at: i + 1,
                 streams: rest / 2,
             });
         } else if opt == b"GROUP" && more >= 2 {
-            return Err(Frame::error(
-                "ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.",
-            ));
+            if !group_cmd {
+                return Err(Frame::error(
+                    "ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.",
+                ));
+            }
+            group = Some((a[i + 1].clone(), a[i + 2].clone()));
+            i += 2;
         } else if opt == b"NOACK" {
-            return Err(Frame::error(
-                "ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.",
-            ));
+            if !group_cmd {
+                return Err(Frame::error(
+                    "ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.",
+                ));
+            }
+            noack = true;
         } else {
             return Err(syntax_error());
         }
@@ -387,14 +412,15 @@ pub(super) fn parse_read(a: &Args) -> Result<Read, Frame> {
     Err(syntax_error())
 }
 
-/// Whether a call is `XREAD ... BLOCK ...` (it may wait).
+/// Whether a call is `XREAD ... BLOCK ...` or `XREADGROUP ... BLOCK ...`
+/// (it may wait).
 pub(super) fn read_blocks(a: &Args) -> bool {
     parse_read(a).is_ok_and(|r| r.block.is_some())
 }
 
 /// The IDs to read after, one per key, with `$` as the stream's last ID
 /// and `+` as the one before it (so the last entry is read).
-fn read_ids(s: &mut dyn Keys, a: &Args, r: &Read) -> Result<Vec<StreamId>, Frame> {
+pub(super) fn read_ids(s: &mut dyn Keys, a: &Args, r: &Read) -> Result<Vec<StreamId>, Frame> {
     let mut ids = Vec::with_capacity(r.streams);
     for (key, raw) in r.keys(a).iter().zip(&a[r.streams_at + r.streams..]) {
         let st = stream_at(s, key)?;

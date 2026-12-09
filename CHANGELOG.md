@@ -22,6 +22,12 @@ The first release, still unreleased. Everything below is new.
   `BLOCK`. Trimming follows the reference server's 100-entry / 4 KB nodes,
   so `XLEN` after `MAXLEN ~` is the same. Streams load from and save to RDB
   files both ways (types 15, 19, 21 and Redis 8.6's 26) and DUMP/RESTORE.
+  Consumer groups: `XGROUP` (`CREATE … MKSTREAM ENTRIESREAD`, `SETID`,
+  `DESTROY`, `CREATECONSUMER`, `DELCONSUMER`), `XREADGROUP` (`>`, history
+  IDs, `NOACK`, `BLOCK`), `XACK`, `XPENDING` (with `IDLE`), `XCLAIM`,
+  `XAUTOCLAIM`, `XSETID` and `XINFO STREAM [FULL]|GROUPS|CONSUMERS`, with
+  the same lag and read counters; group reads are logged to the AOF as
+  their effects (`XCLAIM … FORCE JUSTID`, `XGROUP SETID`), as upstream.
   RQ (1.16, 2.x, 3.0) and BullMQ run on it.
 - **Iteration:** `SCAN`, `HSCAN`, `SSCAN`, `ZSCAN` with the reference
   server's guarantees, in O(COUNT) per call.
@@ -63,9 +69,9 @@ The first release, still unreleased. Everything below is new.
 
 ### Known limitations
 
-- Not yet supported: stream consumer groups (`XGROUP`, `XREADGROUP`,
-  `XACK`, ...), `XINFO`, `XADD IDMP` (an RDB with IDMP state loads
-  without it), replication, TLS,
+- Not yet supported: the stream additions of Redis 8.2-8.6 (`XACKDEL`,
+  `XDELEX`, `KEEPREF`/`DELREF`/`ACKED`, `XREADGROUP CLAIM`, `XADD IDMP`;
+  an RDB with IDMP state loads without it), replication, TLS,
   ACL users, keyspace notifications, cluster mode, hash field TTLs,
   client-side caching, `FUNCTION`/`FCALL`, `SORT`, geo commands. A config
   file that turns on replication, TLS, ACL users or keyspace notifications

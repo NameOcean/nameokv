@@ -22,7 +22,10 @@ PARTIAL = {
     "HELLO": "`AUTH` accepts only the default user (no ACL users).",
     "HSETEX": "No hash-field TTLs: `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL` return an error; `FNX`/`FXX` work.",
     "HGETEX": "No hash-field TTLs: only `PERSIST` (a no-op) is accepted.",
-    "XADD": "No `IDMP`/`IDMPAUTO` (idempotent producers, Redis 8.6).",
+    "XADD": "No `IDMP`/`IDMPAUTO` (idempotent producers, Redis 8.6) and no `KEEPREF`/`DELREF`/`ACKED` (Redis 8.2).",
+    "XTRIM": "No `KEEPREF`/`DELREF`/`ACKED` (Redis 8.2).",
+    "XREADGROUP": "No `CLAIM` option (Redis 8.4).",
+    "XINFO STREAM": "The `idmp-*`/`iids-*`/`pids-tracked` fields always show the defaults: there are no idempotent producers.",
     "SHUTDOWN": "`NOSAVE` and `SAVE`; `NOW`, `FORCE` and `ABORT` aren't supported.",
     "WAIT": "There is no replication, so it returns 0 at once.",
     "WAITAOF": "Fsyncs the local AOF; the replica count is always 0.",
@@ -66,6 +69,10 @@ for _c in ("HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT", "HEXPIRETIME",
     MISSING[_c] = "No hash-field TTLs yet."
 for _c in ("FAILOVER", "PSYNC", "REPLCONF", "REPLICAOF", "SLAVEOF", "SYNC", "ROLE"):
     MISSING[_c] = "No replication yet (on the roadmap)."
+for _c in ("XACKDEL", "XDELEX"):
+    MISSING[_c] = "Not implemented yet (Redis 8.2)."
+for _c in ("XCFGSET", "XIDMPRECORD"):
+    MISSING[_c] = "No idempotent producers (Redis 8.6)."
 for _c in ("RESTORE-ASKING", "TRIMSLOTS"):
     MISSING[_c] = "Cluster-only."
 for _c in ("ECHO", "PING"):
@@ -73,7 +80,6 @@ for _c in ("ECHO", "PING"):
 
 # Why whole groups or families are missing.
 WHY_MISSING = {
-    "stream": "Streams aren't implemented yet (on the roadmap; BullMQ needs them).",
     "geo": "Geo commands aren't implemented yet.",
     "cluster": "NameoKV has no cluster mode.",
     "module": "Vector sets (`V*` commands), a module on the reference server, aren't implemented.",

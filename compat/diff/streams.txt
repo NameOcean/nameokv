@@ -50,7 +50,7 @@ XADD s MAXLEN = 5
 XADD s maxlen = 5 105-0 f v
 XADD s MAXLEN ~ 5 106-0 f v f2 v2 f3 v3
 XADD s 107-0 f
-XRANGE s - +
+@shape XRANGE s - +
 
 # XRANGE / XREVRANGE
 @flush

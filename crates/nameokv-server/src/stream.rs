@@ -91,6 +91,63 @@ pub struct Group {
     pub consumers: BTreeMap<Bytes, Consumer>,
 }
 
+impl Group {
+    /// The consumer called `name`, created (seen now, never active) if it
+    /// isn't there; true if it was created.
+    pub fn consumer(&mut self, name: &[u8], now_ms: u64) -> (&mut Consumer, bool) {
+        let created = !self.consumers.contains_key(name);
+        let c = self
+            .consumers
+            .entry(name.to_vec())
+            .or_insert_with(|| Consumer {
+                seen_ms: now_ms,
+                ..Consumer::default()
+            });
+        (c, created)
+    }
+
+    /// Removes `id` from the pending lists; false if it wasn't pending.
+    pub fn ack(&mut self, id: StreamId) -> bool {
+        let Some(p) = self.pending.remove(&id) else {
+            return false;
+        };
+        if let Some(c) = self.consumers.get_mut(&p.consumer) {
+            c.pending.remove(&id);
+        }
+        true
+    }
+
+    /// Makes `id` pending for `consumer` (which must exist), moving it from
+    /// whoever had it, with the given delivery time and count.
+    pub fn assign(&mut self, id: StreamId, consumer: &[u8], delivered_ms: u64, deliveries: u64) {
+        let p = self.pending.entry(id).or_insert_with(|| Pending {
+            consumer: Vec::new(),
+            delivered_ms,
+            deliveries,
+        });
+        if p.consumer != consumer {
+            if let Some(old) = self.consumers.get_mut(&p.consumer) {
+                old.pending.remove(&id);
+            }
+            p.consumer = consumer.to_vec();
+        }
+        p.delivered_ms = delivered_ms;
+        p.deliveries = deliveries;
+        if let Some(c) = self.consumers.get_mut(consumer) {
+            c.pending.insert(id);
+        }
+    }
+
+    /// Removes a consumer and its pending entries; how many it had.
+    pub fn remove_consumer(&mut self, name: &[u8]) -> Option<usize> {
+        let c = self.consumers.remove(name)?;
+        for id in &c.pending {
+            self.pending.remove(id);
+        }
+        Some(c.pending.len())
+    }
+}
+
 /// What [`Stream::trim`] keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Threshold {
@@ -485,6 +542,9 @@ impl Stream {
         if self.is_empty() && id <= self.last_id {
             return Some(self.entries_added);
         }
+        if id != StreamId::MIN && id < self.max_deleted {
+            return None;
+        }
         match id.cmp(&self.last_id) {
             std::cmp::Ordering::Equal => return Some(self.entries_added),
             std::cmp::Ordering::Greater => return None,
@@ -503,18 +563,20 @@ impl Stream {
     }
 
     /// A group's lag: entries added and not yet delivered to it; `None`
-    /// when unknown (as `XINFO` reports it upstream).
-    pub fn lag(&self, group: &Group) -> Option<u64> {
-        if self.entries_added == 0 {
+    /// when unknown (`streamReplyWithCGLag` upstream).
+    pub fn lag(&self, group: &Group) -> Option<i64> {
+        if self.entries_added == 0 || self.is_empty() {
             return Some(0);
         }
-        if let Some(read) = group.entries_read {
-            if !self.has_tombstones_after(group.last_id) {
-                return Some(self.entries_added.saturating_sub(read));
-            }
+        let first = self.first_or_zero();
+        if group.last_id < first && self.max_deleted < first {
+            return Some(self.len() as i64);
         }
-        self.estimate_read(group.last_id)
-            .map(|read| self.entries_added.saturating_sub(read))
+        let read = match group.entries_read {
+            Some(read) if !self.has_tombstones_after(group.last_id) => Some(read),
+            _ => self.estimate_read(group.last_id),
+        };
+        read.map(|r| self.entries_added as i64 - r as i64)
     }
 
     /// Moves a group past `id` after delivering it, keeping its read count
@@ -524,11 +586,51 @@ impl Stream {
             return;
         }
         match group.entries_read {
-            Some(read) if !self.has_tombstones_after(id) => group.entries_read = Some(read + 1),
+            Some(read)
+                if group.last_id >= self.first_or_zero()
+                    && !self.has_tombstones_after(group.last_id) =>
+            {
+                group.entries_read = Some(read + 1)
+            }
             _ if self.entries_added > 0 => group.entries_read = self.estimate_read(id),
             _ => {}
         }
         group.last_id = id;
+    }
+
+    /// Nodes of the reference server's radix tree over the listpack nodes'
+    /// keys (`XINFO STREAM`'s `radix-tree-nodes`), as a tree built from
+    /// these keys would have.
+    pub fn radix_nodes(&self) -> usize {
+        fn key(id: StreamId) -> [u8; 16] {
+            let mut k = [0; 16];
+            k[..8].copy_from_slice(&id.ms.to_be_bytes());
+            k[8..].copy_from_slice(&id.seq.to_be_bytes());
+            k
+        }
+        // Keys are sorted, distinct and equally long: a node either holds
+        // a run every key below it shares, or branches.
+        fn count(keys: &[[u8; 16]], depth: usize) -> usize {
+            if depth == 16 {
+                return 1;
+            }
+            let (first, last) = (&keys[0], &keys[keys.len() - 1]);
+            let shared = (depth..16).take_while(|&i| first[i] == last[i]).count();
+            if shared > 0 {
+                return 1 + count(keys, depth + shared);
+            }
+            let mut n = 1;
+            let mut at = 0;
+            while at < keys.len() {
+                let b = keys[at][depth];
+                let end = at + keys[at..].partition_point(|k| k[depth] == b);
+                n += count(&keys[at..end], depth + 1);
+                at = end;
+            }
+            n
+        }
+        let keys: Vec<[u8; 16]> = self.nodes.iter().map(|n| key(n.master)).collect();
+        if keys.is_empty() { 1 } else { count(&keys, 0) }
     }
 
     /// Bytes this stream holds, roughly, for `MEMORY USAGE`.
@@ -642,5 +744,64 @@ mod tests {
             st.range(StreamId::new(4, 0), StreamId::new(2, 0), false, 0)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn group_pending_moves_between_consumers() {
+        let mut g = Group::default();
+        let id = StreamId::new(1, 0);
+        g.consumer(b"a", 5);
+        let (c, created) = g.consumer(b"b", 6);
+        assert!(created);
+        assert_eq!(c.seen_ms, 6);
+        assert!(!g.consumer(b"b", 7).1);
+        g.assign(id, b"a", 10, 1);
+        g.assign(id, b"b", 20, 2);
+        assert!(g.consumers[&b"a"[..]].pending.is_empty());
+        assert!(g.consumers[&b"b"[..]].pending.contains(&id));
+        assert_eq!(g.pending[&id].delivered_ms, 20);
+        assert_eq!(g.remove_consumer(b"b"), Some(1));
+        assert!(g.pending.is_empty());
+        g.assign(id, b"a", 30, 1);
+        assert!(g.ack(id));
+        assert!(!g.ack(id));
+        assert!(g.consumers[&b"a"[..]].pending.is_empty());
+    }
+
+    #[test]
+    fn radix_tree_nodes() {
+        assert_eq!(Stream::default().radix_nodes(), 1);
+        // One key: a compressed node and its leaf.
+        assert_eq!(s(1).radix_nodes(), 2);
+        // 1-0 and 101-0 split on the last byte of the time part.
+        let mut st = s(101);
+        assert_eq!(st.nodes.len(), 2);
+        assert_eq!(st.radix_nodes(), 6);
+        st.trim(&Trim {
+            threshold: Threshold::MaxLen(1),
+            approx: false,
+            limit: 0,
+        });
+        assert_eq!(st.radix_nodes(), 2);
+    }
+
+    #[test]
+    fn lag_and_reads_follow_deletions() {
+        let mut st = s(4);
+        let mut g = Group {
+            entries_read: Some(0),
+            ..Group::default()
+        };
+        assert_eq!(st.lag(&g), Some(4));
+        st.advance_group(&mut g, StreamId::new(1, 0));
+        assert_eq!((g.entries_read, st.lag(&g)), (Some(1), Some(3)));
+        // A tombstone after the group's position: the count can't be
+        // trusted, and an ID before the tombstone can't be placed.
+        st.delete(StreamId::new(3, 0));
+        assert_eq!(st.lag(&g), None);
+        st.advance_group(&mut g, StreamId::new(2, 0));
+        assert_eq!(g.entries_read, None);
+        st.advance_group(&mut g, StreamId::new(4, 0));
+        assert_eq!((g.entries_read, st.lag(&g)), (Some(4), Some(0)));
     }
 }

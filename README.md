@@ -273,7 +273,7 @@ Every push runs real client libraries against a release build, through their own
 - [x] Release builds: static Linux and macOS binaries, container image, systemd unit
 - [ ] Client-side caching (`CLIENT TRACKING`)
 - [x] Streams: `XADD`, `XRANGE`, `XREAD` (with `BLOCK`), `XTRIM`, ... (BullMQ and RQ run)
-- [ ] Stream consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, ...) and `XINFO`
+- [x] Stream consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, `XCLAIM`, ...) and `XINFO`
 - [x] Multi-core: thread-per-core connections, striped keyspace
 - [ ] Replication
 

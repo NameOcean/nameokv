@@ -32,6 +32,7 @@ mod set;
 mod stream;
 mod string;
 mod table;
+mod xgroup;
 mod zset;
 
 #[cfg(test)]
@@ -458,7 +459,7 @@ fn note_locked_write(
     p.record_write();
     touch_written_keys(ks, current, name, a);
     if let Some(aof) = p.aof() {
-        if let Some(entry) = aof_entry(name, a, reply) {
+        for entry in aof_entries(name, a, reply) {
             // A script's writes are logged as one transaction.
             if client.script_multi == Some(false) {
                 aof.feed(current, &[b"MULTI".to_vec()]);
@@ -535,7 +536,7 @@ const KEYSPACE_WIDE: &[&[u8]] = &[
 fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
     let index = introspect::command_index(name)?;
     let flags = command_flags(index);
-    if flags & SHARED == 0 || (name == b"XREAD" && stream::read_blocks(a)) {
+    if flags & SHARED == 0 || (matches!(name, b"XREAD" | b"XREADGROUP") && stream::read_blocks(a)) {
         return None;
     }
     let mask = introspect::stripe_mask(index, a)?;
@@ -551,9 +552,9 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
     if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
         p.record_write();
         let signals = shared.signals();
-        written_keys(name, a, |k| signals.touch(current, k));
+        touched_keys(name, a, |k| signals.touch(current, k));
         if let Some(aof) = p.aof() {
-            if let Some(entry) = aof_entry(name, a, &reply) {
+            for entry in aof_entries(name, a, &reply) {
                 // Still holding the key's stripe: writes to one key are
                 // logged in the order they ran (other keys' order doesn't
                 // change what replay builds).
@@ -607,6 +608,16 @@ fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
             f(&a[2]);
         }
         b"COPY" => f(&a[2]),
+        b"XGROUP" => {
+            if let Some(key) = a.get(2) {
+                f(key);
+            }
+        }
+        b"XREADGROUP" => {
+            if let Ok(r) = stream::parse_read(a) {
+                r.keys(a).iter().for_each(|k| f(k));
+            }
+        }
         b"BITOP" => {
             if let Some(dest) = a.get(2) {
                 f(dest);
@@ -617,6 +628,17 @@ fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
                 f(key);
             }
         }
+    }
+}
+
+/// The keys of a write that `WATCH` and blocked clients hear about: those
+/// of [`written_keys`], except that a group read (`XREADGROUP`) changes
+/// only its group's bookkeeping, as upstream, which doesn't count. (A
+/// blocked group reader is served by running it again, so it must not
+/// wake itself either.)
+fn touched_keys(name: &[u8], a: &Args, f: impl FnMut(&[u8])) {
+    if name != b"XREADGROUP" {
+        written_keys(name, a, f);
     }
 }
 
@@ -632,6 +654,7 @@ fn is_plain_read(name: &[u8], a: &Args) -> bool {
     match name {
         b"HGETEX" => !has(&[b"EX", b"PX", b"EXAT", b"PXAT"]),
         b"BITFIELD" => !has(&[b"SET", b"INCRBY"]),
+        b"XGROUP" => a[1].eq_ignore_ascii_case(b"HELP"),
         _ => false,
     }
 }
@@ -655,7 +678,7 @@ fn touch_written_keys(ks: &mut Keyspace, db: usize, name: &[u8], a: &Args) {
                 ks.touch(n, &a[1]);
             }
         }
-        _ => written_keys(name, a, |k| ks.touch(db, k)),
+        _ => touched_keys(name, a, |k| ks.touch(db, k)),
     }
 }
 
@@ -809,6 +832,14 @@ fn dispatch(
         b"XTRIM" => arity(a, 4, ANY, |a| stream::xtrim(s, a)),
         // BLOCK only waits outside MULTI and scripts (see `blocking`).
         b"XREAD" => arity(a, 4, ANY, |a| stream::xread(s, a)),
+        b"XREADGROUP" => arity(a, 7, ANY, |a| xgroup::xreadgroup(s, a)),
+        b"XGROUP" => arity(a, 2, ANY, |a| xgroup::xgroup(s, a)),
+        b"XSETID" => arity(a, 3, ANY, |a| xgroup::xsetid(s, a)),
+        b"XACK" => arity(a, 4, ANY, |a| xgroup::xack(s, a)),
+        b"XPENDING" => arity(a, 3, ANY, |a| xgroup::xpending(s, a)),
+        b"XCLAIM" => arity(a, 6, ANY, |a| xgroup::xclaim(s, a)),
+        b"XAUTOCLAIM" => arity(a, 6, ANY, |a| xgroup::xautoclaim(s, a)),
+        b"XINFO" => arity(a, 2, ANY, |a| xgroup::xinfo(s, a)),
         b"ZINCRBY" => arity(a, 4, 4, |a| zset::zincrby(s, a)),
         b"ZSCORE" => arity(a, 3, 3, |a| zset::zscore(s, a)),
         b"ZMSCORE" => arity(a, 3, ANY, |a| zset::zmscore(s, a)),
@@ -842,6 +873,17 @@ fn dispatch(
         _ => unknown_command(a),
     };
     reply
+}
+
+/// What to log for a successful write: [`aof_entry`], or for the stream
+/// group commands, whose result depends on the time and on what was
+/// pending, the effects they recorded (none for a read that changed
+/// nothing a replica must see).
+fn aof_entries(name: &[u8], args: &Args, reply: &Frame) -> Vec<Vec<Vec<u8>>> {
+    match name {
+        b"XREADGROUP" | b"XCLAIM" | b"XAUTOCLAIM" => xgroup::take_effects(),
+        _ => aof_entry(name, args, reply).into_iter().collect(),
+    }
 }
 
 /// What to log for a successful write. Most commands are logged as given
@@ -995,7 +1037,8 @@ const WRITE_COMMANDS: &[&[u8]] = &[
     b"SADD", b"SREM", b"SPOP", b"SMOVE", b"SINTERSTORE", b"SUNIONSTORE", b"SDIFFSTORE",
     b"ZADD", b"ZINCRBY", b"ZREM", b"ZPOPMIN", b"ZPOPMAX", b"ZREMRANGEBYSCORE", b"ZREMRANGEBYRANK",
     b"ZREMRANGEBYLEX", b"ZRANGESTORE", b"ZUNIONSTORE", b"ZINTERSTORE", b"ZDIFFSTORE",
-    b"XADD", b"XDEL", b"XTRIM",
+    b"XADD", b"XDEL", b"XTRIM", b"XREADGROUP", b"XGROUP", b"XSETID", b"XACK", b"XCLAIM",
+    b"XAUTOCLAIM",
 ];
 
 pub(crate) fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
