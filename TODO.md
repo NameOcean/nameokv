@@ -481,10 +481,28 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   / 122 `used_memory`, hashes 507/459 vs 509/460, sets 505/431, intsets
   165-167/140-141, zsets 507/444); startup of the 20M-key RDB 10.4 s vs
   10.2 s (a first 1024 run spread 10.5-13.0 s; rerun 10.21-10.23 s).
-- Found while at it: strings RSS is 142 B/key on both, against 131 at
-  `2db4366` (`used_memory` 119-120 -> 122). It came between those builds,
-  most likely with thread-per-core (keys allocated on 8 threads' heaps);
-  not checked. Matters for item 7 (memory per string key).
+- Strings RSS 142 B/key (131 in the `2db4366` run): investigated and
+  fixed (`3ed967f`). Not thread-per-core (same build, both runtimes: 141 /
+  142) and not the parser (`e66107d` and `cb02b62` both 142/122); the
+  release binary still gives its 126/116 of 2026-12-08 and Redis its
+  106/105, so hizir is stable. The `2db4366` 131 can't be reproduced from
+  that source today (142); that run measured some other binary. A local
+  `used_memory` bisect at 10M keys (requested bytes, platform-independent)
+  put the rise at the striped keyspace: 116 before (`915aeeb`), 120 after
+  (`1f9f1b3`), 123 at `f8dbba7`. Two per-table costs that multiply with
+  the number of tables:
+  - a run of slots past the last home pushed onto a full slot `Vec`,
+    doubling its capacity for a slot or two; one table is all or nothing,
+    but over 1024 stripes about a third of the arrays were 2x. Now grows by
+    8 slots (`TAIL`), with a test over 300 tables;
+  - every chunk after the first was allocated at the full 1024 entries;
+    the last chunk of each of 1024 tables held ~half a chunk of room
+    (~3 B/key at 10M). Chunks now grow like a `Vec` up to 1024.
+  Full hizir run (`3ed967f` vs `f8dbba7`, medians of 3), RSS / used:
+  strings 128/118 (was 142/122), hashes 499/453 (509/460), sets 497/424
+  (505/431), intsets 155/134 (167/141), zsets 502/438 (507/444). Speed
+  unchanged (quick: GET/SET +1.2%, types +0.9%). Still above Redis's
+  106 for strings: that's item 7.
 - Item 3 (c) done (`94a68f2`, `cdbafcb`, `0f8e739`): thread-per-core is
   the default. The accept loop hands each connection round-robin to one
   of `connection-threads` threads (0 = one per CPU of the affinity mask),

@@ -1,0 +1,34 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+memory,nameokv-dev,strings 32 B rss,1,,,,,,,,128,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,1,,,,,,,,118,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,1,,,,,,,,499,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,1,,,,,,,,453,bytes/key
+memory,nameokv-dev,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,nameokv-dev,strings 32 B rss,2,,,,,,,,128,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,2,,,,,,,,118,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,2,,,,,,,,497,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,2,,,,,,,,453,bytes/key
+memory,nameokv-dev,hashes keys loaded,2,,,,,,,,1000000,keys
+memory,nameokv-dev,strings 32 B rss,3,,,,,,,,128,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,3,,,,,,,,118,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,3,,,,,,,,500,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,3,,,,,,,,453,bytes/key
+memory,nameokv-dev,hashes keys loaded,3,,,,,,,,1000000,keys
+memory,nameokv-dev,sets of 10 rss,1,,,,,,,,497,bytes/key
+memory,nameokv-dev,sets of 10 used_memory,1,,,,,,,,424,bytes/key
+memory,nameokv-dev,intsets of 10 rss,1,,,,,,,,156,bytes/key
+memory,nameokv-dev,intsets of 10 used_memory,1,,,,,,,,134,bytes/key
+memory,nameokv-dev,zsets of 10 rss,1,,,,,,,,503,bytes/key
+memory,nameokv-dev,zsets of 10 used_memory,1,,,,,,,,438,bytes/key
+memory,nameokv-dev,sets of 10 rss,2,,,,,,,,497,bytes/key
+memory,nameokv-dev,sets of 10 used_memory,2,,,,,,,,424,bytes/key
+memory,nameokv-dev,intsets of 10 rss,2,,,,,,,,155,bytes/key
+memory,nameokv-dev,intsets of 10 used_memory,2,,,,,,,,134,bytes/key
+memory,nameokv-dev,zsets of 10 rss,2,,,,,,,,502,bytes/key
+memory,nameokv-dev,zsets of 10 used_memory,2,,,,,,,,438,bytes/key
+memory,nameokv-dev,sets of 10 rss,3,,,,,,,,501,bytes/key
+memory,nameokv-dev,sets of 10 used_memory,3,,,,,,,,424,bytes/key
+memory,nameokv-dev,intsets of 10 rss,3,,,,,,,,154,bytes/key
+memory,nameokv-dev,intsets of 10 used_memory,3,,,,,,,,134,bytes/key
+memory,nameokv-dev,zsets of 10 rss,3,,,,,,,,501,bytes/key
+memory,nameokv-dev,zsets of 10 used_memory,3,,,,,,,,438,bytes/key
