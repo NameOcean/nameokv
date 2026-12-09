@@ -173,13 +173,17 @@ SOAK = f"{ROOT}/soak"
 
 
 @task(help={"hours": "how long the soak runs",
-            "after-bench": "wait for a running benchmark to finish, then start"})
-def bench_soak(ctx, hours=24, after_bench=False):
-    """Runs scripts/soak.py (from HEAD) on hizir against the NameoKV of
-    bench-setup, under the name kvbench-run like a benchmark, so the two
-    never overlap and bench-status / bench-stop cover it. redis-py comes
-    from a venv in /opt/kvbench/soak (pinned in compat/python)."""
+            "after-bench": "wait for a running benchmark to finish, then start",
+            "run-id": "release workflow run to take the binary from (default: newest for HEAD)"})
+def bench_soak(ctx, hours=24, after_bench=False, run_id=None):
+    """Runs scripts/soak.py (from HEAD) on hizir, under the name kvbench-run
+    like a benchmark, so the two never overlap and bench-status / bench-stop
+    cover it. The server is its own copy of a release build (default: the
+    newest for HEAD's server code), so a benchmark's binary isn't touched.
+    redis-py comes from a venv in /opt/kvbench/soak (pinned in
+    compat/python)."""
     c = _conn()
+    run_id, nk_commit = _artifact_run(run_id)
     running = c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok
     if running and not after_bench:
         raise SystemExit("a benchmark is running: fab bench-status (or pass --after-bench)")
@@ -190,6 +194,10 @@ def bench_soak(ctx, hours=24, after_bench=False):
     pin = next(line.strip() for line in open("compat/python/requirements.txt")
                if line.startswith("redis=="))
     c.run(f"mkdir -p {SOAK} {ROOT}/logs")
+    with tempfile.TemporaryDirectory() as d:
+        c.put(_download_binary(run_id, d), f"{SOAK}/nameokv-server.incoming")
+    c.run(f"chmod 755 {SOAK}/nameokv-server.incoming && "
+          f"mv {SOAK}/nameokv-server.incoming {SOAK}/nameokv-server")
     with tempfile.NamedTemporaryFile(suffix=".py") as f:
         f.write(subprocess.run(["git", "show", "HEAD:scripts/soak.py"], check=True,
                                capture_output=True).stdout)
@@ -200,8 +208,9 @@ def bench_soak(ctx, hours=24, after_bench=False):
     # The name is built from a variable: a command line that contains it
     # would find itself in the wait loop.
     wait = "while pgrep -f [k]vbench-run >/dev/null; do sleep 60; done; " if running else ""
-    soak = (f". {ROOT}/servers.env; echo soak of $NAMEOKV_COMMIT, scripts {commit[:12]}; "
-            f"cd {SOAK} && {SOAK}/venv/bin/python -I {SOAK}/soak.py --hours {hours} --bin $NAMEOKV_BIN")
+    soak = (f"echo soak of {nk_commit[:12]} (release run {run_id}), scripts {commit[:12]}; "
+            f"cd {SOAK} && {SOAK}/venv/bin/python -I {SOAK}/soak.py --hours {hours} "
+            f"--bin {SOAK}/nameokv-server")
     run = f"{wait}n=kvbench; exec -a $n-run bash -c {shlex.quote(soak)}"
     c.run(f"cd {ROOT} && setsid -f bash -c {shlex.quote(run)} "
           f"> {ROOT}/logs/soak-$(date +%F-%H%M%S).log 2>&1 < /dev/null; sleep 2; ls -t {ROOT}/logs | head -1")
@@ -223,6 +232,16 @@ def bench_fetch(ctx):
 def bench_uninstall(ctx):
     c = _conn()
     c.run(f"test -f {SCRIPTS}/uninstall.sh && bash {SCRIPTS}/uninstall.sh || sudo rm -rf {ROOT}")
+
+
+@task
+def bench_unqueue(ctx):
+    """Drops runs queued with --after-bench (their wait loops); the running
+    benchmark goes on."""
+    c = _conn()
+    # escaped, so this command line (which has the backslashes) never matches itself
+    c.run("pkill -f 'while pgrep -f \\[k\\]vbench-run' && echo 'queued runs dropped' "
+          "|| echo 'nothing queued'; pgrep -fa [k]vbench-run || true", warn=True)
 
 
 @task

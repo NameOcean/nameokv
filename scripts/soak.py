@@ -6,15 +6,18 @@ checking that memory stops growing.
 
 The workload touches every data type, expiries, MULTI/WATCH, Lua, pub/sub,
 blocking pops, SCAN, short-lived connections, AOF with rewrites and
-BGSAVE, over a fixed range of keys, so the data set has a steady size once
+BGSAVE, and streams: capped logs trimmed with `MAXLEN ~` and `MINID`, XDEL,
+XRANGE/XREVRANGE/XREAD, `XREAD BLOCK` waiting on new entries, and RQ's
+pattern of one short-lived result stream per job (XADD, EXPIRE, XREVRANGE
+COUNT 1), over a fixed range of keys, so the data set has a steady size once
 warm (member and field ranges are kept small so collections reach their
 steady size within the warm-up). After a warm-up (the first 20% of the run) the test fails if the
 process's RSS or its own `used_memory` count grows by more than
 --max-growth percent between the first and the last quarter of the
 measured window, if the key count drifts, or if the server stops. At the
-end it writes control keys, saves, and restarts the server twice on the
-same directory, from the AOF and then from the RDB; the test fails unless
-every control key comes back. Needs
+end it writes control keys (strings and a stream), saves, and restarts the
+server twice on the same directory, from the AOF and then from the RDB;
+the test fails unless every control key comes back. Needs
 redis-py (compat/python/requirements.txt).
 """
 
@@ -54,7 +57,7 @@ def worker(port, stop, errors, seed):
     while not stop.is_set():
         try:
             k = rnd.randrange(KEYS)
-            op = rnd.randrange(16)
+            op = rnd.randrange(20)
             if op == 0:
                 r.set(f"str:{k}", os.urandom(rnd.randrange(1, 512)), ex=rnd.randrange(1, 120))
             elif op == 1:
@@ -108,10 +111,46 @@ def worker(port, stop, errors, seed):
                 c.client_setname(f"short-{k}")
                 c.ping()
                 c.close()
-            else:
+            elif op == 15:
                 r.blpop([f"bq:{k % 20}"], timeout=0.01)
                 r.lpush(f"bq:{rnd.randrange(20)}", "x")
                 r.ltrim(f"bq:{rnd.randrange(20)}", 0, 50)
+            elif op == 16:
+                # A capped log: approximate trimming removes whole nodes.
+                key = f"stream:{k % 50}"
+                fields = {"n": k, "data": os.urandom(rnd.randrange(1, 200))}
+                if rnd.random() < 0.3:  # a field set different from the node's master entry
+                    fields["extra"] = rnd.random()
+                r.xadd(key, fields, maxlen=rnd.choice((300, 500)), approximate=rnd.random() < 0.8)
+                if rnd.random() < 0.05:
+                    first = r.xrange(key, count=50)
+                    if first:
+                        r.xdel(key, *[i for i, _ in rnd.sample(first, min(5, len(first)))])
+                if rnd.random() < 0.02:
+                    last = r.xrevrange(key, count=1)
+                    if last:
+                        ms = int(last[0][0].split(b"-")[0])
+                        r.xtrim(key, minid=ms - 60000, approximate=rnd.random() < 0.5)
+            elif op == 17:
+                key = f"stream:{k % 50}"
+                r.xrange(key, "-", "+", count=rnd.randrange(1, 50))
+                r.xrevrange(key, "+", "-", count=1)
+                r.xread({key: f"{int(time.time() * 1000) - 2000}-0"}, count=20)
+            elif op == 18:
+                # Waits for an entry a producer adds (or times out).
+                key = f"bstream:{k % 10}"
+                if rnd.random() < 0.5:
+                    r.xread({key: "$"}, block=20, count=10)
+                else:
+                    r.xadd(key, {"v": k}, maxlen=200)
+            else:
+                # RQ: one result stream per job, gone after its TTL.
+                key = f"rq:results:{k % 5000}"
+                p = r.pipeline(transaction=True)
+                p.xadd(key, {"type": 1, "return_value": os.urandom(32).hex()}, maxlen=10)
+                p.expire(key, rnd.randrange(10, 120))
+                p.execute()
+                r.xrevrange(key, "+", "-", count=1)
             ops += 1
         except redis.ConnectionError as e:
             errors.append(f"connection error: {e}")
@@ -131,7 +170,9 @@ def restart_check(r, server, start_server):
     p = r.pipeline(transaction=False)
     for i in range(CHECK_KEYS):
         p.set(f"soak:check:{i}", f"value-{i}")
+        p.xadd("soak:check:stream", {"i": i}, maxlen=600, approximate=True)
     p.execute()
+    stream = r.xrange("soak:check:stream")
     before = r.lastsave()
     r.bgsave()
     deadline = time.time() + 300
@@ -147,10 +188,13 @@ def restart_check(r, server, start_server):
             server.kill()
             return f"server did not start from the {source}"
         got = c.mget([f"soak:check:{i}" for i in range(CHECK_KEYS)])
+        got_stream = c.xrange("soak:check:stream")
         server.terminate()
         server.wait(timeout=60)
         if got != [f"value-{i}".encode() for i in range(CHECK_KEYS)]:
             return f"control keys lost after restarting from the {source}"
+        if got_stream != stream or not stream:
+            return f"control stream differs after restarting from the {source}"
         print(f"restart from the {source}: control keys intact")
     return None
 
