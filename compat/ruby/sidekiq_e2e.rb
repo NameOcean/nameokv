@@ -66,9 +66,18 @@ begin
   wait_for("retried job", timeout: 40) { Sidekiq.redis { |r| r.call("LPOP", "done") } }
   check(Sidekiq.redis { |r| r.call("GET", "attempts") } == "3", "three attempts")
 
-  stats = Sidekiq::Stats.new
-  check(stats.processed >= 12, "processed count #{stats.processed}")
-  check(stats.failed >= 2, "failed count #{stats.failed}")
+  # Sidekiq writes its processed/failed counters only on its heartbeat
+  # (flush_stats, every 10 s: Launcher::BEAT_PAUSE), so wait for one that
+  # came after the last job instead of checking once.
+  stats = nil
+  begin
+    wait_for("processed and failed counts", timeout: 25) do
+      stats = Sidekiq::Stats.new
+      stats.processed >= 12 && stats.failed >= 2
+    end
+  rescue RuntimeError
+    check(false, "processed #{stats.processed}, failed #{stats.failed}")
+  end
   check(Sidekiq::RetrySet.new.size == 0, "retry set drained")
   check(Sidekiq::ScheduledSet.new.size == 0, "schedule drained")
   check(Sidekiq::ProcessSet.new.size == 1, "one process registered")
