@@ -532,6 +532,23 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   allocation. Quick runs against `d9496b0`: GET/SET -1.6%, types -1.1%,
   nothing faster: mimalloc's fast path is as cheap as the pool. Only
   writing straight into the output buffer (no copy at all) could win.
+- Clock reads (item 2, `1c32de9`): the pipelined GET/SET profile of
+  `a74a064` (`/opt/kvbench/profiles/nameokv-dev-2026-12-09-133153`, 1:10
+  `-P 16`) had the vDSO `clock_gettime` at 9.9%: two reads per command
+  (start and end, for commandstats/slow log). Command timing now uses the
+  TSC (`clock::mono_ns`, Linux x86_64 with `constant_tsc`+`nonstop_tsc`,
+  calibrated 2 ms at startup, as Redis's `monotonic.c`); the time a
+  command sees is read lazily on first `clock::now()` (a GET of a key
+  without a TTL reads none); LRU/LFU stamps and client idle/age use
+  `CLOCK_MONOTONIC_COARSE`. Smoke-checked on hizir: commandstats, slow
+  log, `PX` expiry, `OBJECT IDLETIME`, `CLIENT LIST` idle. Quick runs
+  against `d9496b0`: GET/SET +1.2% (`-P 16` +3 to +6% in 15 of 18
+  cases, unpipelined -1% on average, within noise), types +2.0%
+  (LPUSH+RPOP `-P 16` +7.9%). Same profile, next in line:
+  `drop_in_place<StripeView>` 7% + `Vec<MutexGuard>` drop 4.7% (stripe
+  unlock), `execute_command` self 13% (the name compared again and again:
+  QUIT, auth list, MULTI list, a 14-arm match, `may_write`,
+  `command_index`, then `dispatch`'s match).
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
