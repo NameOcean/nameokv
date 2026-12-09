@@ -81,18 +81,6 @@ pub struct Control {
 pub const RELEASE_AFTER: Duration = Duration::from_millis(10);
 
 impl Control {
-    /// Called from the Lua hook while a script runs.
-    fn hook(&self) -> mlua::Result<VmState> {
-        if self.kill.load(Ordering::Relaxed) {
-            return Err(mlua::Error::RuntimeError(KILLED.into()));
-        }
-        if !self.released.load(Ordering::Relaxed) && self.busy_for() >= RELEASE_AFTER {
-            self.released.store(true, Ordering::Relaxed);
-            wake_runtime();
-        }
-        Ok(VmState::Continue)
-    }
-
     fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -139,6 +127,8 @@ fn epoch() -> Instant {
 pub struct Controls {
     slots: Box<[Control]>,
     running: AtomicUsize,
+    /// Running scripts past [`RELEASE_AFTER`] (as their hook noticed).
+    slow: AtomicUsize,
 }
 
 impl Default for Controls {
@@ -159,7 +149,29 @@ impl Controls {
         Controls {
             slots: (0..states.max(1)).map(|_| Control::default()).collect(),
             running: AtomicUsize::new(0),
+            slow: AtomicUsize::new(0),
         }
+    }
+
+    /// Called from the Lua hook while the script in slot `i` runs.
+    fn hook(&self, i: usize) -> mlua::Result<VmState> {
+        let c = &self.slots[i];
+        if c.kill.load(Ordering::Relaxed) {
+            return Err(mlua::Error::RuntimeError(KILLED.into()));
+        }
+        if !c.released.load(Ordering::Relaxed) && c.busy_for() >= RELEASE_AFTER {
+            c.released.store(true, Ordering::Relaxed);
+            self.slow.fetch_add(1, Ordering::AcqRel);
+            wake_runtime();
+        }
+        Ok(VmState::Continue)
+    }
+
+    /// Whether a running script has been going for [`RELEASE_AFTER`] or
+    /// more (noticed while it runs Lua code): one atomic load, so every
+    /// command can ask.
+    pub fn slow(&self) -> bool {
+        self.slow.load(Ordering::Acquire) > 0
     }
 
     pub fn slot(&self, i: usize) -> &Control {
@@ -229,6 +241,9 @@ impl Controls {
     /// Returns whether the script was killed.
     fn stop(&self, i: usize) -> bool {
         let c = &self.slots[i];
+        if c.released.swap(false, Ordering::Relaxed) {
+            self.slow.fetch_sub(1, Ordering::AcqRel);
+        }
         c.running.store(false, Ordering::Release);
         self.running.fetch_sub(1, Ordering::AcqRel);
         c.kill.swap(false, Ordering::Relaxed)
@@ -269,8 +284,11 @@ pub struct State {
     prune_at: usize,
     /// Whether `redis.call`/`pcall` have been installed in `redis`.
     pub calls_installed: bool,
-    /// Argument buffers `redis.call` reuses.
+    /// Buffers `redis.call` reuses: arguments, the command name, and the
+    /// old values a shared-path run saves.
     pub argv: Vec<Vec<u8>>,
+    pub name: Vec<u8>,
+    pub undo: Vec<(Vec<u8>, Option<crate::db::Entry>)>,
 }
 
 struct Cached {
@@ -495,7 +513,7 @@ impl State {
         let hook_controls = Arc::clone(&controls);
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(100_000),
-            move |_, _| hook_controls.slot(slot).hook(),
+            move |_, _| hook_controls.hook(slot),
         )?;
         Ok(State {
             lua,
@@ -508,6 +526,8 @@ impl State {
             prune_at: 64,
             calls_installed: false,
             argv: Vec::new(),
+            name: Vec::new(),
+            undo: Vec::new(),
         })
     }
 

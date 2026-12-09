@@ -465,19 +465,23 @@ fn call(lua: &Lua, args: MultiValue, ctx: &mut CallCtx) -> mlua::Result<Result<V
             None => argv.push(bytes.to_vec()),
         }
     }
-    let result = call_args(lua, &mut argv, ctx);
+    let mut name = std::mem::take(&mut ctx.name);
+    name.clear();
+    name.extend(argv[0].iter().map(u8::to_ascii_uppercase));
+    let result = call_args(lua, &mut argv, &mut name, ctx);
     ctx.argv = argv;
+    ctx.name = name;
     result
 }
 
 fn call_args(
     lua: &Lua,
     argv: &mut Vec<Vec<u8>>,
+    name: &mut Vec<u8>,
     ctx: &mut CallCtx,
 ) -> mlua::Result<Result<Value, String>> {
     let fail = |msg: &str| Ok(Err(msg.to_string()));
-    let mut name = argv[0].to_ascii_uppercase();
-    let Some(mut index) = introspect::command_index(&name) else {
+    let Some(mut index) = introspect::command_index(name) else {
         return fail("ERR Unknown Redis command called from script");
     };
     let mut info = cmd_info(index);
@@ -499,9 +503,10 @@ fn call_args(
     if info.normalize {
         *argv = normalize_relative_expiry(std::mem::take(argv));
         // SETEX becomes SET, EXPIRE becomes PEXPIREAT.
-        if !argv[0].eq_ignore_ascii_case(&name) {
-            name = argv[0].to_ascii_uppercase();
-            index = introspect::command_index(&name).expect("a known command");
+        if !argv[0].eq_ignore_ascii_case(name) {
+            name.clear();
+            name.extend(argv[0].iter().map(u8::to_ascii_uppercase));
+            index = introspect::command_index(name).expect("a known command");
             info = cmd_info(index);
         }
     }
@@ -515,16 +520,16 @@ fn call_args(
                 // keyspace-wide commands.
                 let current = ctx.client.db;
                 let p = ctx.db.persistence();
-                let reply = dispatch(&name, argv, ks.db(current), p);
+                let reply = dispatch(name, argv, ks.db(current), p);
                 if info.write {
-                    note_locked_write(&name, argv, &reply, ks, ctx.db, ctx.client);
+                    note_locked_write(name, argv, &reply, ks, ctx.db, ctx.client);
                 }
                 reply
             } else {
-                run_locked(&name, argv, ks, ctx.db, ctx.client)
+                run_locked(name, argv, ks, ctx.db, ctx.client)
             }
         }
-        Target::Shared(run) => match run.run(&name, argv, index, info, ctx.db, ctx.control) {
+        Target::Shared(run) => match run.run(name, argv, index, info, ctx.db, ctx.control) {
             Some(reply) => reply,
             None => {
                 run.moved();
@@ -565,6 +570,8 @@ struct CallCtx<'a> {
     limits: Limits,
     control: &'a Control,
     argv: Vec<Vec<u8>>,
+    /// The uppercase command name buffer `redis.call` reuses.
+    name: Vec<u8>,
 }
 
 thread_local! {
@@ -667,18 +674,43 @@ fn limits(name: &[u8], script: &Script, db: &Db) -> Result<Limits, Frame> {
     })
 }
 
-/// Runs a script with `ctx` as `redis.call`'s context. Returns where its
-/// commands ran and the argument buffers back, with the outcome.
+/// What [`run_script`] gives back.
+struct Ran<'a> {
+    target: Target<'a>,
+    result: mlua::Result<MultiValue>,
+    killed: bool,
+}
+
+/// Runs a script with `ctx` as `redis.call`'s context, taking the reused
+/// buffers from `st` and putting them back after.
 fn run_script<'a>(
-    st: &State,
+    st: &mut State,
     func: &mlua::Function,
-    mut ctx: CallCtx<'a>,
-) -> (Target<'a>, Vec<Vec<u8>>, mlua::Result<MultiValue>, bool) {
+    target: Target<'a>,
+    db: &'a Db,
+    client: &'a mut Client,
+    limits: Limits,
+) -> Ran<'a> {
+    let mut ctx = CallCtx {
+        target,
+        db,
+        client,
+        limits,
+        control: db.script_control().slot(st.slot),
+        argv: std::mem::take(&mut st.argv),
+        name: std::mem::take(&mut st.name),
+    };
     let (result, killed) = {
         let _active = Active::set(&mut ctx);
         st.run(func)
     };
-    (ctx.target, ctx.argv, result, killed)
+    st.argv = ctx.argv;
+    st.name = ctx.name;
+    Ran {
+        target: ctx.target,
+        result,
+        killed,
+    }
 }
 
 /// The reply for a finished run.
@@ -770,40 +802,39 @@ fn eval_holding(
         .iter()
         .fold(0u64, |m, k| m | 1 << crate::db::stripe_of(k));
     let view = store.lock_stripes(mask);
-    let argv = std::mem::take(&mut st.argv);
-    let ctx = CallCtx {
-        target: Target::Shared(SharedRun {
-            view,
-            signals: shared.signals(),
-            db: current,
-            script: &script,
-            undo: Vec::new(),
-            aof: Vec::new(),
-            writes: 0,
-            moved: false,
-        }),
-        db,
-        client,
-        limits,
-        control: db.script_control().slot(st.slot),
-        argv,
-    };
+    let target = Target::Shared(SharedRun {
+        view,
+        signals: shared.signals(),
+        db: current,
+        script: &script,
+        undo: std::mem::take(&mut st.undo),
+        aof: Vec::new(),
+        writes: 0,
+        moved: false,
+    });
     // The script sees one time throughout, as in Redis.
     crate::clock::set_now(Some(start));
-    let (target, argv, ran, killed) = run_script(&st, &func, ctx);
+    let Ran {
+        target,
+        result: ran,
+        killed,
+    } = run_script(&mut st, &func, target, db, client, limits);
     crate::clock::set_now(None);
     let mut run = match target {
         Target::Shared(run) => run,
         Target::Locked(_ks) => unreachable!("set above"),
     };
-    if run.moved {
-        drop(run);
-        st.argv = argv;
+    let moved = run.moved;
+    if !moved {
+        run.commit(db);
+    }
+    let mut undo = std::mem::take(&mut run.undo);
+    drop(run);
+    undo.clear();
+    st.undo = undo;
+    if moved {
         return None;
     }
-    run.commit(db);
-    drop(run);
-    st.argv = argv;
     Some(reply(ran, killed, &sha))
 }
 
@@ -831,17 +862,11 @@ pub(super) fn eval(
     if outer.is_none() {
         client.script_multi = Some(false);
     }
-    let argv = std::mem::take(&mut st.argv);
-    let ctx = CallCtx {
-        target: Target::Locked(ks),
-        db,
-        client: &mut *client,
-        limits,
-        control: db.script_control().slot(st.slot),
-        argv,
-    };
-    let (_, argv, ran, killed) = run_script(&st, &func, ctx);
-    st.argv = argv;
+    let Ran {
+        result: ran,
+        killed,
+        ..
+    } = run_script(&mut st, &func, Target::Locked(ks), db, &mut *client, limits);
     client.db = caller_db;
     if outer.is_none() {
         if client.script_multi == Some(true) {

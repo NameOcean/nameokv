@@ -295,7 +295,7 @@ fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
     // Most scripts take microseconds: wait for those on the keyspace lock
     // like for any other command. Only a slow one is worth handing this
     // runtime thread over for.
-    if control.busy_for() < crate::script::RELEASE_AFTER {
+    if !control.slow() {
         return None;
     }
     let threshold = std::time::Duration::from_millis(db.persistence().live.busy_reply_threshold());

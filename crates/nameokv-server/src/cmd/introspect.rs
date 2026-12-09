@@ -109,21 +109,31 @@ pub fn slot(name: &[u8], a: &Args) -> Option<usize> {
 
 /// Position in [`META`] of a top-level command (any case).
 pub(super) fn command_index(name: &[u8]) -> Option<usize> {
-    // Pipelines mostly repeat one command: remember the last lookup.
+    // Pipelines mostly repeat a few commands (a script's EVALSHA and the
+    // commands it calls): remember the last few lookups.
+    const WAYS: usize = 4;
+    /// (name, index) pairs, and the one to replace next.
+    type Recent = ([(Vec<u8>, usize); WAYS], usize);
     thread_local! {
-        static LAST: std::cell::RefCell<(Vec<u8>, usize)> = const {
-            std::cell::RefCell::new((Vec::new(), 0))
+        static LAST: std::cell::RefCell<Recent> = const {
+            std::cell::RefCell::new((
+                [(Vec::new(), 0), (Vec::new(), 0), (Vec::new(), 0), (Vec::new(), 0)],
+                0,
+            ))
         };
     }
     LAST.with(|last| {
         let mut last = last.borrow_mut();
-        if last.0 == name {
-            return Some(last.1);
+        if let Some((_, i)) = last.0.iter().find(|(n, _)| n.as_slice() == name) {
+            return Some(*i);
         }
         let i = index(name)?;
-        last.0.clear();
-        last.0.extend_from_slice(name);
-        last.1 = i;
+        let slot = last.1;
+        last.1 = (slot + 1) % WAYS;
+        let entry = &mut last.0[slot];
+        entry.0.clear();
+        entry.0.extend_from_slice(name);
+        entry.1 = i;
         Some(i)
     })
 }
