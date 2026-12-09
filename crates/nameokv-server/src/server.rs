@@ -58,12 +58,17 @@ struct Workers {
 
 impl Workers {
     fn start(n: usize) -> Workers {
+        let cpus = allowed_cpus();
         let handles = (0..n)
             .map(|i| {
                 let (tx, rx) = std::sync::mpsc::channel();
+                let cpu = (!cpus.is_empty()).then(|| cpus[i % cpus.len()]);
                 std::thread::Builder::new()
                     .name(format!("nameokv-io-{i}"))
                     .spawn(move || {
+                        if let Some(cpu) = cpu {
+                            pin_to(cpu);
+                        }
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
@@ -102,6 +107,43 @@ impl Workers {
         });
     }
 }
+
+/// The CPUs this process may run on (its affinity mask, which `taskset`
+/// sets), in order; empty where that can't be read.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    // SAFETY: `set` is a plain bitmask the call fills in.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&c| libc::CPU_ISSET(c, &set))
+            .collect()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allowed_cpus() -> Vec<usize> {
+    Vec::new()
+}
+
+/// Keeps the calling thread on `cpu`, so two connection threads never
+/// share a core while another sits idle (nothing would move their
+/// connections). Best effort.
+#[cfg(target_os = "linux")]
+fn pin_to(cpu: usize) {
+    // SAFETY: as in `allowed_cpus`; 0 is the calling thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_to(_cpu: usize) {}
 
 async fn accept_loop(listener: TcpListener, db: Db, workers: Arc<Workers>) {
     loop {
