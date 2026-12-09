@@ -527,6 +527,11 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   +12.6% (1:1 200 conns 7.91M -> 8.91M), 1 KB `-P 16` +2 to +5%;
   types +2.2% (LPUSH+RPOP `-P 16` +11.4%, HSET+HGET +8.9%, SADD +5.2%);
   unpipelined unchanged (±2%). `perf c2c` not run: the A/B settles it.
+- Tried and reverted (`aa419ce`): a per-thread pool of reply buffers
+  for GET/MGET/HGET/HMGET/HGETALL/LINDEX so the value copy needs no
+  allocation. Quick runs against `d9496b0`: GET/SET -1.6%, types -1.1%,
+  nothing faster: mimalloc's fast path is as cheap as the pool. Only
+  writing straight into the output buffer (no copy at all) could win.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
