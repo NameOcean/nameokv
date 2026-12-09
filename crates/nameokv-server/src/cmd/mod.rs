@@ -62,10 +62,14 @@ type Args = [Vec<u8>];
 const ANY: usize = usize::MAX;
 
 pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
-    let mut args = match into_args(frame) {
-        Ok(args) => args,
-        Err(reply) => return Outcome::Reply(reply),
-    };
+    match into_args(frame) {
+        Ok(args) => execute_command(args, db, client),
+        Err(reply) => Outcome::Reply(reply),
+    }
+}
+
+/// Runs one command line given as its arguments (name first).
+pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
     if args.is_empty() {
         return Outcome::Silent;
     }
@@ -143,14 +147,11 @@ fn note_client_state(client: &Client, slot: Option<usize>, now_ms: u64) {
 
 /// Whether a `CLIENT PAUSE` in `mode` holds back the command line `frame`
 /// from `client` (writes, and what may cause writes, in `WRITE` mode).
-pub fn held_by_pause(mode: crate::clients::PauseMode, frame: &Frame, client: &Client) -> bool {
+pub fn held_by_pause(mode: crate::clients::PauseMode, args: &[Vec<u8>], client: &Client) -> bool {
     if mode == crate::clients::PauseMode::All {
         return true;
     }
-    let Frame::Array(items) = frame else {
-        return false;
-    };
-    let Some(Frame::Bulk(name)) = items.first() else {
+    let Some(name) = args.first() else {
         return false;
     };
     let name = name.to_ascii_uppercase();
@@ -203,12 +204,10 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
     if client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice()) {
         return Outcome::Reply(multi::queue(client, &name, std::mem::take(args)));
     }
-    *args = normalize_relative_expiry(std::mem::take(args));
     // Normalizing may rename the command (SETEX becomes SET).
-    let name = if args[0].eq_ignore_ascii_case(&name) {
-        name
-    } else {
-        args[0].to_ascii_uppercase()
+    let name = match normalize_relative_expiry(args, &name) {
+        Some(renamed) => renamed.to_vec(),
+        None => name,
     };
     let a = &args[..];
 
@@ -890,22 +889,24 @@ fn aof_entry(name: &[u8], args: &Args, reply: &Frame) -> Option<Vec<Vec<u8>>> {
 /// `PEXPIREAT`. The effect is identical, and the logged command replays to
 /// the same deadline no matter when the log is loaded. Arguments that would
 /// make the command fail are left alone so it still fails the same way.
-fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let Some(name) = args.first().map(|n| n.to_ascii_uppercase()) else {
-        return args;
-    };
-    let now_ms = crate::clock::unix_now().as_millis() as i64;
+///
+/// `name` is `args[0]` in upper case. Returns the new name when the command
+/// was renamed (`SETEX` becomes `SET`). Runs for every command, so it
+/// reads the clock only when it converts something.
+fn normalize_relative_expiry(args: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<&'static [u8]> {
     let absolute = |raw: &[u8], unit: i64| -> Option<Vec<u8>> {
         let n = parse_i64(raw)?;
+        let now_ms = crate::clock::unix_now().as_millis() as i64;
         let at = n.checked_mul(unit)?.checked_add(now_ms)?;
         Some(at.to_string().into_bytes())
     };
-    match name.as_slice() {
+    match name {
         b"EXPIRE" | b"PEXPIRE" if args.len() == 3 => {
             let unit = if name == b"EXPIRE" { 1000 } else { 1 };
             if let Some(at) = absolute(&args[2], unit) {
                 args[0] = b"PEXPIREAT".to_vec();
                 args[2] = at;
+                return Some(b"PEXPIREAT");
             }
         }
         // SETEX/PSETEX key n value  ->  SET key value PXAT abs
@@ -915,15 +916,18 @@ fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
                 if let Some(at) = absolute(&args[2], unit) {
                     let value = args.pop().expect("four args");
                     let key = args.swap_remove(1);
-                    args = vec![b"SET".to_vec(), key, value, b"PXAT".to_vec(), at];
+                    *args = vec![b"SET".to_vec(), key, value, b"PXAT".to_vec(), at];
+                    return Some(b"SET");
                 }
             }
         }
         b"GETEX" if args.len() == 4 => {
-            let unit = match args[2].to_ascii_uppercase().as_slice() {
-                b"EX" => 1000,
-                b"PX" => 1,
-                _ => return args,
+            let unit = if args[2].eq_ignore_ascii_case(b"EX") {
+                1000
+            } else if args[2].eq_ignore_ascii_case(b"PX") {
+                1
+            } else {
+                return None;
             };
             if parse_i64(&args[3]).is_some_and(|n| n > 0) {
                 if let Some(at) = absolute(&args[3], unit) {
@@ -935,14 +939,13 @@ fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         b"SET" => {
             let mut i = 3;
             while i + 1 < args.len() {
-                let opt = args[i].to_ascii_uppercase();
-                let unit = match opt.as_slice() {
-                    b"EX" => 1000,
-                    b"PX" => 1,
-                    _ => {
-                        i += 1;
-                        continue;
-                    }
+                let unit = if args[i].eq_ignore_ascii_case(b"EX") {
+                    1000
+                } else if args[i].eq_ignore_ascii_case(b"PX") {
+                    1
+                } else {
+                    i += 1;
+                    continue;
                 };
                 // Non-positive values are an error for SET; keep them so.
                 if parse_i64(&args[i + 1]).is_some_and(|n| n > 0) {
@@ -956,7 +959,7 @@ fn normalize_relative_expiry(mut args: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         }
         _ => {}
     }
-    args
+    None
 }
 
 /// Commands that may change the keyspace; each successful call counts
@@ -977,7 +980,7 @@ const WRITE_COMMANDS: &[&[u8]] = &[
     b"ZREMRANGEBYLEX", b"ZRANGESTORE", b"ZUNIONSTORE", b"ZINTERSTORE", b"ZDIFFSTORE",
 ];
 
-fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
+pub(crate) fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
     let bad = || Frame::error("ERR Protocol error: expected an array of bulk strings");
     let Frame::Array(items) = frame else {
         return Err(bad());

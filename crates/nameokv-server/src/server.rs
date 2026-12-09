@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use nameokv_protocol::{Frame, parse};
+use nameokv_protocol::{Frame, Request, parse_command};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -456,16 +456,28 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
     let mut consumed = 0;
     let mut after = After::Continue;
     while consumed < input.len() {
-        match parse(&input[consumed..]) {
-            Ok(Some((frame, used))) => {
+        match parse_command(&input[consumed..]) {
+            Ok(Some((request, used))) => {
+                let args = match request {
+                    Request::Args(args) => Ok(args),
+                    Request::Other(frame) => cmd::into_args(frame),
+                };
                 if let Some(mode) = db.hub().clients.paused() {
-                    if cmd::held_by_pause(mode, &frame, client) {
+                    let none: &[Vec<u8>] = &[];
+                    if cmd::held_by_pause(mode, args.as_deref().unwrap_or(none), client) {
                         after = After::Paused;
                         break;
                     }
                 }
                 consumed += used;
-                let outcome = cmd::execute(frame, db, client);
+                let args = match args {
+                    Ok(args) => args,
+                    Err(reply) => {
+                        reply.encode(output, client.resp3());
+                        continue;
+                    }
+                };
+                let outcome = cmd::execute_command(args, db, client);
                 // CLIENT KILL of this very client: reply, then close.
                 if client.info.is_killed() {
                     if let Outcome::Reply(reply) | Outcome::Close(reply) = outcome {

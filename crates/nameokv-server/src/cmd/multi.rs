@@ -91,9 +91,11 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     }
     let replies = queued
         .into_iter()
-        .map(|args| {
-            let args = normalize_relative_expiry(args);
-            let name = args[0].to_ascii_uppercase();
+        .map(|mut args| {
+            let mut name = args[0].to_ascii_uppercase();
+            if let Some(renamed) = normalize_relative_expiry(&mut args, &name) {
+                name = renamed.to_vec();
+            }
             if name == b"UNWATCH" {
                 Frame::ok() // the watches already ended with this EXEC
             } else {

@@ -501,11 +501,10 @@ fn call_args(
         return fail("OOM command not allowed when used memory > 'maxmemory'.");
     }
     if info.normalize {
-        *argv = normalize_relative_expiry(std::mem::take(argv));
         // SETEX becomes SET, EXPIRE becomes PEXPIREAT.
-        if !argv[0].eq_ignore_ascii_case(name) {
+        if let Some(renamed) = normalize_relative_expiry(argv, name) {
             name.clear();
-            name.extend(argv[0].iter().map(u8::to_ascii_uppercase));
+            name.extend_from_slice(renamed);
             index = introspect::command_index(name).expect("a known command");
             info = cmd_info(index);
         }

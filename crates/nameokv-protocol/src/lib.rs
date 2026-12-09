@@ -88,6 +88,87 @@ pub fn parse(buf: &[u8]) -> ParseResult {
     }
 }
 
+/// A command read by [`parse_command`].
+#[derive(Debug, PartialEq)]
+pub enum Request {
+    /// An array of bulk strings (what clients send): the arguments.
+    Args(Vec<Vec<u8>>),
+    /// Anything else (inline commands, other frame types), as [`parse`]
+    /// returns it.
+    Other(Frame),
+}
+
+/// Parses one command from the start of `buf`, like [`parse`], but reads
+/// the usual array of bulk strings straight into its arguments, without
+/// building a [`Frame`] per argument first. Everything else, including
+/// every malformed input, goes through [`parse`], so the results and
+/// errors are the same.
+pub fn parse_command(buf: &[u8]) -> Result<Option<(Request, usize)>, ProtocolError> {
+    if buf.first() == Some(&b'*') {
+        if let Some(found) = parse_bulk_array(buf) {
+            return Ok(found.map(|(args, used)| (Request::Args(args), used)));
+        }
+    }
+    Ok(parse(buf)?.map(|(frame, used)| (Request::Other(frame), used)))
+}
+
+/// The fast path of [`parse_command`]: `Some(None)` if more bytes are
+/// needed, `None` if the input isn't a well-formed array of bulk strings
+/// within the limits (the caller then parses it the general way).
+fn parse_bulk_array(buf: &[u8]) -> Option<Option<(Vec<Vec<u8>>, usize)>> {
+    let Some(line_end) = find_crlf(buf, 1) else {
+        return Some(None);
+    };
+    let count = parse_len(&buf[1..line_end])?;
+    if count > MAX_ARRAY_LEN as usize {
+        return None;
+    }
+    let mut args = Vec::with_capacity(count.min(1024));
+    let mut pos = line_end + 2;
+    for _ in 0..count {
+        match buf.get(pos) {
+            None => return Some(None),
+            Some(b'$') => {}
+            Some(_) => return None,
+        }
+        let Some(line_end) = find_crlf(buf, pos + 1) else {
+            return Some(None);
+        };
+        let len = parse_len(&buf[pos + 1..line_end])?;
+        if len > MAX_BULK_LEN as usize {
+            return None;
+        }
+        let start = line_end + 2;
+        let end = start + len;
+        if buf.len() < end + 2 {
+            return Some(None);
+        }
+        if &buf[end..end + 2] != b"\r\n" {
+            return None;
+        }
+        args.push(buf[start..end].to_vec());
+        pos = end + 2;
+    }
+    Some(Some((args, pos)))
+}
+
+/// A non-negative length in plain decimal digits (`None` for anything
+/// else, including signs and overflow).
+#[inline]
+fn parse_len(digits: &[u8]) -> Option<usize> {
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut n = 0usize;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (d - b'0') as usize;
+    }
+    Some(n)
+}
+
 fn parse_at(buf: &[u8], pos: usize, depth: usize) -> ParseResult {
     if depth > 32 {
         return Err(ProtocolError::TooLarge);
@@ -175,10 +256,16 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
     if from >= buf.len() {
         return None;
     }
-    buf[from..]
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .map(|i| from + i)
+    let mut at = from;
+    while let Some(i) = buf[at..].iter().position(|&b| b == b'\r') {
+        let cr = at + i;
+        match buf.get(cr + 1) {
+            Some(b'\n') => return Some(cr),
+            Some(_) => at = cr + 1,
+            None => return None,
+        }
+    }
+    None
 }
 
 fn parse_int(bytes: &[u8]) -> Result<i64, ProtocolError> {
@@ -454,5 +541,79 @@ mod tests {
             Frame::Push(vec![Frame::BigNumber("9".into())]),
         ]);
         assert_eq!(f.clone().into_resp2().to_bytes(), f.to_bytes());
+    }
+
+    /// What `parse` gives, in `parse_command`'s terms: arrays of bulk
+    /// strings become arguments.
+    fn via_parse(buf: &[u8]) -> Result<Option<(Request, usize)>, ProtocolError> {
+        normalized(parse(buf)?.map(|(frame, used)| (Request::Other(frame), used)))
+    }
+
+    /// `Other` arrays of bulk strings as `Args` (the server treats both
+    /// the same).
+    fn normalized(
+        found: Option<(Request, usize)>,
+    ) -> Result<Option<(Request, usize)>, ProtocolError> {
+        Ok(found.map(|(req, used)| {
+            let Request::Other(frame) = req else {
+                return (req, used);
+            };
+            let req = match frame {
+                Frame::Array(items) if items.iter().all(|i| matches!(i, Frame::Bulk(_))) => {
+                    Request::Args(
+                        items
+                            .into_iter()
+                            .map(|i| match i {
+                                Frame::Bulk(b) => b,
+                                _ => unreachable!(),
+                            })
+                            .collect(),
+                    )
+                }
+                other => Request::Other(other),
+            };
+            (req, used)
+        }))
+    }
+
+    #[test]
+    fn parse_command_agrees_with_parse() {
+        let cases: &[&[u8]] = &[
+            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nv\r\nlu\r\n",
+            b"*2\r\n$3\r\nGET\r\n$0\r\n\r\n*1\r\n$4\r\nPING\r\n",
+            b"*0\r\n",
+            b"*-1\r\n",
+            b"*2\r\n$3\r\nGET\r\n$-1\r\n",
+            b"*2\r\n$3\r\nGET\r\n:5\r\n",
+            b"*2\r\n$3\r\nGET\r\n+ab\r\n",
+            b"*1\r\n$3\r\nGETx\r\n",
+            b"*1\r\n$+3\r\nGET\r\n",
+            b"*1\r\n$-3\r\nGET\r\n",
+            b"*+1\r\n$3\r\nGET\r\n",
+            b"*1\r\n$003\r\nGET\r\n",
+            b"*1\r\n$x\r\nGET\r\n",
+            b"*1\r\n$99999999999999999999\r\nGET\r\n",
+            b"*99999999999\r\n",
+            b"*1\r\n$536870913\r\n",
+            b"*1\r\n*1\r\n$1\r\na\r\n",
+            b"*1\r\n$2\r\na\rb\r\n",
+            b"*1\r\n$3\r\na\r\n\r\n",
+            b"*1\r\r\n",
+            b"PING\r\n",
+            b"SET a b\n",
+            b"$3\r\nabc\r\n",
+            b"",
+        ];
+        for case in cases {
+            for cut in 0..=case.len() {
+                let buf = &case[..cut];
+                assert_eq!(
+                    parse_command(buf).and_then(normalized),
+                    via_parse(buf),
+                    "input {:?}",
+                    String::from_utf8_lossy(buf)
+                );
+            }
+        }
     }
 }

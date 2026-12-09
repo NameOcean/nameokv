@@ -723,11 +723,23 @@ fn zset_range_removal() {
 #[test]
 fn aof_forms_are_deterministic() {
     let args = |v: &[&str]| v.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
-    let n = normalize_relative_expiry(args(&["SETEX", "k", "10", "v"]));
+    let normalize = |mut a: Vec<Vec<u8>>| {
+        let name = a[0].to_ascii_uppercase();
+        let renamed = normalize_relative_expiry(&mut a, &name);
+        assert_eq!(renamed.is_some(), !a[0].eq_ignore_ascii_case(&name));
+        a
+    };
+    let n = normalize(args(&["SETEX", "k", "10", "v"]));
     assert_eq!(&n[..4], &args(&["SET", "k", "v", "PXAT"])[..]);
-    let n = normalize_relative_expiry(args(&["GETEX", "k", "px", "10"]));
+    let n = normalize(args(&["GETEX", "k", "px", "10"]));
     assert_eq!(n[2], b"PXAT");
-    let n = normalize_relative_expiry(args(&["SETEX", "k", "0", "v"]));
+    let n = normalize(args(&["set", "k", "v", "ex", "5"]));
+    assert_eq!(n[3], b"PXAT");
+    let n = normalize(args(&["pexpire", "k", "5"]));
+    assert_eq!(n[0], b"PEXPIREAT");
+    let n = normalize(args(&["GET", "k"]));
+    assert_eq!(n, args(&["GET", "k"]));
+    let n = normalize(args(&["SETEX", "k", "0", "v"]));
     assert_eq!(
         n,
         args(&["SETEX", "k", "0", "v"]),
@@ -2008,17 +2020,23 @@ fn needs_exclusive(db: &Db, body: &str) -> Option<bool> {
 fn scripts_reaching_past_their_keys_move_to_the_exclusive_path() {
     let db = Db::new();
     let (lo, hi) = keys_in_order();
+    // The hash is seeded per process: the declared key must not share
+    // `other`'s stripe, or reading `other` wouldn't reach past it.
+    let a = (0..1000)
+        .map(|i| format!("a{i}"))
+        .find(|k| crate::db::stripe_of(k.as_bytes()) != crate::db::stripe_of(b"other"))
+        .unwrap();
     run(&db, &["SET", "other", "o"]);
-    run(&db, &["SET", "a", "x"]);
+    run(&db, &["SET", &a, "x"]);
     // Declared keys only: stays shared.
     let plain = "return redis.call('INCR', KEYS[1])";
     assert_eq!(run(&db, &["EVAL", plain, "1", "n"]), Frame::Integer(1));
     assert_eq!(needs_exclusive(&db, plain), Some(false));
     // Reads an undeclared key before writing: reruns exclusively.
     let reads = "return redis.call('GET', KEYS[1]) .. redis.call('GET', 'other')";
-    assert_eq!(run(&db, &["EVAL", reads, "1", "a"]), bulk("xo"));
+    assert_eq!(run(&db, &["EVAL", reads, "1", &a]), bulk("xo"));
     assert_eq!(needs_exclusive(&db, reads), Some(true));
-    assert_eq!(run(&db, &["EVAL", reads, "1", "a"]), bulk("xo"));
+    assert_eq!(run(&db, &["EVAL", reads, "1", &a]), bulk("xo"));
     // Writes, then an undeclared key above every held stripe: taken in order.
     let writes = "redis.call('INCR', KEYS[1]) redis.call('INCR', ARGV[1]) \
                   return redis.call('GET', KEYS[1]) .. redis.call('GET', ARGV[1])";
