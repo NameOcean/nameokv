@@ -56,6 +56,7 @@ docker run --rm --privileged --pid=host -v "$ROOT:$ROOT" -v "$OUT:/out" kvbench-
     | grep -v '^$' > /out/report-callers.txt
   perf report -i /out/perf.data --stdio --no-children --sort dso,symbol --percent-limit 0.4 -g none 2>/dev/null \
     | grep -v '^$' > /out/report-dso.txt
+  perf annotate -i /out/perf.data --stdio --percent-limit 3 2>/dev/null > /out/report-annotate.txt
   rm /out/perf.data; chown -R $(id -u):$(id -g) /out"
 echo "server CPU: $(( (t1 - t0) * 100 / $(getconf CLK_TCK) / SECS ))% of one core"
 grep -E '^Totals' "$OUT/memtier.log" || tail -3 "$OUT/memtier.log"
