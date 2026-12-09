@@ -72,11 +72,12 @@ current `main` and a first release we use ourselves, in order.
   yuix.org and topselfhosted.com stay on redis/valkey: their RQ queues
   need streams (RQ 1.12+ keeps job results in `rq:results:<id>` streams;
   rq 2.1.0 and 1.16.0 fail on `XREVRANGE`). pixcarry doesn't use Redis.
-- [ ] Move the RQ projects (ipaddress.world, yuix.org, topselfhosted.com):
-  streams landed 2026-12-09 and RQ 1.16 / 2.1 / 3.0 pass (`compat/run.sh
-  rq`). Their queues hold data, so it is a migration, not a cache swap:
-  drain or copy the RDB from redis 6.x (NameoKV reads it; it can't go back
-  to 6.x, since it writes RDB v11).
+- [x] The RQ projects (2026-12-09, release build of `dc22805`):
+  ipaddress.world, yuix.org and topselfhosted.com, cache and queues, data
+  copied from their redis 6.0/6.2 RDB by `redis_local.py`'s queue mode
+  (keys without a TTL compared per database; rolls back on a mismatch).
+  A probe job through every live queue finished. KB:
+  `runbooks/nameokv-in-projects.md`. Six projects on NameoKV now.
 - [x] **A deploy path that follows our rule** (2026-12-09: `fab dist` here,
   then `fab setup-redis` in the project with `engine="nameokv"` in the shared
   `redis_local.py`; `engine="redis"` is the way back) (edit locally, commit, push,
