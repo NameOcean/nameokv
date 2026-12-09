@@ -92,7 +92,7 @@ pub(super) fn hsetex(s: &mut dyn Keys, a: &Args) -> Frame {
 
 pub(super) fn hget(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_hash_mut)).and_then(|h| h.get(&a[2])) {
-        Some(v) => Frame::Bulk(v.to_vec()),
+        Some(v) => crate::reply::bulk(v),
         None => Frame::Null,
     }
 }
@@ -103,7 +103,7 @@ pub(super) fn hmget(s: &mut dyn Keys, a: &Args) -> Frame {
         a[2..]
             .iter()
             .map(|f| match h.as_ref().and_then(|h| h.get(f)) {
-                Some(v) => Frame::Bulk(v.to_vec()),
+                Some(v) => crate::reply::bulk(v),
                 None => Frame::Null,
             })
             .collect(),
@@ -153,7 +153,7 @@ pub(super) fn hgetall(s: &mut dyn Keys, a: &Args, fields: bool, values: bool) ->
             out.push(Frame::Bulk(f.to_vec()));
         }
         if values {
-            out.push(Frame::Bulk(v.to_vec()));
+            out.push(crate::reply::bulk(v));
         }
     }
     wrap(out)
@@ -207,7 +207,7 @@ fn field_values(h: Option<&mut Dict>, fields: &Args) -> Frame {
         fields
             .iter()
             .map(|f| match h.as_ref().and_then(|h| h.get(f)) {
-                Some(v) => Frame::Bulk(v.to_vec()),
+                Some(v) => crate::reply::bulk(v),
                 None => Frame::Null,
             })
             .collect(),

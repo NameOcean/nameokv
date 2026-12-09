@@ -11,7 +11,7 @@ use crate::db::{Entry, Keys, Value};
 
 pub(super) fn get(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
-        Some(v) => Frame::Bulk(v.clone()),
+        Some(v) => crate::reply::bulk(v),
         None => Frame::Null,
     }
 }
@@ -22,7 +22,7 @@ pub(super) fn mget(s: &mut dyn Keys, a: &Args) -> Frame {
         a[1..]
             .iter()
             .map(|k| match s.get(k).and_then(|e| e.value.as_str_mut()) {
-                Some(v) => Frame::Bulk(v.clone()),
+                Some(v) => crate::reply::bulk(v),
                 None => Frame::Null,
             })
             .collect(),

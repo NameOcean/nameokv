@@ -83,7 +83,7 @@ pub(super) fn lindex(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Null;
     };
     match resolve(index, list.len()) {
-        Some(i) => Frame::Bulk(list[i].clone()),
+        Some(i) => crate::reply::bulk(&list[i]),
         None => Frame::Null,
     }
 }

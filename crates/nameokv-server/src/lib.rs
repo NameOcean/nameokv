@@ -18,6 +18,7 @@ pub mod members;
 pub mod persist;
 pub mod pubsub;
 pub mod rdb;
+pub mod reply;
 pub mod scan;
 pub mod script;
 pub mod server;
