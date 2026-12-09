@@ -409,6 +409,128 @@ Tasks A and B touch different files (A: `cmd/script.rs`, `script/`,
 `cmd/memory.rs`, `rdb/`, `conffile.rs`, `db.rs::Value`), so they can run
 side by side in separate branches; only hizir has to be shared in turns.
 
+### Task C: more speed elsewhere (found 2026-12-09)
+
+Where the time goes now, from the hizir profile of GET/SET 1:10 with
+`-P 16` after the stripe fix (`/opt/kvbench/profiles/nameokv-dev-2026-12-09-000449`,
+build `1f9f1b3`; the `2d49110` tweaks already removed part of the
+`execute_args` cost): kernel send path ~21% (`sendto` per reply batch),
+kernel receive ~13%, `execute_args` self 23%, an unresolved `0x9fd` 10%
+(called from `execute`, `lock_stripes` and `normalize_relative_expiry`:
+almost certainly the vDSO `clock_gettime`), `memcmp` 4.6%, malloc/free
+~5%, `Table::find` 4.3%, parsing ~5%, `lock_stripes` 5.5% with children.
+Pipelined we use 6-6.7 of 8 cores at 7.4M ops/s; unpipelined 6 cores at
+0.94M (Valkey io8 uses ~7.7 for 1.04M), so unpipelined is about latency
+and wake-ups, not CPU per command.
+
+**Measure first** (hizir, taking turns with tasks A and B): a profile of
+the unpipelined case, `fab bench-profile --variant nameokv-dev --args
+"--ratio=1:10 --pipeline=1 -t 8 -c 25"`, and `perf report --sort dso` to
+confirm what `0x9fd` is. Each item below: implement, `fab bench-build`,
+compare `nameokv-dev` with the previous build on `getset` and `types`
+(`--quick`), keep it only if it wins, commit + push.
+
+Ordered by expected gain for the effort:
+
+1. **Shared cache lines written on every command** (pipelined scaling,
+   small change). Every command does an atomic read-modify-write on the
+   same word: the keyspace `RwLock`'s reader count (`Db::shared`, one
+   per command in `run_shared`), and every write bumps `Persistence::dirty`
+   (`persist.rs::record_write`). At 7M ops/s on 8 cores those lines bounce
+   between cores constantly. Fixes: hold the shared guard across a read
+   batch in `server.rs::run_commands` (drop it before any command that
+   needs the keyspace exclusively, and every ~128 commands so a waiting
+   writer gets in; the std `RwLock` keeps new readers out while a writer
+   waits), or a per-thread sharded reader lock (per-shard counters padded
+   to 128 B; the writer raises a flag and waits for every shard to drain).
+   `dirty`: per-thread padded counters summed when read (autosave reads it
+   once a second). Check with `perf c2c` before and after.
+2. **Per-command allocations, copies and clock reads** (both modes,
+   medium change; the bulk of `execute_args`, `memcmp`, malloc and `0x9fd`):
+   - `normalize_relative_expiry` (`cmd/mod.rs`) calls `clock::unix_now()`
+     (a `clock_gettime`) and uppercases the name for **every** command; it
+     only matters for EXPIRE/PEXPIRE/SETEX/PSETEX/SET EX|PX/GETEX/... Gate
+     it with a `command_flags` bit and read the clock only when converting.
+   - Command names are uppercased into a new `Vec` in `execute` (and again
+     after normalization); arguments are built as `Frame::Array` and then
+     copied into `Vec<Vec<u8>>` (`into_args`): 1 + n allocations per
+     command. Parse straight into argument ranges over the connection's
+     input buffer (or a reused per-connection `Vec<Vec<u8>>` whose buffers
+     are recycled), copy only what a command stores (SET's value). Look up
+     the command once with `introspect::command_index` (case-insensitive,
+     no allocation) and dispatch on that index (a table of function
+     pointers or a `match` on the index) instead of the byte-string
+     `match` in `dispatch` and `run_locked` (the memcmp chains).
+   - Replies are built as `Frame`s and then encoded: GET clones the value
+     (`string::get`: `Frame::Bulk(v.clone())`) only to copy it again into
+     the output buffer. Let hot commands (GET, MGET, HGET, LRANGE, ...)
+     write RESP straight into the output buffer (a reply writer passed to
+     command code, or a `Frame` variant that borrows). Matters most for
+     1 KB values.
+   - The key is hashed twice: `stripe_of` and then the table lookup in
+     `Part`. Compute once and pass it down (`Part::get_hashed` etc.).
+   - `lock_stripes` allocates a `Vec` of guards for multi-key commands:
+     use a fixed array or `SmallVec`.
+   Expect 15-25% less CPU per command; helps pipelined throughput
+   directly and unpipelined latency a little.
+3. **Connection loop and runtime** (unpipelined and many connections;
+   medium to large). `server.rs::serve_client` builds a 4-branch
+   `tokio::select!` (socket read, inbox, kill `Notify`, idle sleep) and
+   reads `live.timeout()` on every loop turn. Steps, measuring each:
+   (a) poll only the socket in the hot path and check inbox/kill through a
+   cheap flag that the sender sets and wakes the task with; (b) check
+   `TCP_NODELAY` and buffer sizes (`READ_CHUNK`); (c) thread-per-core:
+   one `current_thread` runtime per core, each with its own
+   `SO_REUSEPORT` listener, pinned, so connections never move between
+   threads and there is no work-stealing (what Dragonfly does). The
+   striped keyspace is already shareable from any thread, so this is a
+   runtime change only; blocking ops, pub/sub, CLIENT KILL and the
+   background jobs must keep working across runtimes. (d) Later, maybe:
+   io_uring (monoio / tokio-uring) to batch the read/send syscalls, which
+   are ~35% of CPU. Note: on hizir part of the kernel time is netfilter on
+   loopback (`nft_do_chain`, Docker's rules); it costs every server the
+   same, don't optimize for it.
+4. **MULTI/EXEC on the parallel path** (pipelined MULTI: 2.60M vs Valkey
+   io8 3.06M). `EXEC` takes the keyspace exclusively. When every queued
+   command runs on the shared path (`command_flags`), take the union of
+   their stripe masks, lock them all up front (lowest first), check the
+   WATCH versions while holding them (writers bump versions while holding
+   their stripe, so the check is stable), run, release. Coordinate with
+   task A: Lua on the shared path needs the same "lock a set of stripes,
+   fall back to exclusive" machinery; build it once.
+5. **AOF on the parallel path** (2026-12-08, before the stripes:
+   `appendfsync everysec` SET 544k vs Valkey io8 882k, `-P 16` 752k vs
+   2.01M; re-measure with `--workload aof`). `Aof::feed` takes one global
+   mutex per write and encodes into one shared buffer. Per-stripe buffers
+   keep the only order that matters (per key: a key is always in one
+   stripe, and feeding happens under the stripe lock); each buffer carries
+   its own `SELECT`. Exclusive commands (MULTI/EXEC, scripts, FLUSH*)
+   flush all stripe buffers before writing theirs. Rewrite
+   (`BGREWRITEAOF`) and the `always` group commit must keep working.
+6. **More stripes for hot keys.** 64 stripes; with a skewed key pattern
+   two hot keys share a stripe more often (`Mutex::lock_contended` was
+   1.3% even with uniform keys). Measure with memtier's Gaussian pattern
+   (`--key-pattern=G:G`); if it shows contention try 256 or 1024 stripes
+   (the `u64` mask in `lock_stripes`/`stripe_mask` then needs a sorted
+   small list instead).
+7. **Memory per string key** (10M keys, 32 B values: NameoKV 126 B/key,
+   Valkey 81, Dragonfly 86, Redis 106; 2026-12-08). Today one key is a
+   table entry of `Box<[u8]>` key (16 B) + `Entry` (`Value` 32 B,
+   `expires_at` 8 B, `access` 4 B, padded) plus the slot array, plus two
+   heap allocations (key bytes, value `Vec`) each rounded up by mimalloc;
+   keys with a TTL are stored a second time in the expiry index
+   (`Part::expiries`, a `BTreeSet<(Instant, Vec<u8>)>`). Options: key and
+   small value in one allocation; `Value::Str` as a length-prefixed boxed
+   slice or an inline small string (no capacity word); an expiry index
+   that doesn't copy the key (timer wheel keyed by table index or hash,
+   checked against the entry on expiry). Goal: at or below Redis (106),
+   ideally near Valkey. This replaces the "Lower memory per key" item in
+   "After MVP"; task B does the hashes.
+8. **Startup** (2.4 GB RDB, 20M keys: NameoKV 9.4 s, Dragonfly 6.4,
+   Redis 7.3, Valkey 8.7). Decode in one thread and insert per stripe in
+   parallel (the stripes make that natural), presize the tables from the
+   RDB's `RESIZEDB` sizes, avoid per-key `Vec` growth.
+
 ## Next: comparative benchmark (planned 2026-12-08, first look done)
 
 Status 2026-12-09: set up on hizir (`bench/compare/`, `fabfile.py`: `fab
@@ -558,15 +680,11 @@ reference server, `docs/commands.md` regenerated.
   partial resync, `REPLCONF ACK`, a real `WAIT`, read-only replicas, `ROLE`,
   `INFO replication`. Both directions with the reference server: NameoKV
   as a replica of Redis/Valkey is a zero-downtime migration path.
-- **Thread-per-core sharded keyspace**: today one keyspace lock (held per
-  pipelined batch). Shard keys by hash over N shards, one thread each;
-  multi-key commands, `MULTI`/`EXEC`, Lua and blocking ops need cross-shard
-  coordination (look at Dragonfly's VLL transactions). Decide with the
-  comparative benchmark's data: only worth it if the pipelined numbers
-  show the lock as the limit.
-- **Lower memory per key** (90-107 bytes vs 62 for tiny strings): store
-  small keys and values inline in one allocation, compact TTL and LRU
-  fields, small-encoding for tiny hashes/sets/zsets (listpack-like).
+- **Thread-per-core sharded keyspace**: partly done 2026-12-09 as a
+  striped keyspace with a shared/exclusive lock (see "Next: performance");
+  thread-per-core runtimes are item 3 of task C there.
+- **Lower memory per key**: moved to "Next: performance" (task B for
+  hashes, task C item 7 for strings).
 - **Missing single commands**: `SORT`/`SORT_RO`, `LCS`, `MSETEX`,
   `DELEX`, `DIGEST`, `GEO*` (on sorted sets with geohash scores, so
   mostly arithmetic), `FUNCTION`/`FCALL`/`FCALL_RO` (and RDB function
