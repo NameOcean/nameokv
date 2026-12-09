@@ -133,6 +133,7 @@ fn value_type(value: &Value) -> u8 {
         },
         Value::Hash(h) if h.is_packed() => TYPE_HASH_LISTPACK,
         Value::Hash(_) => TYPE_HASH,
+        Value::ZSet(z) if z.is_packed() => TYPE_ZSET_LISTPACK,
         Value::ZSet(_) => TYPE_ZSET_2,
     }
 }
@@ -166,6 +167,14 @@ fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
                 w.string(value)?;
             }
         }
+        Value::ZSet(z) if z.is_packed() => {
+            let items: Vec<(&[u8], Vec<u8>)> = z
+                .iter()
+                .map(|(m, score)| (m, listpack_score(score)))
+                .collect();
+            let flat = items.iter().flat_map(|(m, s)| [*m, s.as_slice()]);
+            w.string(&packed::encode_listpack(flat))?;
+        }
         Value::ZSet(z) => {
             w.len(z.len() as u64)?;
             for (member, score) in z.iter() {
@@ -175,6 +184,22 @@ fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A score as text in a listpack, as the reference server writes it
+/// (whole numbers as integers; strtod reads back the rest exactly).
+fn listpack_score(score: f64) -> Vec<u8> {
+    if score.is_infinite() {
+        return if score > 0.0 {
+            b"inf".to_vec()
+        } else {
+            b"-inf".to_vec()
+        };
+    }
+    if score.fract() == 0.0 && score.abs() < (1u64 << 53) as f64 {
+        return (score as i64).to_string().into_bytes();
+    }
+    format!("{score:e}").into_bytes()
 }
 
 /// A `DUMP` payload: the value's RDB type and encoding, then the RDB

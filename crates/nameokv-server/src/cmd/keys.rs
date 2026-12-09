@@ -181,11 +181,6 @@ pub(super) fn swapdb(ks: &mut Keyspace, a: &Args) -> Frame {
 /// The encoding the reference server would report for `value` with its
 /// default size limits (`*-max-listpack-*`, `set-max-intset-entries`).
 fn encoding(value: &Value) -> &'static str {
-    // Defaults of Redis 8: hash-max-listpack-entries 512, set- and
-    // zset-max-listpack-entries 128, *-max-listpack-value 64.
-    fn small<'a>(len: usize, max: usize, mut items: impl Iterator<Item = &'a [u8]>) -> bool {
-        len <= max && items.all(|v| v.len() <= 64)
-    }
     match value {
         Value::Str(v) => {
             if v.len() <= 20
@@ -209,13 +204,7 @@ fn encoding(value: &Value) -> &'static str {
         }
         Value::Set(set) => set.encoding(),
         Value::Hash(h) => h.encoding(),
-        Value::ZSet(z) => {
-            if small(z.len(), 128, z.iter().map(|(m, _)| m)) {
-                "listpack"
-            } else {
-                "skiplist"
-            }
-        }
+        Value::ZSet(z) => z.encoding(),
     }
 }
 

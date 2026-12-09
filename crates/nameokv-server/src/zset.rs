@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::dict::{get_varint, put_varint, varint_len};
 use crate::table::Table;
 
 /// A score range end: value plus whether it is exclusive (`(1.5`).
@@ -223,28 +224,29 @@ impl Kids {
     }
 }
 
-/// A sorted set: a B+tree ordered by (score, member) whose inner nodes
-/// record subtree sizes, so ranks and positions are O(log n) lookups, plus
-/// a hash index from member to score.
+/// A big sorted set: a B+tree ordered by (score, member) whose inner
+/// nodes record subtree sizes, so ranks and positions are O(log n)
+/// lookups, plus a hash index from member to score.
 #[derive(Debug, Clone)]
-pub struct ZSet {
+struct Tree {
     root: Kids,
     index: Table<(Arc<[u8]>, f64)>,
 }
 
-impl Default for ZSet {
+impl Default for Tree {
     fn default() -> Self {
-        ZSet {
+        Tree {
             root: Kids::Leaf(Vec::new()),
             index: Table::default(),
         }
     }
 }
 
-impl ZSet {
-    /// How many leading entries satisfy `go`, which must hold for a prefix
-    /// of the set.
-    fn seek(&self, go: impl Fn(&Entry) -> bool) -> usize {
+impl Tree {
+    /// How many leading entries satisfy `go` (on score and member), which
+    /// must hold for a prefix of the set.
+    fn seek(&self, go: impl Fn(f64, &[u8]) -> bool) -> usize {
+        let go = |e: &Entry| go(e.score, &e.member);
         let mut rank = 0;
         let mut node = &self.root;
         loop {
@@ -317,17 +319,8 @@ impl ZSet {
         self.index.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
     pub fn score(&self, member: &[u8]) -> Option<f64> {
         self.index.get(member).map(|(_, s)| *s)
-    }
-
-    /// Inserts or updates a member. Returns true if it was new.
-    pub fn insert(&mut self, member: Vec<u8>, score: f64) -> bool {
-        self.upsert(&member, score)
     }
 
     /// Inserts or updates a member; returns true if it was new.
@@ -376,69 +369,24 @@ impl ZSet {
         (m, *s)
     }
 
-    /// A random member, given a random number.
-    pub fn random(&self, r: u64) -> Option<(&[u8], f64)> {
-        self.index.random(r).map(|(m, s)| (&m[..], *s))
-    }
-
     /// 0-based position in ascending order.
     pub fn rank(&self, member: &[u8]) -> Option<usize> {
         let score = self.score(member)?;
-        Some(self.seek(|e| less(e, score, member)))
-    }
-
-    /// All members in ascending order.
-    pub fn iter(&self) -> Iter<'_> {
-        self.range(0..self.len())
+        Some(self.seek(|s, m| s < score || (s == score && m < member)))
     }
 
     /// Members at positions `r` (0-based, ascending), clamped to the set.
     pub fn range(&self, r: Range<usize>) -> Iter<'_> {
         let end = r.end.min(self.len());
         Iter {
-            set: self,
             front: r.start.min(end),
             back: end,
-            front_leaf: &[],
-            back_leaf: &[],
+            src: Src::Tree {
+                set: self,
+                front_leaf: &[],
+                back_leaf: &[],
+            },
         }
-    }
-
-    /// Positions of the members with `min <= score <= max` (honoring
-    /// exclusivity).
-    pub fn score_span(&self, min: Bound, max: Bound) -> Range<usize> {
-        let start = self.seek(|e| !min.admits_from_below(e.score));
-        let end = self.seek(|e| max.admits_from_above(e.score));
-        start..end.max(start)
-    }
-
-    /// Positions of the members between `min` and `max` by name. Meant for
-    /// sets whose members all share one score (as upstream, the result is
-    /// unspecified otherwise).
-    pub fn lex_span(&self, min: &LexBound, max: &LexBound) -> Range<usize> {
-        let start = self.seek(|e| !min.admits_from_below(&e.member));
-        let end = self.seek(|e| max.admits_from_above(&e.member));
-        start..end.max(start)
-    }
-
-    /// Members with `min <= score <= max`, ascending.
-    pub fn range_by_score(&self, min: Bound, max: Bound) -> Iter<'_> {
-        self.range(self.score_span(min, max))
-    }
-
-    /// Same as [`range_by_score`](Self::range_by_score) but descending.
-    pub fn rev_range_by_score(&self, min: Bound, max: Bound) -> std::iter::Rev<Iter<'_>> {
-        self.range_by_score(min, max).rev()
-    }
-
-    /// Members between `min` and `max` by name, ascending.
-    pub fn range_by_lex(&self, min: &LexBound, max: &LexBound) -> Iter<'_> {
-        self.range(self.lex_span(min, max))
-    }
-
-    /// Same as [`range_by_lex`](Self::range_by_lex) but descending.
-    pub fn rev_range_by_lex(&self, min: &LexBound, max: &LexBound) -> std::iter::Rev<Iter<'_>> {
-        self.range_by_lex(min, max).rev()
     }
 
     /// Removes the members at positions `r`; returns how many.
@@ -468,33 +416,417 @@ impl ZSet {
             Some(e)
         })
     }
+}
+
+/// A small sorted set packed into one buffer, as the reference server's
+/// listpack: `<count: u32 LE>` then entries sorted by (score, member),
+/// each `<score><varint len> member`. A score is a zigzag varint shifted
+/// left one bit when it is a whole number below 2^53 (most scores: ranks,
+/// timestamps, counters), else a 1 byte then the f64. Empty is an empty
+/// buffer.
+#[derive(Debug, Clone, Default)]
+struct Packed(Box<[u8]>);
+
+/// Where a packed entry is: its index, byte range and score.
+struct Spot {
+    index: usize,
+    start: usize,
+    end: usize,
+    score: f64,
+}
+
+const HEADER: usize = 4;
+
+/// Largest whole score stored as an integer (exactly representable).
+const INT_SCORE: f64 = (1u64 << 53) as f64;
+
+fn put_score(out: &mut Vec<u8>, score: f64) {
+    if score.fract() == 0.0 && score.abs() < INT_SCORE {
+        let n = score as i64;
+        let zigzag = ((n << 1) ^ (n >> 63)) as u64;
+        put_varint(out, (zigzag << 1) as usize);
+    } else {
+        out.push(1);
+        out.extend_from_slice(&score.to_le_bytes());
+    }
+}
+
+fn score_len(score: f64) -> usize {
+    if score.fract() == 0.0 && score.abs() < INT_SCORE {
+        let n = score as i64;
+        varint_len(((((n << 1) ^ (n >> 63)) as u64) << 1) as usize)
+    } else {
+        9
+    }
+}
+
+fn get_score(buf: &[u8], pos: &mut usize) -> f64 {
+    if buf[*pos] == 1 {
+        let v = f64::from_le_bytes(buf[*pos + 1..*pos + 9].try_into().expect("8 bytes"));
+        *pos += 9;
+        return v;
+    }
+    let zigzag = (get_varint(buf, pos) >> 1) as u64;
+    ((zigzag >> 1) as i64 ^ -((zigzag & 1) as i64)) as f64
+}
+
+impl Packed {
+    fn len(&self) -> usize {
+        match self.0.first_chunk::<HEADER>() {
+            Some(h) => u32::from_le_bytes(*h) as usize,
+            None => 0,
+        }
+    }
+
+    /// `(start, end, score, member)` of each entry, in order.
+    fn entries(&self) -> impl Iterator<Item = (usize, usize, f64, &[u8])> + '_ {
+        let buf = &self.0;
+        let mut pos = HEADER.min(buf.len());
+        std::iter::from_fn(move || {
+            if pos >= buf.len() {
+                return None;
+            }
+            let start = pos;
+            let score = get_score(buf, &mut pos);
+            let len = get_varint(buf, &mut pos);
+            let m = &buf[pos..pos + len];
+            pos += len;
+            Some((start, pos, score, m))
+        })
+    }
+
+    fn all(&self) -> Vec<(&[u8], f64)> {
+        self.entries().map(|(_, _, s, m)| (m, s)).collect()
+    }
+
+    fn find(&self, member: &[u8]) -> Option<Spot> {
+        self.entries()
+            .enumerate()
+            .find(|(_, (_, _, _, m))| *m == member)
+            .map(|(index, (start, end, score, _))| Spot {
+                index,
+                start,
+                end,
+                score,
+            })
+    }
+
+    fn seek(&self, go: impl Fn(f64, &[u8]) -> bool) -> usize {
+        self.entries().take_while(|&(_, _, s, m)| go(s, m)).count()
+    }
+
+    /// Byte offset of entry `i` (`len` gives the end).
+    fn offset(&self, i: usize) -> usize {
+        self.entries()
+            .nth(i)
+            .map_or(self.0.len().max(HEADER), |(start, ..)| start)
+    }
+
+    fn set_count(buf: &mut [u8], n: usize) {
+        buf[..HEADER].copy_from_slice(&(n as u32).to_le_bytes());
+    }
+
+    /// Replaces bytes `start..end` with `with`, the count changing to `n`.
+    fn splice(&mut self, start: usize, end: usize, with: &[u8], n: usize) {
+        if n == 0 {
+            self.0 = Box::default();
+            return;
+        }
+        let old = std::mem::take(&mut self.0);
+        let mut out = Vec::with_capacity(old.len().max(HEADER) - (end - start) + with.len());
+        if old.is_empty() {
+            out.extend_from_slice(&[0; HEADER]);
+        } else {
+            out.extend_from_slice(&old[..start]);
+        }
+        out.extend_from_slice(with);
+        out.extend_from_slice(old.get(end..).unwrap_or(&[]));
+        Packed::set_count(&mut out, n);
+        self.0 = out.into_boxed_slice();
+    }
+
+    /// Adds a member that isn't there, in order.
+    fn insert(&mut self, member: &[u8], score: f64) {
+        let at = self
+            .entries()
+            .find(|&(_, _, s, m)| !(s < score || (s == score && m < member)))
+            .map_or(self.0.len().max(HEADER), |(start, ..)| start);
+        let mut entry =
+            Vec::with_capacity(score_len(score) + varint_len(member.len()) + member.len());
+        put_score(&mut entry, score);
+        put_varint(&mut entry, member.len());
+        entry.extend_from_slice(member);
+        let n = self.len() + 1;
+        self.splice(at, at, &entry, n);
+    }
+
+    fn to_tree(&self) -> Tree {
+        let mut t = Tree::default();
+        for (_, _, score, m) in self.entries() {
+            t.upsert(m, score);
+        }
+        t
+    }
+}
+
+/// A sorted set: members with `f64` scores, ordered by (score, member).
+/// Small ones are packed; one that passes `zset-max-listpack-entries`
+/// (128) or gets a member longer than `zset-max-listpack-value` (64)
+/// becomes a tree and never goes back. 16 bytes, so `Value` holds it
+/// without another box.
+#[derive(Debug, Clone)]
+pub struct ZSet(Repr);
+
+#[derive(Debug, Clone)]
+enum Repr {
+    Packed(Packed),
+    Tree(Box<Tree>),
+}
+
+impl Default for ZSet {
+    fn default() -> Self {
+        ZSet(Repr::Packed(Packed::default()))
+    }
+}
+
+impl ZSet {
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Repr::Packed(p) => p.len(),
+            Repr::Tree(t) => t.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_packed(&self) -> bool {
+        matches!(self.0, Repr::Packed(_))
+    }
+
+    /// The name `OBJECT ENCODING` reports.
+    pub fn encoding(&self) -> &'static str {
+        match self.0 {
+            Repr::Packed(_) => "listpack",
+            Repr::Tree(_) => "skiplist",
+        }
+    }
+
+    /// Bytes of the packed buffer; `None` for a tree.
+    pub fn packed_bytes(&self) -> Option<usize> {
+        match &self.0 {
+            Repr::Packed(p) => Some(p.0.len()),
+            Repr::Tree(_) => None,
+        }
+    }
+
+    pub fn score(&self, member: &[u8]) -> Option<f64> {
+        match &self.0 {
+            Repr::Packed(p) => p.find(member).map(|s| s.score),
+            Repr::Tree(t) => t.score(member),
+        }
+    }
+
+    /// Inserts or updates a member. Returns true if it was new.
+    pub fn insert(&mut self, member: Vec<u8>, score: f64) -> bool {
+        self.upsert(&member, score)
+    }
+
+    /// Inserts or updates a member; returns true if it was new.
+    pub fn upsert(&mut self, member: &[u8], score: f64) -> bool {
+        debug_assert!(!score.is_nan());
+        // Treat -0 and 0 as the same score.
+        let score = if score == 0.0 { 0.0 } else { score };
+        if let Repr::Packed(p) = &mut self.0 {
+            match p.find(member) {
+                Some(spot) => {
+                    if spot.score != score {
+                        let n = p.len() - 1;
+                        p.splice(spot.start, spot.end, &[], n);
+                        p.insert(member, score);
+                    }
+                    return false;
+                }
+                None => {
+                    let lim = crate::limits::get();
+                    if p.len() < lim.zset_entries && member.len() <= lim.zset_value {
+                        p.insert(member, score);
+                        return true;
+                    }
+                    self.0 = Repr::Tree(Box::new(p.to_tree()));
+                }
+            }
+        }
+        match &mut self.0 {
+            Repr::Tree(t) => t.upsert(member, score),
+            Repr::Packed(_) => unreachable!(),
+        }
+    }
+
+    pub fn remove(&mut self, member: &[u8]) -> bool {
+        match &mut self.0 {
+            Repr::Packed(p) => match p.find(member) {
+                Some(spot) => {
+                    let n = p.len() - 1;
+                    p.splice(spot.start, spot.end, &[], n);
+                    true
+                }
+                None => false,
+            },
+            Repr::Tree(t) => t.remove(member),
+        }
+    }
+
+    /// One ZSCAN call; see [`Table::scan`]. A packed set comes back whole.
+    pub fn scan(&self, cursor: u64, count: usize) -> (Vec<(&[u8], f64)>, u64) {
+        match &self.0 {
+            Repr::Packed(p) => (p.all(), 0),
+            Repr::Tree(t) => t.scan(cursor, count),
+        }
+    }
+
+    /// Member `i` of `0..len` in storage order (not necessarily score
+    /// order), for random picks.
+    pub fn at(&self, i: usize) -> (&[u8], f64) {
+        match &self.0 {
+            Repr::Packed(p) => p.all()[i],
+            Repr::Tree(t) => t.at(i),
+        }
+    }
+
+    /// A random member, given a random number.
+    pub fn random(&self, r: u64) -> Option<(&[u8], f64)> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(self.at((r % self.len() as u64) as usize))
+    }
+
+    /// 0-based position in ascending order.
+    pub fn rank(&self, member: &[u8]) -> Option<usize> {
+        match &self.0 {
+            Repr::Packed(p) => p.find(member).map(|s| s.index),
+            Repr::Tree(t) => t.rank(member),
+        }
+    }
+
+    /// All members in ascending order.
+    pub fn iter(&self) -> Iter<'_> {
+        self.range(0..self.len())
+    }
+
+    /// Members at positions `r` (0-based, ascending), clamped to the set.
+    pub fn range(&self, r: Range<usize>) -> Iter<'_> {
+        match &self.0 {
+            Repr::Packed(p) => {
+                let all = p.all();
+                let end = r.end.min(all.len());
+                Iter {
+                    front: r.start.min(end),
+                    back: end,
+                    src: Src::Packed(all),
+                }
+            }
+            Repr::Tree(t) => t.range(r),
+        }
+    }
+
+    fn seek(&self, go: impl Fn(f64, &[u8]) -> bool) -> usize {
+        match &self.0 {
+            Repr::Packed(p) => p.seek(go),
+            Repr::Tree(t) => t.seek(go),
+        }
+    }
+
+    /// Positions of the members with `min <= score <= max` (honoring
+    /// exclusivity).
+    pub fn score_span(&self, min: Bound, max: Bound) -> Range<usize> {
+        let start = self.seek(|s, _| !min.admits_from_below(s));
+        let end = self.seek(|s, _| max.admits_from_above(s));
+        start..end.max(start)
+    }
+
+    /// Positions of the members between `min` and `max` by name. Meant for
+    /// sets whose members all share one score (as upstream, the result is
+    /// unspecified otherwise).
+    pub fn lex_span(&self, min: &LexBound, max: &LexBound) -> Range<usize> {
+        let start = self.seek(|_, m| !min.admits_from_below(m));
+        let end = self.seek(|_, m| max.admits_from_above(m));
+        start..end.max(start)
+    }
+
+    /// Members with `min <= score <= max`, ascending.
+    pub fn range_by_score(&self, min: Bound, max: Bound) -> Iter<'_> {
+        self.range(self.score_span(min, max))
+    }
+
+    /// Same as [`range_by_score`](Self::range_by_score) but descending.
+    pub fn rev_range_by_score(&self, min: Bound, max: Bound) -> std::iter::Rev<Iter<'_>> {
+        self.range_by_score(min, max).rev()
+    }
+
+    /// Members between `min` and `max` by name, ascending.
+    pub fn range_by_lex(&self, min: &LexBound, max: &LexBound) -> Iter<'_> {
+        self.range(self.lex_span(min, max))
+    }
+
+    /// Same as [`range_by_lex`](Self::range_by_lex) but descending.
+    pub fn rev_range_by_lex(&self, min: &LexBound, max: &LexBound) -> std::iter::Rev<Iter<'_>> {
+        self.range_by_lex(min, max).rev()
+    }
+
+    /// Removes the members at positions `r`; returns how many.
+    pub fn remove_range(&mut self, r: Range<usize>) -> usize {
+        match &mut self.0 {
+            Repr::Packed(p) => {
+                let n = p.len();
+                let end = r.end.min(n);
+                let start = r.start.min(end);
+                if start == end {
+                    return 0;
+                }
+                let (from, to) = (p.offset(start), p.offset(end));
+                p.splice(from, to, &[], n - (end - start));
+                end - start
+            }
+            Repr::Tree(t) => t.remove_range(r),
+        }
+    }
 
     pub fn pop_min(&mut self) -> Option<(Vec<u8>, f64)> {
-        let first = self.range_entries(0..1).next()?.member.clone();
-        self.pop(&first)
+        let (m, s) = self.range(0..1).next().map(|(m, s)| (m.to_vec(), s))?;
+        self.remove(&m);
+        Some((m, s))
     }
 
     pub fn pop_max(&mut self) -> Option<(Vec<u8>, f64)> {
         let last = self.len().checked_sub(1)?;
-        let m = self.range_entries(last..last + 1).next()?.member.clone();
-        self.pop(&m)
-    }
-
-    fn pop(&mut self, member: &[u8]) -> Option<(Vec<u8>, f64)> {
-        let score = self.score(member)?;
-        self.remove(member);
-        Some((member.to_vec(), score))
+        let (m, s) = self
+            .range(last..last + 1)
+            .next()
+            .map(|(m, s)| (m.to_vec(), s))?;
+        self.remove(&m);
+        Some((m, s))
     }
 }
 
-/// Members of a position range, in ascending order (or reversed). Walks a
-/// leaf at a time, finding each leaf in O(log n).
+/// Members of a position range, in ascending order (or reversed). In a
+/// tree it walks a leaf at a time, finding each leaf in O(log n).
 pub struct Iter<'a> {
-    set: &'a ZSet,
     front: usize,
     back: usize,
-    front_leaf: &'a [Entry],
-    back_leaf: &'a [Entry],
+    src: Src<'a>,
+}
+
+enum Src<'a> {
+    Tree {
+        set: &'a Tree,
+        front_leaf: &'a [Entry],
+        back_leaf: &'a [Entry],
+    },
+    /// A packed set's entries, decoded once.
+    Packed(Vec<(&'a [u8], f64)>),
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -504,14 +836,21 @@ impl<'a> Iterator for Iter<'a> {
         if self.front >= self.back {
             return None;
         }
-        if self.front_leaf.is_empty() {
-            let (leaf, off) = self.set.leaf_at(self.front);
-            self.front_leaf = &leaf[off..];
-        }
         self.front += 1;
-        let (e, rest) = self.front_leaf.split_first()?;
-        self.front_leaf = rest;
-        Some((&e.member, e.score))
+        match &mut self.src {
+            Src::Packed(all) => Some(all[self.front - 1]),
+            Src::Tree {
+                set, front_leaf, ..
+            } => {
+                if front_leaf.is_empty() {
+                    let (leaf, off) = set.leaf_at(self.front - 1);
+                    *front_leaf = &leaf[off..];
+                }
+                let (e, rest) = front_leaf.split_first()?;
+                *front_leaf = rest;
+                Some((&e.member, e.score))
+            }
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -525,14 +864,19 @@ impl DoubleEndedIterator for Iter<'_> {
         if self.front >= self.back {
             return None;
         }
-        if self.back_leaf.is_empty() {
-            let (leaf, off) = self.set.leaf_at(self.back - 1);
-            self.back_leaf = &leaf[..=off];
-        }
         self.back -= 1;
-        let (e, rest) = self.back_leaf.split_last()?;
-        self.back_leaf = rest;
-        Some((&e.member, e.score))
+        match &mut self.src {
+            Src::Packed(all) => Some(all[self.back]),
+            Src::Tree { set, back_leaf, .. } => {
+                if back_leaf.is_empty() {
+                    let (leaf, off) = set.leaf_at(self.back);
+                    *back_leaf = &leaf[..=off];
+                }
+                let (e, rest) = back_leaf.split_last()?;
+                *back_leaf = rest;
+                Some((&e.member, e.score))
+            }
+        }
     }
 }
 
@@ -568,6 +912,93 @@ mod tests {
     #[test]
     fn matches_a_sorted_model() {
         model_check(500, 50, 20_000, 97);
+    }
+
+    /// The same, packed all the way (a limit above the member count).
+    #[test]
+    fn matches_a_sorted_model_packed() {
+        crate::limits::set(crate::limits::Limits {
+            zset_entries: 1000,
+            ..Default::default()
+        });
+        model_check(500, 50, 20_000, 7);
+        let mut z = ZSet::default();
+        z.insert(b"a".to_vec(), 1.0);
+        assert!(z.is_packed());
+    }
+
+    #[test]
+    fn packed_scores_round_trip() {
+        let scores = [
+            0.0,
+            1.0,
+            -1.0,
+            63.0,
+            64.0,
+            -64.0,
+            -65.0,
+            1.5,
+            -2.5,
+            0.1,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            9007199254740991.0,
+            -9007199254740991.0,
+            9007199254740992.0,
+            -9007199254740992.0,
+            1700000000123.0,
+        ];
+        for s in scores {
+            let mut buf = Vec::new();
+            put_score(&mut buf, s);
+            assert_eq!(buf.len(), score_len(s), "{s}");
+            let mut pos = 0;
+            assert_eq!(get_score(&buf, &mut pos), s);
+            assert_eq!(pos, buf.len());
+        }
+        let mut z = ZSet::default();
+        for (i, s) in scores.iter().enumerate() {
+            z.insert(format!("m{i}").into_bytes(), *s);
+        }
+        let got: Vec<f64> = z.iter().map(|(_, s)| s).collect();
+        let mut want = scores.to_vec();
+        want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn converts_at_the_limits() {
+        crate::limits::set(crate::limits::Limits {
+            zset_entries: 3,
+            zset_value: 4,
+            ..Default::default()
+        });
+        let mut z = ZSet::default();
+        for (m, s) in [("c", 3.0), ("a", 1.0), ("b", 2.0)] {
+            z.insert(m.as_bytes().to_vec(), s);
+        }
+        assert_eq!(z.encoding(), "listpack");
+        z.insert(b"b".to_vec(), 9.0);
+        assert_eq!(members(z.iter()), ["a", "c", "b"]);
+        assert_eq!(z.remove_range(0..2), 2);
+        assert_eq!(members(z.iter()), ["b"]);
+        z.insert(b"abcd".to_vec(), 0.0);
+        assert_eq!(z.encoding(), "listpack");
+        z.insert(b"abcde".to_vec(), 0.0);
+        assert_eq!(z.encoding(), "skiplist", "member past the length limit");
+        assert_eq!(members(z.iter()), ["abcd", "abcde", "b"]);
+        z.remove(b"abcde");
+        assert_eq!(z.encoding(), "skiplist", "never converts back");
+        let mut z = ZSet::default();
+        for i in 0..4 {
+            z.insert(vec![b'a' + i], i as f64);
+        }
+        assert_eq!(z.encoding(), "skiplist", "past the entries limit");
+        assert_eq!(z.pop_max(), Some((b"d".to_vec(), 3.0)));
+        assert_eq!(z.pop_min(), Some((b"a".to_vec(), 0.0)));
     }
 
     /// Big enough for a root, a level of inner nodes and leaves.

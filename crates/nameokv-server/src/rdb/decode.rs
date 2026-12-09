@@ -139,7 +139,7 @@ impl<'a> Reader<'a> {
                     }
                     z.insert(member, score);
                 }
-                Value::ZSet(Box::new(z))
+                Value::ZSet(z)
             }
             TYPE_HASH => {
                 let n = self.count()?;
@@ -179,7 +179,7 @@ impl<'a> Reader<'a> {
                 for (member, score) in pairs(self.packed(decode)?)? {
                     z.insert(member, parse_score(&score)?);
                 }
-                Value::ZSet(Box::new(z))
+                Value::ZSet(z)
             }
             TYPE_LIST_QUICKLIST | TYPE_LIST_QUICKLIST_2 => {
                 let nodes = self.count()?;

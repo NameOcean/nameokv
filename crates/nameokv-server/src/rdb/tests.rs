@@ -48,7 +48,7 @@ fn sample_store() -> Store {
     z.insert(b("lo"), f64::NEG_INFINITY);
     z.insert(b("mid"), 1.5);
     z.insert(b("hi"), f64::INFINITY);
-    s.set(b("zset"), Entry::new(Value::ZSet(Box::new(z))));
+    s.set(b("zset"), Entry::new(Value::ZSet(z)));
     s
 }
 

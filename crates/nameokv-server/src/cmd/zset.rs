@@ -10,7 +10,7 @@ use crate::db::{Entry, Keys, Value};
 use crate::zset::{Bound, LexBound, ZSet};
 
 fn new_zset() -> Value {
-    Value::ZSet(Box::default())
+    Value::ZSet(ZSet::default())
 }
 
 /// A score: a RESP3 double, a bulk string in RESP2.
@@ -368,7 +368,7 @@ fn store_zset(
     if len == 0 {
         s.remove(dst);
     } else {
-        s.set(dst.to_vec(), Entry::new(Value::ZSet(Box::new(z))));
+        s.set(dst.to_vec(), Entry::new(Value::ZSet(z)));
     }
     Frame::Integer(len as i64)
 }

@@ -68,6 +68,7 @@ pub fn usage(key: &[u8], entry: &Entry, samples: usize) -> usize {
         Value::Hash(h) => {
             h.table_bytes() + sampled(h.len(), &mut h.iter().map(|(k, v)| k.len() + v.len()))
         }
+        Value::ZSet(z) if z.is_packed() => z.packed_bytes().unwrap_or(0),
         Value::ZSet(z) => {
             // A tree entry, an index entry (both pointing at one shared
             // copy of the member) and the shared copy's header.

@@ -2652,6 +2652,75 @@ fn set_commands_in_every_encoding() {
     sorted_set_algebra();
 }
 
+/// The sorted-set tests again with every sorted set a tree.
+#[test]
+fn sorted_set_commands_on_trees() {
+    crate::limits::set(crate::limits::none());
+    let db = Db::new();
+    run(&db, &["ZADD", "z", "1", "a"]);
+    assert_eq!(run(&db, &["OBJECT", "ENCODING", "z"]), bulk("skiplist"));
+    sorted_sets();
+    sorted_set_algebra();
+    sorted_set_lex_ranges_and_store();
+    zset_range_removal();
+    random_members_and_fields();
+    scan_family();
+}
+
+#[test]
+fn zset_dump_restore_keeps_the_encoding() {
+    let db = Db::new();
+    run(
+        &db,
+        &[
+            "ZADD",
+            "small",
+            "1",
+            "a",
+            "-2.5",
+            "b",
+            "inf",
+            "c",
+            "-inf",
+            "d",
+            "0.1",
+            "e",
+            "1e300",
+            "f",
+            "9007199254740993",
+            "g",
+            "3",
+            "h",
+        ],
+    );
+    for i in 0..200 {
+        run(&db, &["ZADD", "big", &format!("{i}.25"), &format!("m{i}")]);
+    }
+    for (key, encoding, rdb_type) in [("small", "listpack", 17u8), ("big", "skiplist", 5)] {
+        let Frame::Bulk(payload) = run(&db, &["DUMP", key]) else {
+            panic!("no payload");
+        };
+        assert_eq!(payload[0], rdb_type, "{key}");
+        let copy = format!("{key}-copy");
+        let (mut client, _inbox) = Client::new(db.hub().clone());
+        let restore = Frame::Array(vec![
+            bulk("RESTORE"),
+            bulk(&copy),
+            bulk("0"),
+            Frame::Bulk(payload),
+        ]);
+        let Outcome::Reply(reply) = execute(restore, &db, &mut client) else {
+            panic!("no reply");
+        };
+        assert_eq!(reply, Frame::ok());
+        assert_eq!(
+            run(&db, &["ZRANGE", &copy, "0", "-1", "WITHSCORES"]),
+            run(&db, &["ZRANGE", key, "0", "-1", "WITHSCORES"])
+        );
+        assert_eq!(run(&db, &["OBJECT", "ENCODING", &copy]), bulk(encoding));
+    }
+}
+
 #[test]
 fn set_encodings() {
     let db = Db::new();

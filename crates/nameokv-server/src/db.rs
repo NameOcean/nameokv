@@ -25,7 +25,7 @@ pub enum Value {
     Hash(Dict),
     List(Box<VecDeque<Bytes>>),
     Set(Members),
-    ZSet(Box<ZSet>),
+    ZSet(ZSet),
 }
 
 impl Value {
