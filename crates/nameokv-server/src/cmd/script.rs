@@ -364,7 +364,7 @@ impl SharedRun<'_> {
             self.script.set_needs_exclusive();
             return None;
         };
-        if mask & !self.view.mask() != 0 {
+        if !mask.minus(&self.view.mask()).is_empty() {
             // A key the script didn't declare. Before any write, starting
             // over exclusively costs nothing; after one, the key's stripe
             // can be taken if that can't deadlock, else the writes are
@@ -797,9 +797,7 @@ fn eval_holding(
     if let Err(e) = prepare(&mut st, keys, &a[3 + numkeys..]) {
         return Some(e);
     }
-    let mask = keys
-        .iter()
-        .fold(0u64, |m, k| m | 1 << crate::db::stripe_of(k));
+    let mask = crate::db::StripeMask::of_keys(keys.iter().map(Vec::as_slice));
     let view = store.lock_stripes(mask);
     let target = Target::Shared(SharedRun {
         view,

@@ -254,17 +254,17 @@ fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
 /// The stripes (see [`crate::db::Store::lock_stripes`]) holding the keys
 /// of a call, or `None` if the call isn't a known command with the right
 /// number of arguments (it then takes the slow path, which reports that).
-pub(super) fn stripe_mask(index: usize, a: &Args) -> Option<u64> {
+pub(super) fn stripe_mask(index: usize, a: &Args) -> Option<crate::db::StripeMask> {
     let m = &META[index];
     // Container commands (OBJECT, ...) keep their key positions per
     // subcommand; they are rare, so they take the slow path.
     if !m.subs.is_empty() || !arity_ok(m, a.len()) {
         return None;
     }
-    let mut mask = 0u64;
+    let mut mask = crate::db::StripeMask::EMPTY;
     let mut ok = true;
     for_each_key(m, a, |i| match a.get(i) {
-        Some(k) => mask |= 1 << crate::db::stripe_of(k),
+        Some(k) => mask.insert(crate::db::stripe_of(k)),
         None => ok = false,
     });
     ok.then_some(mask)

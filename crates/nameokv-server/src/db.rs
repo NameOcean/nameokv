@@ -434,6 +434,93 @@ impl Part {
 /// table still sees evenly spread hashes.
 pub const STRIPES: usize = 64;
 
+/// A set of stripes (bit `i` = stripe `i`): the ones a command locks.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct StripeMask([u64; STRIPES / 64]);
+
+impl StripeMask {
+    pub const EMPTY: StripeMask = StripeMask([0; STRIPES / 64]);
+
+    /// Just stripe `i`.
+    pub fn of(i: usize) -> StripeMask {
+        let mut m = StripeMask::EMPTY;
+        m.insert(i);
+        m
+    }
+
+    /// The stripes of `keys`.
+    pub fn of_keys<'k>(keys: impl IntoIterator<Item = &'k [u8]>) -> StripeMask {
+        let mut m = StripeMask::EMPTY;
+        for k in keys {
+            m.insert(stripe_of(k));
+        }
+        m
+    }
+
+    #[inline]
+    pub fn insert(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    #[inline]
+    pub fn contains(&self, i: usize) -> bool {
+        self.0[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// The stripes in `self` but not in `other`.
+    pub fn minus(&self, other: &StripeMask) -> StripeMask {
+        let mut m = *self;
+        m.0.iter_mut().zip(other.0).for_each(|(a, b)| *a &= !b);
+        m
+    }
+
+    /// The stripes below `top`.
+    pub fn below(&self, top: usize) -> StripeMask {
+        let mut m = *self;
+        for (w, word) in m.0.iter_mut().enumerate() {
+            let start = w * 64;
+            if top <= start {
+                *word = 0;
+            } else if top < start + 64 {
+                *word &= (1u64 << (top - start)) - 1;
+            }
+        }
+        m
+    }
+
+    /// One past the highest stripe (0 if empty).
+    pub fn top(&self) -> usize {
+        self.0
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, w)| **w != 0)
+            .map_or(0, |(i, w)| i * 64 + 64 - w.leading_zeros() as usize)
+    }
+
+    /// The stripes, lowest first.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &word)| {
+            let mut bits = word;
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    w * 64 + i
+                })
+            })
+        })
+    }
+}
+
 /// The stripe `key` lives in.
 #[inline]
 pub fn stripe_of(key: &[u8]) -> usize {
@@ -516,21 +603,19 @@ impl Store {
         self.stripes.iter_mut().map(|s| s.part.get_mut())
     }
 
-    /// Locks the stripes in `mask` (bit `i` = stripe `i`), lowest first so
-    /// two commands never wait on each other, for a command running with
-    /// the keyspace held shared.
-    pub fn lock_stripes(&self, mask: u64) -> StripeView<'_> {
+    /// Locks the stripes in `mask`, lowest first so two commands never
+    /// wait on each other, for a command running with the keyspace held
+    /// shared.
+    pub fn lock_stripes(&self, mask: StripeMask) -> StripeView<'_> {
+        let single = mask.len() == 1;
         let mut guards = Vec::new();
         let mut one = None;
-        let mut bits = mask;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
+        for i in mask.iter() {
             let g = self.stripes[i]
                 .lock
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if mask.count_ones() == 1 {
+            if single {
                 one = Some(g);
             } else {
                 guards.push(g);
@@ -717,14 +802,14 @@ impl Store {
 /// in the locked stripes.
 pub struct StripeView<'a> {
     store: &'a Store,
-    mask: u64,
+    mask: StripeMask,
     _one: Option<MutexGuard<'a, ()>>,
     _many: Vec<MutexGuard<'a, ()>>,
 }
 
 impl<'a> StripeView<'a> {
-    /// The stripes held (bit `i` = stripe `i`).
-    pub fn mask(&self) -> u64 {
+    /// The stripes held.
+    pub fn mask(&self) -> StripeMask {
         self.mask
     }
 
@@ -734,31 +819,22 @@ impl<'a> StripeView<'a> {
     /// since waiting for them could deadlock with a holder that waits for
     /// one of ours. False if one of those was busy (the stripes taken so
     /// far stay held until the view is dropped).
-    pub fn extend(&mut self, mask: u64) -> bool {
-        let new = mask & !self.mask;
-        if new == 0 {
+    pub fn extend(&mut self, mask: StripeMask) -> bool {
+        let new = mask.minus(&self.mask);
+        if new.is_empty() {
             return true;
         }
-        let top = 64 - self.mask.leading_zeros(); // stripes below `top` may be held
-        let below = if top == 0 {
-            0
-        } else {
-            new & (u64::MAX >> (64 - top))
-        };
-        let mut bits = below;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
+        // Stripes below the highest held one may be held by a command
+        // waiting for one of ours.
+        let below = new.below(self.mask.top());
+        for i in below.iter() {
             match self.store.stripes[i].lock.try_lock() {
                 Ok(g) => self.hold(i, g),
                 Err(std::sync::TryLockError::Poisoned(p)) => self.hold(i, p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => return false,
             }
         }
-        let mut bits = new & !below;
-        while bits != 0 {
-            let i = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
+        for i in new.minus(&below).iter() {
             let g = self.store.stripes[i]
                 .lock
                 .lock()
@@ -773,13 +849,13 @@ impl<'a> StripeView<'a> {
             self._many.push(one);
         }
         self._many.push(g);
-        self.mask |= 1 << i;
+        self.mask.insert(i);
     }
 
     fn part_mut(&mut self, key: &[u8]) -> &mut Part {
         let i = stripe_of(key);
         assert!(
-            self.mask & (1 << i) != 0,
+            self.mask.contains(i),
             "command used a key outside the stripes it locked"
         );
         // SAFETY: this view holds stripe `i`'s lock, the keyspace is held
@@ -1429,6 +1505,38 @@ impl Shared<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stripe_masks() {
+        let last = STRIPES - 1;
+        let mut m = StripeMask::EMPTY;
+        assert!(m.is_empty() && m.top() == 0 && m.iter().next().is_none());
+        for i in [last, 0, 63.min(last), 64.min(last), 3] {
+            m.insert(i);
+        }
+        let want: Vec<usize> = {
+            let mut v = vec![0, 3, 63.min(last), 64.min(last), last];
+            v.dedup();
+            v
+        };
+        assert_eq!(m.iter().collect::<Vec<_>>(), want);
+        assert_eq!(m.len(), want.len());
+        assert_eq!(m.top(), STRIPES);
+        assert!(m.contains(3) && !m.contains(4));
+        // `below` cuts inside a word and at word edges.
+        assert_eq!(m.below(4).iter().collect::<Vec<_>>(), [0, 3]);
+        assert_eq!(m.below(0), StripeMask::EMPTY);
+        assert_eq!(m.below(STRIPES), m);
+        assert_eq!(m.below(64).iter().max(), Some(63.min(last)));
+        let low = StripeMask::of(3);
+        assert_eq!(m.minus(&low).iter().next(), Some(0));
+        assert!(!m.minus(&low).contains(3));
+        assert_eq!(low.top(), 4);
+        assert_eq!(
+            StripeMask::of_keys([b"a".as_slice(), b"a"]),
+            StripeMask::of(stripe_of(b"a"))
+        );
+    }
     use std::time::Duration;
 
     fn s(v: &str) -> Value {
@@ -1487,13 +1595,19 @@ mod tests {
             .unwrap();
         {
             let sh = db.shared();
-            let mut va = sh.store(0).unwrap().lock_stripes(1 << stripe_of(&a));
+            let mut va = sh
+                .store(0)
+                .unwrap()
+                .lock_stripes(StripeMask::of(stripe_of(&a)));
             // Another stripe can be locked while this one is held.
             let probe = db.clone();
             let kb = b.clone();
             let other = std::thread::spawn(move || {
                 let sh = probe.shared();
-                let mut vb = sh.store(0).unwrap().lock_stripes(1 << stripe_of(&kb));
+                let mut vb = sh
+                    .store(0)
+                    .unwrap()
+                    .lock_stripes(StripeMask::of(stripe_of(&kb)));
                 vb.set(kb, Entry::new(Value::Str(b"2".to_vec())));
             });
             other.join().unwrap();

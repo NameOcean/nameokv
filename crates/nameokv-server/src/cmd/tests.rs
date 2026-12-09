@@ -2002,11 +2002,11 @@ fn keys_in_order() -> (String, String) {
     use crate::db::stripe_of;
     let lo = (0..1000)
         .map(|i| format!("lo{i}"))
-        .find(|k| stripe_of(k.as_bytes()) < 8)
+        .find(|k| stripe_of(k.as_bytes()) < crate::db::STRIPES / 8)
         .unwrap();
     let hi = (0..1000)
         .map(|i| format!("hi{i}"))
-        .find(|k| stripe_of(k.as_bytes()) > 56)
+        .find(|k| stripe_of(k.as_bytes()) > crate::db::STRIPES * 7 / 8)
         .unwrap();
     (lo, hi)
 }
@@ -2091,7 +2091,7 @@ fn a_script_moving_after_a_write_leaves_nothing_behind() {
     let held = shared
         .store(0)
         .unwrap()
-        .lock_stripes(1 << stripe_of(lo.as_bytes()));
+        .lock_stripes(crate::db::StripeMask::of(stripe_of(lo.as_bytes())));
     let (db2, h) = (db.clone(), hi.clone());
     let script = std::thread::spawn(move || run(&db2, &["EVAL", &body, "1", &h]));
     // It writes `hi`, fails to take `lo`'s stripe, marks itself...
@@ -2103,7 +2103,7 @@ fn a_script_moving_after_a_write_leaves_nothing_behind() {
         let mut view = shared
             .store(0)
             .unwrap()
-            .lock_stripes(1 << stripe_of(hi.as_bytes()));
+            .lock_stripes(crate::db::StripeMask::of(stripe_of(hi.as_bytes())));
         let entry = view.get(hi.as_bytes()).unwrap();
         assert!(matches!(&entry.value, Value::Str(v) if v == b"old"));
     }
@@ -2131,7 +2131,10 @@ fn scripts_on_different_keys_run_at_the_same_time() {
         .find(|k| s(k) != s("a") && s(k) != s(&c))
         .unwrap();
     let shared = db.shared();
-    let held = shared.store(0).unwrap().lock_stripes(1 << s(&c));
+    let held = shared
+        .store(0)
+        .unwrap()
+        .lock_stripes(crate::db::StripeMask::of(s(&c)));
     let (db2, c2) = (db.clone(), c.clone());
     let waiting = std::thread::spawn(move || {
         run(
