@@ -5,7 +5,8 @@ use super::packed::{self, Item};
 use super::*;
 use crate::clock::{instant_from_unix, unix_now};
 use crate::db::{Entry, Keyspace, MAX_DATABASES, Value};
-use crate::table::{Dict, Members};
+use crate::dict::Dict;
+use crate::table::Members;
 use crate::zset::ZSet;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -142,12 +143,12 @@ impl<'a> Reader<'a> {
             }
             TYPE_HASH => {
                 let n = self.count()?;
-                let mut hash = Dict::with_capacity(n.min(1 << 16));
+                let mut pairs = Vec::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
                     let field = self.string()?;
-                    hash.insert(field, self.string()?);
+                    pairs.push((field, self.string()?));
                 }
-                Value::Hash(Box::new(hash))
+                Value::Hash(Dict::from_pairs(pairs))
             }
             TYPE_SET_INTSET => {
                 let blob = self.string()?;
@@ -168,7 +169,7 @@ impl<'a> Reader<'a> {
                 } else {
                     packed::listpack
                 };
-                Value::Hash(Box::new(pairs(self.packed(decode)?)?.into_iter().collect()))
+                Value::Hash(Dict::from_pairs(pairs(self.packed(decode)?)?))
             }
             TYPE_ZSET_ZIPLIST | TYPE_ZSET_LISTPACK => {
                 let decode = if kind == TYPE_ZSET_ZIPLIST {

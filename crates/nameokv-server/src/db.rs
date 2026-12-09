@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use crate::block::Waiter;
 use crate::config::Config;
+use crate::dict::Dict;
 use crate::glob::glob_match;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
 use crate::scan;
-use crate::table::{Dict, Members, Table};
+use crate::table::{Members, Table};
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -20,7 +21,7 @@ pub enum Value {
     Str(Bytes),
     // The bigger collections are boxed so every key's map slot stays small
     // (most keys are strings).
-    Hash(Box<Dict>),
+    Hash(Dict),
     List(Box<VecDeque<Bytes>>),
     Set(Box<Members>),
     ZSet(Box<ZSet>),

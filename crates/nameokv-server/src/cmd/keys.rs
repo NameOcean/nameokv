@@ -216,14 +216,7 @@ fn encoding(value: &Value) -> &'static str {
                 "hashtable"
             }
         }
-        Value::Hash(h) => {
-            let items = h.iter().flat_map(|(f, v)| [f.as_slice(), v.as_slice()]);
-            if small(h.len(), 512, items) {
-                "listpack"
-            } else {
-                "hashtable"
-            }
-        }
+        Value::Hash(h) => h.encoding(),
         Value::ZSet(z) => {
             if small(z.len(), 128, z.iter().map(|(m, _)| m)) {
                 "listpack"

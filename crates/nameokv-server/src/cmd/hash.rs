@@ -5,10 +5,10 @@ use super::{
     syntax_error, wrong_args,
 };
 use crate::db::{Keys, Value};
-use crate::table::Dict;
+use crate::dict::Dict;
 
 fn new_hash() -> Value {
-    Value::Hash(Box::default())
+    Value::Hash(Dict::default())
 }
 
 /// `HSET key field value [field value ...]`; `HMSET` replies OK instead of a count.
@@ -19,7 +19,7 @@ pub(super) fn hset(s: &mut dyn Keys, a: &Args, legacy: bool) -> Frame {
     let h = tri!(lookup_or_create(s, &a[1], Value::as_hash_mut, new_hash));
     let added = a[2..]
         .chunks_exact(2)
-        .filter(|pair| h.insert(pair[0].clone(), pair[1].clone()).is_none())
+        .filter(|pair| h.insert_from(&pair[0], &pair[1]))
         .count();
     if legacy {
         Frame::ok()
@@ -33,7 +33,7 @@ pub(super) fn hsetnx(s: &mut dyn Keys, a: &Args) -> Frame {
     if h.contains_key(&a[2]) {
         return Frame::Integer(0);
     }
-    h.insert(a[2].clone(), a[3].clone());
+    h.insert_from(&a[2], &a[3]);
     Frame::Integer(1)
 }
 
@@ -85,14 +85,14 @@ pub(super) fn hsetex(s: &mut dyn Keys, a: &Args) -> Frame {
     }
     let h = tri!(lookup_or_create(s, &a[1], Value::as_hash_mut, new_hash));
     for p in pairs.chunks_exact(2) {
-        h.insert(p[0].clone(), p[1].clone());
+        h.insert_from(&p[0], &p[1]);
     }
     Frame::Integer(1)
 }
 
 pub(super) fn hget(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_hash_mut)).and_then(|h| h.get(&a[2])) {
-        Some(v) => Frame::Bulk(v.clone()),
+        Some(v) => Frame::Bulk(v.to_vec()),
         None => Frame::Null,
     }
 }
@@ -103,7 +103,7 @@ pub(super) fn hmget(s: &mut dyn Keys, a: &Args) -> Frame {
         a[2..]
             .iter()
             .map(|f| match h.as_ref().and_then(|h| h.get(f)) {
-                Some(v) => Frame::Bulk(v.clone()),
+                Some(v) => Frame::Bulk(v.to_vec()),
                 None => Frame::Null,
             })
             .collect(),
@@ -150,10 +150,10 @@ pub(super) fn hgetall(s: &mut dyn Keys, a: &Args, fields: bool, values: bool) ->
     let mut out = Vec::with_capacity(h.len() * (fields as usize + values as usize));
     for (f, v) in h.iter() {
         if fields {
-            out.push(Frame::Bulk(f.clone()));
+            out.push(Frame::Bulk(f.to_vec()));
         }
         if values {
-            out.push(Frame::Bulk(v.clone()));
+            out.push(Frame::Bulk(v.to_vec()));
         }
     }
     wrap(out)
@@ -174,7 +174,7 @@ pub(super) fn hincrby(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(next) = current.checked_add(delta) else {
         return Frame::error("ERR increment or decrement would overflow");
     };
-    h.insert(a[2].clone(), next.to_string().into_bytes());
+    h.insert_from(&a[2], next.to_string().as_bytes());
     Frame::Integer(next)
 }
 
@@ -198,7 +198,7 @@ pub(super) fn hincrbyfloat(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::error("ERR increment would produce NaN or Infinity");
     }
     let bytes = fmt_f64(next);
-    h.insert(a[2].clone(), bytes.clone());
+    h.insert_from(&a[2], &bytes);
     Frame::Bulk(bytes)
 }
 
@@ -207,7 +207,7 @@ fn field_values(h: Option<&mut Dict>, fields: &Args) -> Frame {
         fields
             .iter()
             .map(|f| match h.as_ref().and_then(|h| h.get(f)) {
-                Some(v) => Frame::Bulk(v.clone()),
+                Some(v) => Frame::Bulk(v.to_vec()),
                 None => Frame::Null,
             })
             .collect(),
@@ -351,14 +351,14 @@ pub(super) fn hrandfield(s: &mut dyn Keys, a: &Args) -> Frame {
         };
     };
     match count {
-        None => Frame::Bulk(h.at(super::random_below(h.len())).0.clone()),
+        None => Frame::Bulk(h.pick(&[super::random_below(h.len())])[0].0.to_vec()),
         Some((count, with_values)) => {
+            let picks = super::zset::random_picks(h.len(), count);
             let mut out = Vec::new();
-            for i in super::zset::random_picks(h.len(), count) {
-                let (field, value) = h.at(i);
-                out.push(Frame::Bulk(field.clone()));
+            for (field, value) in h.pick(&picks) {
+                out.push(Frame::Bulk(field.to_vec()));
                 if with_values {
-                    out.push(Frame::Bulk(value.clone()));
+                    out.push(Frame::Bulk(value.to_vec()));
                 }
             }
             if with_values {

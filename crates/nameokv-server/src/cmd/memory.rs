@@ -65,12 +65,9 @@ pub fn usage(key: &[u8], entry: &Entry, samples: usize) -> usize {
         Value::Set(set) => {
             set.table_bytes() + sampled(set.len(), &mut set.iter().map(Vec::capacity))
         }
+        Value::Hash(h) if h.is_packed() => h.table_bytes(),
         Value::Hash(h) => {
-            h.table_bytes()
-                + sampled(
-                    h.len(),
-                    &mut h.iter().map(|(k, v)| k.capacity() + v.capacity()),
-                )
+            h.table_bytes() + sampled(h.len(), &mut h.iter().map(|(k, v)| k.len() + v.len()))
         }
         Value::ZSet(z) => {
             // A tree entry, an index entry (both pointing at one shared

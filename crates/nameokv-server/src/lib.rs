@@ -9,6 +9,7 @@ pub mod cmd;
 pub mod conffile;
 pub mod config;
 pub mod db;
+pub mod dict;
 pub mod evict;
 pub mod glob;
 pub mod hll;

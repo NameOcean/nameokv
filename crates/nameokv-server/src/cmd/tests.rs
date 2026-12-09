@@ -2617,6 +2617,121 @@ fn hgetdel_and_hgetex() {
     );
 }
 
+/// The hash tests again with every hash a table instead of packed.
+#[test]
+fn hash_commands_on_tables() {
+    crate::dict::set_limits(crate::dict::Limits {
+        entries: 0,
+        value: 0,
+    });
+    let db = Db::new();
+    run(&db, &["HSET", "h", "f", "v"]);
+    assert_eq!(run(&db, &["OBJECT", "ENCODING", "h"]), bulk("hashtable"));
+    hashes();
+    hsetex_without_field_ttls();
+    random_members_and_fields();
+    hgetdel_and_hgetex();
+    scan_family();
+}
+
+#[test]
+fn hash_encoding_follows_the_limits() {
+    let db = Db::new();
+    let enc = |k: &str| run(&db, &["OBJECT", "ENCODING", k]);
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "hash-max-*-entries"]),
+        bulks(&[
+            "hash-max-listpack-entries",
+            "512",
+            "hash-max-ziplist-entries",
+            "512"
+        ])
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "CONFIG",
+                "SET",
+                "hash-max-listpack-entries",
+                "2",
+                "hash-max-ziplist-value",
+                "8"
+            ]
+        ),
+        Frame::ok()
+    );
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "hash-max-listpack-value"]),
+        bulks(&["hash-max-listpack-value", "8"])
+    );
+    assert!(run(&db, &["CONFIG", "SET", "hash-max-listpack-value", "-1"]).is_error());
+
+    // Entries.
+    run(&db, &["HSET", "a", "f1", "1", "f2", "2"]);
+    assert_eq!(enc("a"), bulk("listpack"));
+    run(&db, &["HSET", "a", "f3", "3"]);
+    assert_eq!(enc("a"), bulk("hashtable"));
+    run(&db, &["HDEL", "a", "f3", "f2"]);
+    assert_eq!(enc("a"), bulk("hashtable"), "never converts back");
+    // Value length, also when HINCRBYFLOAT makes a value longer.
+    run(&db, &["HSET", "b", "f", "1"]);
+    assert_eq!(run(&db, &["HINCRBYFLOAT", "b", "f", "0.5"]), bulk("1.5"));
+    assert_eq!(enc("b"), bulk("listpack"));
+    assert_eq!(
+        run(&db, &["HINCRBYFLOAT", "b", "f", "0.123456789"]),
+        bulk("1.623456789")
+    );
+    assert_eq!(enc("b"), bulk("hashtable"));
+    assert_eq!(run(&db, &["HGET", "b", "f"]), bulk("1.623456789"));
+    // Field length.
+    run(&db, &["HSET", "c", "12345678", "v"]);
+    assert_eq!(enc("c"), bulk("listpack"));
+    run(&db, &["HSET", "c", "123456789", "v"]);
+    assert_eq!(enc("c"), bulk("hashtable"));
+    assert_eq!(run(&db, &["HLEN", "c"]), Frame::Integer(2));
+
+    // New limits apply from a hash's next write on.
+    run(&db, &["HSET", "d", "f", "v"]);
+    run(&db, &["CONFIG", "SET", "hash-max-listpack-entries", "0"]);
+    assert_eq!(enc("d"), bulk("listpack"));
+    run(&db, &["HSET", "d", "g", "v"]);
+    assert_eq!(enc("d"), bulk("hashtable"));
+}
+
+#[test]
+fn hash_dump_restore_keeps_the_encoding() {
+    let db = Db::new();
+    run(&db, &["HSET", "small", "f", "v", "n", "42", "neg", "-7"]);
+    for i in 0..600 {
+        run(&db, &["HSET", "big", &format!("f{i}"), &i.to_string()]);
+    }
+    for (key, encoding, rdb_type) in [("small", "listpack", 16u8), ("big", "hashtable", 4)] {
+        let Frame::Bulk(payload) = run(&db, &["DUMP", key]) else {
+            panic!("no payload");
+        };
+        assert_eq!(payload[0], rdb_type, "{key}");
+        let copy = format!("{key}-copy");
+        let (mut client, _inbox) = Client::new(db.hub().clone());
+        let restore = Frame::Array(vec![
+            bulk("RESTORE"),
+            bulk(&copy),
+            bulk("0"),
+            Frame::Bulk(payload),
+        ]);
+        let reply = match execute(restore, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            _ => panic!("no reply"),
+        };
+        assert_eq!(reply, Frame::ok());
+        assert_eq!(
+            sorted(run(&db, &["HGETALL", &copy])),
+            sorted(run(&db, &["HGETALL", key]))
+        );
+        assert_eq!(run(&db, &["OBJECT", "ENCODING", &copy]), bulk(encoding));
+    }
+}
+
 #[test]
 fn bitmaps() {
     let db = Db::new();

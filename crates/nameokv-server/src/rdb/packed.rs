@@ -30,15 +30,82 @@ fn signed(v: u64, bits: u32) -> i64 {
     ((v << shift) as i64) >> shift
 }
 
-/// Size of a listpack entry's back-length field for an entry of `len` bytes.
+/// Size of a listpack entry's back-length field for an entry of `len`
+/// bytes (the reference server's boundaries, `lpEncodeBacklen`).
 fn backlen_size(len: usize) -> usize {
     match len {
         0..=127 => 1,
-        128..=16383 => 2,
-        16384..=2097151 => 3,
-        2097152..=268435455 => 4,
+        128..16383 => 2,
+        16383..2097151 => 3,
+        2097151..268435455 => 4,
         _ => 5,
     }
+}
+
+/// `s` as an integer, only if formatting it back gives exactly `s` (the
+/// strings the reference server stores as listpack integers).
+fn canonical_i64(s: &[u8]) -> Option<i64> {
+    if s.is_empty() || s.len() > 20 {
+        return None;
+    }
+    let n: i64 = std::str::from_utf8(s).ok()?.parse().ok()?;
+    (n.to_string().as_bytes() == s).then_some(n)
+}
+
+/// Encodes items as a listpack, integers in the integer encodings as the
+/// reference server writes them.
+pub fn encode_listpack<'a>(items: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut out = vec![0; 6];
+    let mut count = 0usize;
+    for item in items {
+        let start = out.len();
+        match canonical_i64(item) {
+            Some(n @ 0..=127) => out.push(n as u8),
+            Some(n @ -4096..=4095) => {
+                let v = (n as u16) & 0x1fff;
+                out.extend([0xC0 | (v >> 8) as u8, v as u8]);
+            }
+            Some(n) => {
+                let (tag, width) = if i16::try_from(n).is_ok() {
+                    (0xF1, 2)
+                } else if (-(1 << 23)..1 << 23).contains(&n) {
+                    (0xF2, 3)
+                } else if i32::try_from(n).is_ok() {
+                    (0xF3, 4)
+                } else {
+                    (0xF4, 8)
+                };
+                out.push(tag);
+                out.extend_from_slice(&n.to_le_bytes()[..width]);
+            }
+            None => {
+                let len = item.len();
+                if len < 64 {
+                    out.push(0x80 | len as u8);
+                } else if len < 4096 {
+                    out.extend([0xE0 | (len >> 8) as u8, len as u8]);
+                } else {
+                    out.push(0xF0);
+                    out.extend_from_slice(&(len as u32).to_le_bytes());
+                }
+                out.extend_from_slice(item);
+            }
+        }
+        // The back-length: the entry's size, 7 bits per byte, most
+        // significant first, every byte but the first marked.
+        let l = out.len() - start;
+        let n = backlen_size(l);
+        for i in (0..n).rev() {
+            let bits = ((l >> (7 * i)) & 0x7f) as u8;
+            out.push(if i == n - 1 { bits } else { bits | 0x80 });
+        }
+        count += 1;
+    }
+    out.push(0xFF);
+    let total = out.len() as u32;
+    out[..4].copy_from_slice(&total.to_le_bytes());
+    out[4..6].copy_from_slice(&(count.min(u16::MAX as usize) as u16).to_le_bytes());
+    out
 }
 
 /// Decodes a listpack: `<total u32><count u16><entries...><0xFF>`.
@@ -203,6 +270,49 @@ mod tests {
                 Item::Int(-1),
                 Item::Int(70000),
             ]
+        );
+    }
+
+    #[test]
+    fn encodes_listpack() {
+        let long = vec![b'x'; 5000];
+        let items: Vec<&[u8]> = vec![
+            b"a",
+            b"",
+            b"5",
+            b"127",
+            b"128",
+            b"-1",
+            b"-4096",
+            b"4095",
+            b"-4097",
+            b"40000",
+            b"-40000",
+            b"8388607",
+            b"8388608",
+            b"2147483648",
+            b"-9223372036854775808",
+            b"007",
+            b"1.5",
+            &long[..100],
+            &long,
+        ];
+        let lp = encode_listpack(items.iter().copied());
+        assert_eq!(
+            u32::from_le_bytes(lp[..4].try_into().unwrap()) as usize,
+            lp.len()
+        );
+        assert_eq!(u16::from_le_bytes([lp[4], lp[5]]) as usize, items.len());
+        let back: Vec<Vec<u8>> = listpack(&lp)
+            .unwrap()
+            .into_iter()
+            .map(Item::into_bytes)
+            .collect();
+        assert_eq!(back, items.iter().map(|i| i.to_vec()).collect::<Vec<_>>());
+        // Small integers take one byte, as upstream writes them.
+        assert_eq!(
+            encode_listpack([&b"5"[..]].into_iter()),
+            [9, 0, 0, 0, 1, 0, 5, 1, 0xFF]
         );
     }
 

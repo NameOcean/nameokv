@@ -127,6 +127,7 @@ fn value_type(value: &Value) -> u8 {
         Value::Str(_) => TYPE_STRING,
         Value::List(_) => TYPE_LIST,
         Value::Set(_) => TYPE_SET,
+        Value::Hash(h) if h.is_packed() => TYPE_HASH_LISTPACK,
         Value::Hash(_) => TYPE_HASH,
         Value::ZSet(_) => TYPE_ZSET_2,
     }
@@ -146,6 +147,10 @@ fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
             for member in set.iter() {
                 w.string(member)?;
             }
+        }
+        Value::Hash(hash) if hash.is_packed() => {
+            let items = hash.iter().flat_map(|(f, v)| [f, v]);
+            w.string(&packed::encode_listpack(items))?;
         }
         Value::Hash(hash) => {
             w.len(hash.len() as u64)?;

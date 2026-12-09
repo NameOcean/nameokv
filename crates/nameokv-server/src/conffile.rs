@@ -93,10 +93,6 @@ const IGNORED: &[&str] = &[
     "enable-debug-command",
     "enable-module-command",
     "enable-protected-configs",
-    "hash-max-listpack-entries",
-    "hash-max-listpack-value",
-    "hash-max-ziplist-entries",
-    "hash-max-ziplist-value",
     "hide-user-data-from-log",
     "hll-sparse-max-bytes",
     "ignore-warnings",
@@ -614,6 +610,12 @@ impl Loader {
             "hz" => cfg.hz = (int(one()?, 0, i32::MAX as i64)? as u64).clamp(1, 500),
             "slowlog-log-slower-than" => cfg.slowlog_log_slower_than = int(one()?, -1, i64::MAX)?,
             "slowlog-max-len" => cfg.slowlog_max_len = int(one()?, 0, i64::MAX)? as usize,
+            "hash-max-listpack-entries" | "hash-max-ziplist-entries" => {
+                cfg.hash_limits.entries = int(one()?, 0, i64::MAX)? as usize
+            }
+            "hash-max-listpack-value" | "hash-max-ziplist-value" => {
+                cfg.hash_limits.value = int(one()?, 0, i64::MAX)? as usize
+            }
             "pidfile" => cfg.pidfile = optional_path(one()?),
             "logfile" => cfg.logfile = optional_path(one()?),
             "daemonize" => {
@@ -795,8 +797,17 @@ mod tests {
     fn file_then_command_line() {
         let l = load_text(
             "# comment\nPORT 7000\nbind 127.0.0.1 -::1\nsave 900 1\nsave 300 10\n\
-             maxmemory 100mb\nmaxmemory-policy allkeys-lru\nloglevel notice\nhz 1000\n",
-            &["--port", "7001", "--save", "60", "5"],
+             maxmemory 100mb\nmaxmemory-policy allkeys-lru\nloglevel notice\nhz 1000\n\
+             hash-max-ziplist-entries 128\n",
+            &[
+                "--port",
+                "7001",
+                "--save",
+                "60",
+                "5",
+                "--hash-max-listpack-value",
+                "32",
+            ],
         )
         .unwrap();
         let c = l.config;
@@ -805,6 +816,13 @@ mod tests {
         assert_eq!(c.save_string(), "900 1 300 10 60 5");
         assert_eq!(c.maxmemory, 100 << 20);
         assert_eq!(c.hz, 500);
+        assert_eq!(
+            c.hash_limits,
+            crate::dict::Limits {
+                entries: 128,
+                value: 32
+            }
+        );
         assert!(c.config_file.is_some());
         assert_eq!(l.ignored, vec!["loglevel".to_string()]);
 

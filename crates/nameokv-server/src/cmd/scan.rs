@@ -88,9 +88,9 @@ pub(super) fn hscan(s: &mut dyn Keys, a: &Args) -> Frame {
     let (pairs, next) = h.scan(o.cursor, o.count);
     let mut items = Vec::new();
     for (field, value) in pairs.into_iter().filter(|(f, _)| matches(o.pattern, f)) {
-        items.push(Frame::Bulk(field.clone()));
+        items.push(Frame::Bulk(field.to_vec()));
         if !o.no_values {
-            items.push(Frame::Bulk(value.clone()));
+            items.push(Frame::Bulk(value.to_vec()));
         }
     }
     reply(next, items)

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
-use crate::table::{Dict, Members};
+use crate::dict::Dict;
+use crate::table::Members;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -38,10 +39,10 @@ fn sample_store() -> Store {
     );
     s.set(
         b("hash"),
-        Entry::new(Value::Hash(Box::new(Dict::from([
+        Entry::new(Value::Hash(Dict::from([
             (b("f"), b("v")),
             (b("n"), b("42")),
-        ])))),
+        ]))),
     );
     let mut z = ZSet::default();
     z.insert(b("lo"), f64::NEG_INFINITY);
