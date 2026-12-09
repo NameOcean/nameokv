@@ -349,6 +349,24 @@ memory() {
     valrow "hashes 10x32 B used_memory" "$r" $(( ($(used_memory) - um0) / $(dbsize) )) bytes/key
     valrow "hashes keys loaded" "$r" "$(dbsize)" keys
     stop_server
+
+    # Sets and sorted sets of 10 members of 32 B (the same names in every
+    # key; each key still holds its own copy), and sets of 10 integers.
+    local kind cmd
+    for kind in sets intsets zsets; do
+      start_server "$CUR" "$DATA/$CUR"
+      rss0=$(rss_bytes); um0=$(used_memory)
+      case $kind in
+        sets) cmd="SADD __key__"; for i in $(seq 0 9); do cmd+=" member-$i-$(printf 'x%.0s' {1..23})"; done ;;
+        intsets) cmd="SADD __key__"; for i in $(seq 0 9); do cmd+=" $((i * 1000 + 70000))"; done ;;
+        zsets) cmd="ZADD __key__"; for i in $(seq 0 9); do cmd+=" $((i * 7)) member-$i-$(printf 'x%.0s' {1..23})"; done ;;
+      esac
+      memtier "memory-$CUR-$kind" --key-minimum=1 --key-maximum="$KEYS_SMALL" \
+        --command="$cmd" --command-key-pattern=P --pipeline=64 -t 8 -c 4 --requests=allkeys
+      valrow "$kind of 10 rss" "$r" $(( ($(rss_bytes) - rss0) / $(dbsize) )) bytes/key
+      valrow "$kind of 10 used_memory" "$r" $(( ($(used_memory) - um0) / $(dbsize) )) bytes/key
+      stop_server
+    done
   done
 }
 

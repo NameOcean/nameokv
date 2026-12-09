@@ -63,7 +63,7 @@ During a run the CPU governor is `performance` (restored afterwards); THP is
 | `rate` | each server's own unpipelined peak (10:1, 200 connections), then fixed-rate runs at 50% and 80% of it: the fair latency comparison |
 | `types` | LPUSH+RPOP on 1000 lists, HSET+HGET, ZADD+ZRANGEBYSCORE and SADD+SISMEMBER on one 1M-member key each, MSET of 10 keys, EVALSHA rate limiter (INCR+EXPIRE); pipeline 1 and 16 |
 | `multi` | MULTI + 5 commands + EXEC; `.meta` records EXEC counts as a check |
-| `memory` | 10M strings of 32 B, 1M hashes of 10×32 B fields: RSS and `used_memory` per key |
+| `memory` | 10M strings of 32 B, 1M hashes of 10×32 B fields, 1M sets of 10×32 B members, 1M sets of 10 integers, 1M sorted sets of 10×32 B members: RSS and `used_memory` per key |
 | `aof` | SET with AOF `everysec` (Dragonfly has no AOF: n/a) |
 | `startup` | load a 20M-key RDB (written by NameoKV as RDB 11: Redis 8.12 writes RDB 17, which Valkey 9.2 and NameoKV cannot read), time to first PONG |
 
