@@ -174,17 +174,23 @@ def bench_stop(ctx):
 
 
 @task
-def bench_build(ctx):
-    """Builds HEAD on hizir (builder image: static musl, cargo-zigbuild, frame
-    pointers) and installs it as the `nameokv-dev` variant of run.sh."""
+def bench_build(ctx, ref="HEAD"):
+    """Builds HEAD (or a pushed commit: --ref <commit>) on hizir (builder
+    image: static musl, cargo-zigbuild, frame pointers) and installs it as
+    the `nameokv-dev` variant of run.sh. The bench scripts always come from
+    HEAD."""
     c = _conn()
     if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
         raise SystemExit("a benchmark is running: fab bench-status")
-    if _local("git", "status", "--porcelain", "crates", "Cargo.toml", "Cargo.lock"):
+    if ref == "HEAD" and _local("git", "status", "--porcelain", "crates", "Cargo.toml", "Cargo.lock"):
         raise SystemExit("uncommitted server changes: commit them first")
     commit = _ship_scripts(c)
+    if ref != "HEAD":
+        commit = _local("git", "rev-parse", "--verify", f"{ref}^{{commit}}")
+        if not _local("git", "branch", "-r", "--contains", commit):
+            raise SystemExit(f"{ref} is not on any pushed branch: push it first")
     with tempfile.NamedTemporaryFile(suffix=".tar") as tar:
-        subprocess.run(["git", "archive", "-o", tar.name, "HEAD"], check=True)
+        subprocess.run(["git", "archive", "-o", tar.name, commit], check=True)
         c.put(tar.name, f"{ROOT}/src.tar")
     c.run(f"rm -rf {ROOT}/build/src && mkdir -p {ROOT}/build/src {ROOT}/build/target "
           f"&& tar -xf {ROOT}/src.tar -C {ROOT}/build/src && rm {ROOT}/src.tar")
