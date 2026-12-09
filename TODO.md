@@ -601,6 +601,19 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   What is left on the command path is small and spread out; bigger
   steps are structural: keys owned by one thread (no cross-core data),
   or batching the send syscalls (io_uring, item 3 (d)).
+- Structural options weighed (2026-12-09), not started. Unpipelined
+  profile of `78e6485` (`nameokv-dev-2026-12-09-161021`, 1:10 `-t 8 -c
+  25`, 1.12M ops/s, 9.1 cores), inclusive: `sendto` 62% (of which the
+  loopback delivery to the client, `net_rx_action`, 37%, and Docker's
+  netfilter rules 8.7%), `recvfrom` 8.4%, `epoll_wait` 7.2%, command
+  execution 10%. (a) io_uring (item 3 (d)) can save the syscall
+  entries and epoll, roughly 10% of CPU at most, not the TCP work; and
+  on a real network the client's half of loopback isn't on our cores. A
+  runtime switch (monoio / tokio-uring) for that. (b) Keys owned by one
+  thread (Dragonfly's model): Dragonfly is slower than NameoKV in almost
+  every case here (`-P 16` 32 B 4.5-6.5M vs 9.2-10.1M); the hop to the
+  owner thread costs more than the shared cache lines. It would win only
+  the one-hot-key case. Neither pays for itself now.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
