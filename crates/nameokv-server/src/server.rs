@@ -560,10 +560,13 @@ fn push_message(output: &mut Vec<u8>, msg: &[u8], resp3: bool) {
 ///
 /// Each command takes the keyspace lock it needs itself: most hold it
 /// shared and lock only their keys' stripes, so connections run side by
-/// side (see `Db::shared`).
+/// side (see `Db::shared`). Consecutive commands on the same stripes keep
+/// them locked in between (`cmd::Held`), released before this returns:
+/// never across an await.
 fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut Client) -> After {
     let mut consumed = 0;
     let mut after = After::Continue;
+    let mut held = None;
     while consumed < input.len() {
         match parse_command(&input[consumed..]) {
             Ok(Some((request, used))) => {
@@ -586,7 +589,7 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
                         continue;
                     }
                 };
-                let outcome = cmd::execute_command(args, db, client);
+                let outcome = cmd::execute_command_held(args, db, client, &mut held);
                 // CLIENT KILL of this very client: reply, then close.
                 if client.info.is_killed() {
                     if let Outcome::Reply(reply) | Outcome::Close(reply) = outcome {
@@ -622,6 +625,7 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
             }
         }
     }
+    drop(held);
     input.drain(..consumed);
     after
 }
