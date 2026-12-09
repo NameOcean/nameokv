@@ -21,6 +21,7 @@ pub mod rdb;
 pub mod scan;
 pub mod script;
 pub mod server;
+pub mod sharded;
 pub mod stats;
 pub mod table;
 pub mod tx;

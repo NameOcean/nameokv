@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use crate::sharded::{ReadGuard, ShardedRwLock, WriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::block::Waiter;
@@ -1383,7 +1385,7 @@ impl Keyspace {
 /// whole keyspace, or shared by commands that only touch some keys (each
 /// then locks the stripes of its keys; see [`Store::lock_stripes`]).
 struct World {
-    lock: RwLock<()>,
+    lock: ShardedRwLock,
     ks: std::cell::UnsafeCell<Keyspace>,
 }
 
@@ -1426,7 +1428,7 @@ impl Db {
             .store(config.slowlog_max_len, std::sync::atomic::Ordering::Relaxed);
         Db {
             inner: Arc::new(World {
-                lock: RwLock::new(()),
+                lock: ShardedRwLock::default(),
                 ks: std::cell::UnsafeCell::new(Keyspace::new(config.databases)),
             }),
             persistence: Arc::new(Persistence::new(config)),
@@ -1467,14 +1469,9 @@ impl Db {
     /// writers keep new shared holders out.
     pub fn try_lock(&self) -> Option<KsGuard<'_>> {
         let guard = match self.inner.lock.try_write() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) if self.script_control.running() => {
-                return None;
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                self.inner.lock.write().unwrap_or_else(|p| p.into_inner())
-            }
+            Some(g) => g,
+            None if self.script_control.running() => return None,
+            None => self.inner.lock.write(),
         };
         Some(KsGuard {
             _guard: guard,
@@ -1485,9 +1482,7 @@ impl Db {
 
     /// The whole keyspace, waiting for it if need be.
     pub fn lock(&self) -> KsGuard<'_> {
-        // Commands don't leave the map half-updated if they panic, so a
-        // poisoned lock is still safe to keep using.
-        let guard = self.inner.lock.write().unwrap_or_else(|p| p.into_inner());
+        let guard = self.inner.lock.write();
         KsGuard {
             _guard: guard,
             // SAFETY: the write lock is held for as long as the guard lives.
@@ -1499,7 +1494,7 @@ impl Db {
     /// others like it run at the same time, each in the stripes it locks.
     pub fn shared(&self) -> Shared<'_> {
         Shared {
-            _guard: self.inner.lock.read().unwrap_or_else(|p| p.into_inner()),
+            _guard: self.inner.lock.read(),
             ks: self.inner.ks.get(),
         }
     }
@@ -1507,7 +1502,7 @@ impl Db {
 
 /// The keyspace held exclusively (see [`Db::lock`]).
 pub struct KsGuard<'a> {
-    _guard: RwLockWriteGuard<'a, ()>,
+    _guard: WriteGuard<'a>,
     ks: &'a mut Keyspace,
 }
 
@@ -1528,7 +1523,7 @@ impl std::ops::DerefMut for KsGuard<'_> {
 /// is safe to use alongside other shared holders: a database's stripes,
 /// locked one by one, and the signals.
 pub struct Shared<'a> {
-    _guard: RwLockReadGuard<'a, ()>,
+    _guard: ReadGuard<'a>,
     ks: *const Keyspace,
 }
 
@@ -1684,7 +1679,7 @@ mod tests {
             });
             other.join().unwrap();
             va.set(a.clone(), Entry::new(Value::Str(b"1".to_vec())));
-            assert!(db.inner.lock.try_write().is_err());
+            assert!(db.inner.lock.try_write().is_none());
         }
         let mut ks = db.lock();
         assert_eq!(ks.db(0).len(), 2);

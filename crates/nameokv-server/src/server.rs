@@ -234,10 +234,7 @@ fn spawn_autosaver(db: Db) {
                 continue;
             }
             let Some(store) = db.try_lock() else { continue };
-            eprintln!(
-                "{} changes since last save. Saving...",
-                p.dirty.load(Ordering::Relaxed)
-            );
+            eprintln!("{} changes since last save. Saving...", p.dirty());
             last_attempt = Some(Instant::now());
             if let Err(msg) = persist::bgsave(&store, p) {
                 eprintln!("Could not start background save: {msg}");

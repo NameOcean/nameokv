@@ -192,10 +192,7 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
             let (base, incr) = aof.map_or((0, 0), |a| a.sizes());
             line("# Persistence".into());
             line("loading:0".into());
-            line(format!(
-                "rdb_changes_since_last_save:{}",
-                p.dirty.load(Ordering::Relaxed)
-            ));
+            line(format!("rdb_changes_since_last_save:{}", p.dirty()));
             line(format!(
                 "rdb_bgsave_in_progress:{}",
                 p.bgsave_in_progress.load(Ordering::Relaxed) as u8

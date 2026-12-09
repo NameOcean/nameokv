@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
 
-const SHARDS: usize = 16;
+pub(crate) const SHARDS: usize = 16;
 /// Distinct error codes tracked, as upstream; further ones aren't counted.
 const MAX_ERROR_CODES: usize = 128;
 /// Slow log arguments kept per entry, and bytes kept per argument.
@@ -53,7 +53,7 @@ thread_local! {
 }
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
-fn my_shard() -> usize {
+pub(crate) fn my_shard() -> usize {
     SHARD.with(|s| {
         let mut i = s.get();
         if i == usize::MAX {

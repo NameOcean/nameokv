@@ -17,7 +17,7 @@ pub struct Persistence {
     /// The settings that can change at runtime; read these, not `config`.
     pub live: crate::config::Live,
     /// Writes since the last successful snapshot.
-    pub dirty: AtomicU64,
+    dirty: crate::sharded::ShardedCounter,
     /// Unix seconds of the last successful snapshot (or of startup).
     pub last_save: AtomicU64,
     pub bgsave_in_progress: AtomicBool,
@@ -31,7 +31,7 @@ impl Persistence {
         Persistence {
             live: crate::config::Live::new(&config),
             config,
-            dirty: AtomicU64::new(0),
+            dirty: Default::default(),
             last_save: AtomicU64::new(unix_now().as_secs()),
             bgsave_in_progress: AtomicBool::new(false),
             last_bgsave_ok: AtomicBool::new(true),
@@ -52,23 +52,28 @@ impl Persistence {
     }
 
     pub fn record_write(&self) {
-        self.dirty.fetch_add(1, Ordering::Relaxed);
+        self.dirty.add(1);
     }
 
     pub fn record_writes(&self, n: u64) {
-        self.dirty.fetch_add(n, Ordering::Relaxed);
+        self.dirty.add(n);
+    }
+
+    /// Writes since the last successful snapshot.
+    pub fn dirty(&self) -> u64 {
+        self.dirty.get()
     }
 
     fn mark_saved(&self, dirty_at_start: u64) {
         // Keep writes that arrived while the snapshot was being written.
-        self.dirty.fetch_sub(dirty_at_start, Ordering::Relaxed);
+        self.dirty.sub(dirty_at_start);
         self.last_save
             .store(unix_now().as_secs(), Ordering::Relaxed);
     }
 
     /// True when a save point's time and change thresholds are both met.
     pub fn should_autosave(&self) -> bool {
-        let dirty = self.dirty.load(Ordering::Relaxed);
+        let dirty = self.dirty();
         let elapsed = unix_now()
             .as_secs()
             .saturating_sub(self.last_save.load(Ordering::Relaxed));
@@ -83,7 +88,7 @@ impl Persistence {
 /// every client waits until it finishes (that is what SAVE means).
 pub fn save(ks: &Keyspace, p: &Persistence) -> io::Result<()> {
     let start = Instant::now();
-    let dirty = p.dirty.load(Ordering::Relaxed);
+    let dirty = p.dirty();
     rdb::save_to_path(ks, &p.config.rdb_path())?;
     p.mark_saved(dirty);
     eprintln!(
@@ -100,7 +105,7 @@ pub fn bgsave(ks: &Keyspace, p: &Arc<Persistence>) -> Result<(), &'static str> {
     if p.bgsave_in_progress.swap(true, Ordering::AcqRel) {
         return Err("Background save already in progress");
     }
-    let dirty = p.dirty.load(Ordering::Relaxed);
+    let dirty = p.dirty();
     let snapshot = ks.clone();
     let worker = Arc::clone(p);
     let spawned = std::thread::Builder::new()
