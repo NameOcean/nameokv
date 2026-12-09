@@ -29,15 +29,81 @@ pub async fn serve_all(listeners: Vec<TcpListener>, db: Db) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
     spawn_autosaver(db.clone());
     spawn_stats_sampler(db.clone());
+    let workers = Arc::new(Workers::start(io_threads()));
     let mut loops = tokio::task::JoinSet::new();
     for listener in listeners {
-        loops.spawn(accept_loop(listener, db.clone()));
+        loops.spawn(accept_loop(listener, db.clone(), Arc::clone(&workers)));
     }
     while loops.join_next().await.is_some() {}
     Ok(())
 }
 
-async fn accept_loop(listener: TcpListener, db: Db) {
+/// Connection threads requested with `NAMEOKV_IO_THREADS` (experimental;
+/// 0 or unset: connections run on the main multi-threaded runtime).
+fn io_threads() -> usize {
+    std::env::var("NAMEOKV_IO_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Thread-per-core serving: one single-threaded runtime per thread, each
+/// connection handed to one of them round-robin and staying there (no
+/// work stealing, no moving between threads). Empty: connections are
+/// spawned on the current runtime.
+struct Workers {
+    handles: Vec<tokio::runtime::Handle>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl Workers {
+    fn start(n: usize) -> Workers {
+        let handles = (0..n)
+            .map(|i| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name(format!("nameokv-io-{i}"))
+                    .spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("connection runtime");
+                        let _ = tx.send(rt.handle().clone());
+                        rt.block_on(std::future::pending::<()>());
+                    })
+                    .expect("connection thread");
+                rx.recv().expect("connection runtime handle")
+            })
+            .collect();
+        Workers {
+            handles,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Serves `socket` on the next thread, or on this runtime if there are
+    /// no connection threads.
+    fn serve(&self, socket: TcpStream, peer: std::net::SocketAddr, db: Db) {
+        if self.handles.is_empty() {
+            tokio::spawn(async move {
+                let _ = handle_connection(socket, peer, db).await;
+            });
+            return;
+        }
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
+        // Moved to the other runtime's reactor through the std socket.
+        let Ok(socket) = socket.into_std() else {
+            return;
+        };
+        self.handles[i].spawn(async move {
+            if let Ok(socket) = TcpStream::from_std(socket) {
+                let _ = handle_connection(socket, peer, db).await;
+            }
+        });
+    }
+}
+
+async fn accept_loop(listener: TcpListener, db: Db, workers: Arc<Workers>) {
     loop {
         let (socket, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -50,10 +116,7 @@ async fn accept_loop(listener: TcpListener, db: Db) {
             }
         };
         let _ = socket.set_nodelay(true);
-        let db = db.clone();
-        tokio::spawn(async move {
-            let _ = handle_connection(socket, peer, db).await;
-        });
+        workers.serve(socket, peer, db.clone());
     }
 }
 
