@@ -28,10 +28,13 @@ current `main` and a first release we use ourselves, in order.
   benchmark rule: one load on hizir at a time. Since 2026-12-09 the
   workload includes streams (capped logs with `MAXLEN ~`/`MINID`, XDEL,
   reads, `XREAD BLOCK`, RQ-style result streams) and a control stream is
-  checked after both restarts; 12 minutes locally passed. Queued behind the
-  benchmark on the release build of `dc22805` (log
-  `/opt/kvbench/logs/soak-2026-12-09-195622.log`; expected to end around
-  2026-12-11 morning).
+  checked after both restarts; 12 minutes locally passed. Since 2026-12-09
+  22:45 it also runs a consumer-group worker pool (XREADGROUP BLOCK, XACK,
+  XAUTOCLAIM) and checks a control group after the restarts (12 minutes
+  locally passed: +6.4% RSS). Queued behind the benchmark on the release
+  build of `241550c` (release run 48422357273; log
+  `/opt/kvbench/logs/soak-2026-12-09-224559.log`; expected to end around
+  2026-12-11 morning); the `dc22805` run queued before was dropped.
 - [ ] **Remeasure the growth latency** (TODO.md item 11: 0.25 ms worst-case
   `SET` while growing to 4M keys) on hizir instead of a busy laptop.
 
@@ -66,6 +69,8 @@ current `main` and a first release we use ourselves, in order.
   `ghcr.io/nameocean/nameokv`. Private while the repository is.
 - [ ] If the macOS job isn't picked up again (runner capacity, seen
   2026-12-08): `gh run rerun --failed`, or pin `macos-15`.
+  (2026-12-09 22:38: run 48422357273 of `241550c` built every job, macOS
+  included, so the job works when a runner is free.)
 - [ ] Check the published artifacts: download, verify the checksums,
   start the binary and the image, `INFO server` shows the version and the
   commit.
