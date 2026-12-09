@@ -20,16 +20,19 @@ use crate::pubsub::{Client, Inbox, Push, QUEUE_LIMIT_BYTES};
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Accepts connections forever, serving each on its own task.
+/// Connections run on the current runtime (as embedded and in tests).
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
-    serve_all(vec![listener], db).await
+    serve_all(vec![listener], db, 0).await
 }
 
-/// [`serve`] on several listeners at once (one per `bind` address).
-pub async fn serve_all(listeners: Vec<TcpListener>, db: Db) -> io::Result<()> {
+/// [`serve`] on several listeners at once (one per `bind` address), with
+/// connections spread over `threads` threads of their own (see
+/// [`connection_threads`]; 0: on the current runtime).
+pub async fn serve_all(listeners: Vec<TcpListener>, db: Db, threads: usize) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
     spawn_autosaver(db.clone());
     spawn_stats_sampler(db.clone());
-    let workers = Arc::new(Workers::start(io_threads()));
+    let workers = Arc::new(Workers::start(threads));
     let mut loops = tokio::task::JoinSet::new();
     for listener in listeners {
         loops.spawn(accept_loop(listener, db.clone(), Arc::clone(&workers)));
@@ -38,13 +41,17 @@ pub async fn serve_all(listeners: Vec<TcpListener>, db: Db) -> io::Result<()> {
     Ok(())
 }
 
-/// Connection threads requested with `NAMEOKV_IO_THREADS` (experimental;
-/// 0 or unset: connections run on the main multi-threaded runtime).
-fn io_threads() -> usize {
-    std::env::var("NAMEOKV_IO_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+/// The number of connection threads for the `connection-threads`
+/// setting: `configured`, or for 0 one per CPU the process may run on
+/// (its affinity mask, so `taskset` limits it).
+pub fn connection_threads(configured: usize) -> usize {
+    if configured > 0 {
+        return configured;
+    }
+    match allowed_cpus().len() {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    }
 }
 
 /// Thread-per-core serving: one single-threaded runtime per thread, each

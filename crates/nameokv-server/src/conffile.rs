@@ -534,6 +534,7 @@ impl Loader {
             }
             "port" => cfg.port = int(one()?, 0, 65535)? as u16,
             "databases" => cfg.databases = int(one()?, 1, MAX_DATABASES as i64)? as usize,
+            "connection-threads" => cfg.connection_threads = int(one()?, 0, 1024)? as usize,
             "dir" => {
                 let v = one()?;
                 if !Path::new(v).is_dir() {

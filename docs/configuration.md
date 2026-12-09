@@ -24,6 +24,7 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 |---|---|---|---|
 | `bind <addr> ...` | `127.0.0.1` | no | Addresses to listen on. A leading `-` makes one optional (`-::1`: listen on IPv6 loopback if there is one). `*` and `::*` mean every IPv4 / IPv6 interface. |
 | `port <n>` | `6379` | no | TCP port. |
+| `connection-threads <n>` | `0` | no | Threads serving clients. Each runs its own event loop, and a connection stays on the thread it was given (round-robin) for its whole life; on Linux each thread is pinned to one CPU. `0` means one per CPU the process may run on, so `taskset -c 0-7` gives 8. |
 | `protected-mode yes\|no` | `yes` | yes | Without a password, refuse clients that aren't on loopback (`-DENIED`). |
 | `requirepass <password>` | none | yes | Clients must `AUTH <password>` (or `AUTH default <password>`, `HELLO … AUTH default <password>`). `""` turns it off. |
 | `maxclients <n>` | `10000` | yes | Further connections get an error and are closed. |

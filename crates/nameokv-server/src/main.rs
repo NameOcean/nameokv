@@ -7,7 +7,7 @@ use std::time::Duration;
 use nameokv_server::alloc::Counting;
 use nameokv_server::conffile::{self, Loaded};
 use nameokv_server::config::{DEFAULT_SAVE, validate_file_name};
-use nameokv_server::{Db, evict, long_version, persist, serve_all};
+use nameokv_server::{Db, evict, long_version, persist, serve_all, server::connection_threads};
 use tokio::net::{TcpListener, TcpSocket};
 
 /// Counts heap bytes for `maxmemory` and `INFO memory`.
@@ -27,6 +27,7 @@ after the file. Supported directives:
                            * and ::* mean every IPv4 / IPv6 address
   port <port>              TCP port (default 6379)
   databases <n>            number of databases (default 16)
+  connection-threads <n>   threads serving clients (default 0: one per CPU)
   dir <path>               directory for data files (default .)
   dbfilename <name>        snapshot file name (default dump.rdb)
   save <secs> <changes>    snapshot after <secs> if at least <changes> writes;
@@ -308,6 +309,7 @@ async fn main() -> ExitCode {
     let rdb_path = cfg.rdb_path();
     evict::set_lfu(cfg.maxmemory_policy.is_lfu());
     nameokv_server::limits::set(cfg.encodings);
+    let threads = connection_threads(cfg.connection_threads);
     let db = Db::with_config(cfg);
 
     // Refuse to start on data we can't read rather than silently starting
@@ -328,6 +330,7 @@ async fn main() -> ExitCode {
         "NameoKV {} by NameOcean, listening on {addr}",
         long_version()
     );
+    eprintln!("serving clients on {threads} threads");
     let cfg = &db.persistence().config;
     let pidfile = PidFile::write(cfg.pidfile.as_deref());
     if cfg.requirepass.is_none() {
@@ -357,7 +360,7 @@ async fn main() -> ExitCode {
     }
 
     tokio::select! {
-        result = serve_all(listeners, db.clone()) => match result {
+        result = serve_all(listeners, db.clone(), threads) => match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("server error: {err}");
