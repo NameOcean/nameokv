@@ -156,7 +156,7 @@ impl Entry {
     }
 }
 
-/// One stripe of a database: the keys whose hash falls in its range (see
+/// One stripe of a database: the keys whose hash picks it (see
 /// [`Store`]). Expired keys are removed lazily on access and by a
 /// background sweeper that walks an index ordered by deadline.
 #[derive(Default, Clone)]
@@ -427,18 +427,15 @@ impl Part {
     }
 }
 
-/// Stripes per database. A key lives in the stripe given by the top bits
-/// of its hash, so each stripe holds one range of the hash space and a
-/// SCAN cursor (a point in that space) still names one place.
+/// Stripes per database. A key's stripe comes from the low bits of its
+/// hash; the tables inside place keys by the high bits, so each stripe's
+/// table still sees evenly spread hashes.
 pub const STRIPES: usize = 64;
-/// Bits of the 32-bit table hash (and of a SCAN cursor) below the stripe
-/// number.
-const STRIPE_SHIFT: u32 = 26;
 
 /// The stripe `key` lives in.
 #[inline]
 pub fn stripe_of(key: &[u8]) -> usize {
-    (scan::hash(key) >> (32 + STRIPE_SHIFT)) as usize
+    (scan::hash(key) as usize) & (STRIPES - 1)
 }
 
 /// One stripe: its keys, and the lock that commands running in parallel
@@ -644,29 +641,31 @@ impl Store {
     }
 
     /// One SCAN step from `cursor`: live keys from about `count` keys'
-    /// worth of the index, and the next cursor (0 when done). The stripes
-    /// are visited in hash order, so the cursor works as for one table.
+    /// worth of the index, and the next cursor (0 when done). The cursor is
+    /// the stripe in the high 32 bits and that stripe's table cursor in the
+    /// low 32 (stripes are visited in order).
     pub fn scan(&mut self, cursor: u64, count: usize) -> (Vec<Vec<u8>>, u64) {
-        let Ok(mut at) = u32::try_from(cursor) else {
+        let mut i = (cursor >> 32) as usize;
+        if i >= STRIPES {
             return (Vec::new(), 0);
-        };
+        }
+        let mut at = cursor & u64::from(u32::MAX);
         let count = count.max(1);
         let mut out = Vec::new();
-        let mut i = (at >> STRIPE_SHIFT) as usize;
         loop {
             let part = self.stripes[i].part.get_mut();
-            let (keys, next) = part.scan(u64::from(at), count.saturating_sub(out.len()).max(1));
+            let (keys, next) = part.scan(at, count.saturating_sub(out.len()).max(1));
             out.extend(keys);
             if next != 0 {
-                return (out, next);
+                return (out, ((i as u64) << 32) | next);
             }
             i += 1;
             if i == STRIPES {
                 return (out, 0);
             }
-            at = (i as u32) << STRIPE_SHIFT;
+            at = 0;
             if out.len() >= count {
-                return (out, u64::from(at));
+                return (out, (i as u64) << 32);
             }
         }
     }
@@ -1361,7 +1360,9 @@ impl Shared<'_> {
         // database list doesn't change; a `&Store` is only used here to
         // lock stripes (see `Stripe`).
         #[allow(clippy::needless_borrow)] // rustc wants it explicit
-        unsafe { (&(*self.ks).dbs).get(index) }
+        unsafe {
+            (&(*self.ks).dbs).get(index)
+        }
     }
 
     pub fn signals(&self) -> &Signals {
