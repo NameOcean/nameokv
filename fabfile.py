@@ -10,6 +10,9 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
     fab bench-build                    build HEAD on hizir as the `nameokv-dev` variant
     fab bench-profile --variant nameokv-dev --args "--pipeline=16 -t 10 -c 20" [--script "<lua>"]
                                        perf profile under a memtier load (--script: SCRIPT LOAD first)
+    fab bench-soak [--hours 24] [--after-bench]
+                                       scripts/soak.py against the installed NameoKV
+                                       (--after-bench: start once the running benchmark ends)
     fab bench-fetch                    copy results into bench/compare/results/
     fab bench-uninstall                remove /opt/kvbench and the memtier image
 
@@ -139,6 +142,46 @@ def bench_status(ctx):
     c.run("pgrep -fa [k]vbench-run || echo 'no run in progress'", warn=True)
     c.run(f"f=$(ls -t {ROOT}/logs/*.log 2>/dev/null | head -1); [ -n \"$f\" ] && echo \"== $f\" && tail -15 \"$f\"",
           warn=True)
+
+
+SOAK = f"{ROOT}/soak"
+
+
+@task(help={"hours": "how long the soak runs",
+            "after-bench": "wait for a running benchmark to finish, then start"})
+def bench_soak(ctx, hours=24, after_bench=False):
+    """Runs scripts/soak.py (from HEAD) on hizir against the NameoKV of
+    bench-setup, under the name kvbench-run like a benchmark, so the two
+    never overlap and bench-status / bench-stop cover it. redis-py comes
+    from a venv in /opt/kvbench/soak (pinned in compat/python)."""
+    c = _conn()
+    running = c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok
+    if running and not after_bench:
+        raise SystemExit("a benchmark is running: fab bench-status (or pass --after-bench)")
+    if _local("git", "status", "--porcelain", "scripts/soak.py"):
+        raise SystemExit("scripts/soak.py has uncommitted changes: commit them first")
+    subprocess.run(["git", "push", "origin", "HEAD"], check=True)
+    commit = _local("git", "rev-parse", "HEAD")
+    pin = next(line.strip() for line in open("compat/python/requirements.txt")
+               if line.startswith("redis=="))
+    c.run(f"mkdir -p {SOAK} {ROOT}/logs")
+    with tempfile.NamedTemporaryFile(suffix=".py") as f:
+        f.write(subprocess.run(["git", "show", "HEAD:scripts/soak.py"], check=True,
+                               capture_output=True).stdout)
+        f.flush()
+        c.put(f.name, f"{SOAK}/soak.py")
+    c.run(f"test -x {SOAK}/venv/bin/python || ~/.pyenv/versions/3.12.2/bin/python -m venv {SOAK}/venv; "
+          f"{SOAK}/venv/bin/pip install -q --disable-pip-version-check '{pin}'")
+    # The name is built from a variable: a command line that contains it
+    # would find itself in the wait loop.
+    wait = "while pgrep -f [k]vbench-run >/dev/null; do sleep 60; done; " if running else ""
+    soak = (f". {ROOT}/servers.env; echo soak of $NAMEOKV_COMMIT, scripts {commit[:12]}; "
+            f"cd {SOAK} && {SOAK}/venv/bin/python -I {SOAK}/soak.py --hours {hours} --bin $NAMEOKV_BIN")
+    run = f"{wait}n=kvbench; exec -a $n-run bash -c {shlex.quote(soak)}"
+    c.run(f"cd {ROOT} && setsid -f bash -c {shlex.quote(run)} "
+          f"> {ROOT}/logs/soak-$(date +%F-%H%M%S).log 2>&1 < /dev/null; sleep 2; ls -t {ROOT}/logs | head -1")
+    print(f"soak {'queued after the running benchmark' if running else 'started'}; "
+          "follow with: fab bench-status")
 
 
 @task

@@ -11,7 +11,10 @@ warm (member and field ranges are kept small so collections reach their
 steady size within the warm-up). After a warm-up (the first 20% of the run) the test fails if the
 process's RSS or its own `used_memory` count grows by more than
 --max-growth percent between the first and the last quarter of the
-measured window, if the key count drifts, or if the server stops. Needs
+measured window, if the key count drifts, or if the server stops. At the
+end it writes control keys, saves, and restarts the server twice on the
+same directory, from the AOF and then from the RDB; the test fails unless
+every control key comes back. Needs
 redis-py (compat/python/requirements.txt).
 """
 
@@ -119,6 +122,39 @@ def worker(port, stop, errors, seed):
     errors.append(("ops", ops))
 
 
+CHECK_KEYS = 1000
+
+
+def restart_check(r, server, start_server):
+    """Writes control keys, saves an RDB, and restarts from the AOF, then
+    from the RDB; returns a failure message or None."""
+    p = r.pipeline(transaction=False)
+    for i in range(CHECK_KEYS):
+        p.set(f"soak:check:{i}", f"value-{i}")
+    p.execute()
+    before = r.lastsave()
+    r.bgsave()
+    deadline = time.time() + 300
+    while r.lastsave() == before:
+        if time.time() > deadline:
+            return "BGSAVE did not finish in 5 minutes"
+        time.sleep(0.2)
+    server.terminate()
+    server.wait(timeout=60)
+    for source, appendonly in (("AOF", "yes"), ("RDB", "no")):
+        server, c = start_server(appendonly, f"server-{source.lower()}.log")
+        if c is None:
+            server.kill()
+            return f"server did not start from the {source}"
+        got = c.mget([f"soak:check:{i}" for i in range(CHECK_KEYS)])
+        server.terminate()
+        server.wait(timeout=60)
+        if got != [f"value-{i}".encode() for i in range(CHECK_KEYS)]:
+            return f"control keys lost after restarting from the {source}"
+        print(f"restart from the {source}: control keys intact")
+    return None
+
+
 def subscriber(port, stop):
     r = redis.Redis(port=port, protocol=2)
     p = r.pubsub()
@@ -141,19 +177,25 @@ def main():
 
     port = free_port()
     data = tempfile.mkdtemp(prefix="nameokv-soak-")
-    server = subprocess.Popen(
-        [args.bin, "--port", str(port), "--dir", data, "--save", "",
-         "--appendonly", "yes", "--auto-aof-rewrite-percentage", "100",
-         "--auto-aof-rewrite-min-size", "16mb"],
-        stdout=open(os.path.join(data, "server.log"), "w"), stderr=subprocess.STDOUT,
-    )
-    r = redis.Redis(port=port, protocol=2)
-    for _ in range(100):
-        try:
-            r.ping()
-            break
-        except redis.ConnectionError:
-            time.sleep(0.05)
+
+    def start_server(appendonly, log):
+        p = subprocess.Popen(
+            [args.bin, "--port", str(port), "--dir", data, "--save", "",
+             "--appendonly", appendonly, "--auto-aof-rewrite-percentage", "100",
+             "--auto-aof-rewrite-min-size", "16mb"],
+            stdout=open(os.path.join(data, log), "w"), stderr=subprocess.STDOUT,
+        )
+        c = redis.Redis(port=port, protocol=2)
+        deadline = time.time() + 120  # loading a large AOF takes a while
+        while time.time() < deadline and p.poll() is None:
+            try:
+                c.ping()
+                return p, c
+            except (redis.ConnectionError, redis.BusyLoadingError):
+                time.sleep(0.05)
+        return p, None
+
+    server, r = start_server("yes", "server.log")
 
     stop = threading.Event()
     errors = []
@@ -187,8 +229,11 @@ def main():
     for t in threads:
         t.join(timeout=10)
     ops = sum(e[1] for e in errors if isinstance(e, tuple))
-    server.terminate()
-    server.wait(timeout=30)
+    if not failed:
+        failed = restart_check(r, server, start_server)
+    else:
+        server.terminate()
+        server.wait(timeout=30)
 
     if not failed:
         measured = [s for s in samples if s[0] >= duration * 0.2]

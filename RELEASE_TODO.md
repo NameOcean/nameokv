@@ -6,7 +6,7 @@ current `main` and a first release we use ourselves, in order.
 
 ## 1. Release gate
 
-- [ ] **Sidekiq compat job fails now and then.** On 2026-12-09 it failed at
+- [x] **Sidekiq compat job fails now and then.** Fixed 2026-12-09 (`610a22d`): the test raced Sidekiq's 10 s stats flush; the job then passed three runs in a row. On 2026-12-09 it failed at
   `6af8554`, `5953263` and `8f27ef1` and passed on the runs after:
   `sidekiq_e2e.rb:41: check failed: processed count 10` (12 expected).
   Likely a race in the test: Sidekiq writes its processed counter
@@ -20,7 +20,11 @@ current `main` and a first release we use ourselves, in order.
   before the striped keyspace, thread-per-core connections, the sharded
   keyspace lock, the TSC command timer and per-thread counters. Pass:
   RSS and `used_memory` flat after warm-up, no errors, data intact after a
-  restart (RDB and AOF both load), no crash. Coordinate with the
+  restart (RDB and AOF both load), no crash. `fab bench-soak` runs it;
+  soak.py now restarts the server from the AOF and from the RDB at the end
+  and checks 1000 control keys. (Right after an AOF load `DBSIZE` also
+  counts keys that expired during the restart, until active expiry
+  removes them; Redis does the same. Not data coming back.) Coordinate with the
   benchmark rule: one load on hizir at a time.
 - [ ] **Remeasure the growth latency** (TODO.md item 11: 0.25 ms worst-case
   `SET` while growing to 4M keys) on hizir instead of a busy laptop.
