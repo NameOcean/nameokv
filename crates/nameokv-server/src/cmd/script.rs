@@ -414,6 +414,8 @@ impl SharedRun<'_> {
 }
 
 /// Where a script's commands run.
+// One per script run, on the stack: not worth a box for the stripe mask.
+#[allow(clippy::large_enum_variant)]
 enum Target<'a> {
     /// The keyspace held exclusively.
     Locked(&'a mut Keyspace),

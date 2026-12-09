@@ -432,7 +432,7 @@ impl Part {
 /// Stripes per database. A key's stripe comes from the low bits of its
 /// hash; the tables inside place keys by the high bits, so each stripe's
 /// table still sees evenly spread hashes.
-pub const STRIPES: usize = 64;
+pub const STRIPES: usize = 1024;
 
 /// A set of stripes (bit `i` = stripe `i`): the ones a command locks.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -666,35 +666,32 @@ impl Store {
         self.part_mut(key).remove_if_empty(key)
     }
 
-    /// A stripe picked at random, weighted by `weight`, using `r`.
+    /// A stripe with `weight` above 0, picked using `r`: the first such
+    /// stripe from a random one on. Keys spread evenly over the stripes,
+    /// so this is close to weighting by `weight`, and it looks at one or
+    /// a few stripes instead of all of them (it runs per eviction sample).
     fn weighted(&self, r: u64, weight: impl Fn(&Part) -> usize) -> Option<usize> {
-        let total: usize = self.parts().map(&weight).sum();
-        if total == 0 {
-            return None;
-        }
-        let mut x = (r % total as u64) as usize;
-        for (i, p) in self.parts().enumerate() {
-            let w = weight(p);
-            if x < w {
-                return Some(i);
-            }
-            x -= w;
-        }
-        None
+        let start = (r % STRIPES as u64) as usize;
+        (0..STRIPES)
+            .map(|k| (start + k) % STRIPES)
+            // SAFETY: see `Stripe`.
+            .find(|&i| weight(unsafe { &*self.stripes[i].part.get() }) > 0)
     }
 
     /// A key picked using the random number `r` (possibly expired).
     pub fn sample_key(&self, r: u64) -> Option<Vec<u8>> {
         let i = self.weighted(r, Part::len)?;
         // Different bits of `r` for the pick inside the stripe.
-        self.parts().nth(i)?.sample_key(r.rotate_left(29))
+        // SAFETY: see `Stripe`.
+        unsafe { &*self.stripes[i].part.get() }.sample_key(r.rotate_left(29))
     }
 
     /// A key with a TTL, picked using the random number `r` (see
     /// [`Part::sample_volatile`]).
     pub fn sample_volatile(&self, r: u64) -> Option<Vec<u8>> {
         let i = self.weighted(r, Part::expiring_count)?;
-        self.parts().nth(i)?.sample_volatile(r.rotate_left(29))
+        // SAFETY: see `Stripe`.
+        unsafe { &*self.stripes[i].part.get() }.sample_volatile(r.rotate_left(29))
     }
 
     /// The key with the soonest deadline.
