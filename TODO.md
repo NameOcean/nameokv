@@ -590,6 +590,17 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   instead of locked adds. Quick runs against `78e6485`: +0.1% / -0.4%.
   The samples after a locked add are the wait for the command's earlier
   stores; removing it moves the wait to the next barrier.
+- Tried and reverted (`9aee2d6`): keeping the shared keyspace guard
+  across a pipeline's commands (TODO item 1's first fix; two of the four
+  barriers per command gone). Quick runs against `78e6485`: -0.0% /
+  -0.1%. With `c90bbc8` that makes two: on this path the cost is the
+  command's stores to lines other cores had, not the barriers that
+  collect them. Profile of `78e6485` (`nameokv-dev-2026-12-09-154845`,
+  1:10 `-P 16`, 7.25M ops/s, 9.7 cores): kernel send path ~28%
+  (`sendto` per batch, loopback TCP), `execute_command` 53% inclusive.
+  What is left on the command path is small and spread out; bigger
+  steps are structural: keys owned by one thread (no cross-core data),
+  or batching the send syscalls (io_uring, item 3 (d)).
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
