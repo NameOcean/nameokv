@@ -441,6 +441,33 @@ confirm what `0x9fd` is. Each item below: implement, `fab bench-build`,
 compare `nameokv-dev` with the previous build on `getset` and `types`
 (`--quick`), keep it only if it wins, commit + push.
 
+**Progress 2026-12-09.**
+- Unpipelined profile measured (`/opt/kvbench/profiles/nameokv-dev-2026-12-09-022212`,
+  1:10, `-t 8 -c 25`): 939k ops/s, server 7.4 cores, almost all of it in
+  the kernel (TCP, netfilter on loopback, `ktime_get` 4%); user space is
+  `execute` 3.5%, `0x9fd` 2.2% (confirmed: `[vdso]`, i.e.
+  `clock_gettime`), stripe guard drop 1%. `profile.sh` now also writes
+  `report-dso.txt`. So unpipelined is not won by CPU per command.
+- Item 2, first part (`cb02b62`): `parse_command` reads arrays of bulk
+  strings straight into the argument list (no `Frame` per argument, no
+  `into_args` copy), CR-scan for CRLF; `normalize_relative_expiry` returns
+  at once for non-expiry commands and reads the clock only when
+  converting. Quick hizir runs against `e5e67a4`
+  (`bench/compare/results/dev-perf/`): GET/SET with `-P 16` +5-8% in
+  every case (e.g. 1:10 32 B 200 conns 7.63M -> 8.19M), unpipelined
+  unchanged (±2%), types `-P 16`: LPUSH+RPOP +6%, HSET+HGET +8%, EVALSHA
+  +4%; ZADD on one key -5.7% (one run, one hot stripe; recheck).
+- Found: unpipelined at 50 connections our p99 is 0.31-0.37 ms against
+  Valkey io8's 0.06-0.08 ms with nearly the same p50 (0.063 vs 0.055):
+  a wake-up/scheduling tail, which points at item 3, not CPU.
+- Found: `MSET 10 keys` is 621k unpipelined and 630k with `-P 16`, so
+  pipelining doesn't help it at all. Guess (not checked): 10 random stripes
+  out of 64 per MSET collide with nearly every other connection's MSET,
+  so they run one at a time; see item 6 (more stripes) and profile it.
+- Item 2, still open: hot replies written straight to the output buffer
+  (GET clones the value), one hash per key instead of three (stripe mask,
+  stripe pick, table; ~1% at most with foldhash), name dispatch by index.
+
 Ordered by expected gain for the effort:
 
 1. **Shared cache lines written on every command** (pipelined scaling,

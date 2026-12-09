@@ -1,0 +1,13 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+types,nameokv-dev,queue LPUSH+RPOP P=1,1,1025421,0.191,0.407,1.103,3.087,523,43,,
+types,nameokv-dev,hash HSET+HGET P=1,1,980984,0.199,0.423,1.407,4.511,521,43,,
+types,nameokv-dev,zset ZADD+ZRANGEBYSCORE (1 key) P=1,1,854407,0.223,0.487,0.999,3.583,530,42,,
+types,nameokv-dev,set SADD+SISMEMBER (1 key) P=1,1,994817,0.191,0.407,1.063,3.103,526,43,,
+types,nameokv-dev,MSET 10 keys P=1,1,621166,0.311,0.655,0.903,3.055,503,39,,
+types,nameokv-dev,EVALSHA INCR+EXPIRE P=1,1,810352,0.239,0.511,1.191,3.439,550,38,,
+types,nameokv-dev,queue LPUSH+RPOP P=16,1,6981673,0.447,0.895,1.175,3.839,598,43,,
+types,nameokv-dev,hash HSET+HGET P=16,1,7506342,0.415,0.831,1.471,3.551,587,45,,
+types,nameokv-dev,zset ZADD+ZRANGEBYSCORE (1 key) P=16,1,1098209,2.863,6.111,7.391,9.151,189,10,,
+types,nameokv-dev,set SADD+SISMEMBER (1 key) P=16,1,4031853,0.775,1.607,1.967,3.375,528,27,,
+types,nameokv-dev,MSET 10 keys P=16,1,630086,5.023,10.495,12.607,17.407,265,13,,
+types,nameokv-dev,EVALSHA INCR+EXPIRE P=16,1,2991546,1.055,2.191,2.687,6.719,628,24,,
