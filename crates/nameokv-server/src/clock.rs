@@ -2,6 +2,22 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+thread_local! {
+    static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The current time: the running command's start time if it set one
+/// ([`set_now`]), so a command reads the clock once.
+#[inline]
+pub fn now() -> Instant {
+    NOW.with(|n| n.get()).unwrap_or_else(Instant::now)
+}
+
+/// Sets (or clears) the time [`now`] returns on this thread.
+pub fn set_now(at: Option<Instant>) {
+    NOW.with(|n| n.set(at));
+}
+
 const FAR_FUTURE: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
 pub fn unix_now() -> Duration {

@@ -502,18 +502,23 @@ const KEYSPACE_WIDE: &[&[u8]] = &[
 /// of its keys, so commands on other keys run at the same time. `None` if
 /// the command needs the keyspace exclusively ([`run_locked`]).
 fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
-    if !runs_shared(name) {
+    let index = introspect::command_index(name)?;
+    let flags = command_flags(index);
+    if flags & SHARED == 0 {
         return None;
     }
-    let mask = introspect::stripe_mask(name, a)?;
+    let mask = introspect::stripe_mask(index, a)?;
     let p = db.persistence();
     let current = client.db;
     let shared = db.shared();
     let store = shared.store(current)?;
     let start = std::time::Instant::now();
     let mut keys = store.lock_stripes(mask);
+    // The command sees one time throughout (as Redis does), read once.
+    crate::clock::set_now(Some(start));
     let reply = dispatch(name, a, &mut keys, p);
-    if is_write(name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
+    crate::clock::set_now(None);
+    if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
         p.record_write();
         let signals = shared.signals();
         written_keys(name, a, |k| signals.touch(current, k));
@@ -534,6 +539,29 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
     }
     crate::stats::note_ran(start);
     Some(reply)
+}
+
+/// [`command_flags`] bit: runs with the keyspace held shared ([`run_shared`]).
+const SHARED: u8 = 1;
+/// [`command_flags`] bit: a write ([`is_write`]).
+const WRITE: u8 = 2;
+
+/// What the per-command checks would find for the command at `index`
+/// ([`introspect::command_index`]), computed once: they compare names, and
+/// this runs for every command.
+fn command_flags(index: usize) -> u8 {
+    static FLAGS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(|| {
+        (0..introspect::commands())
+            .map(|i| {
+                let m = introspect::meta_at(i);
+                let name = m.name.to_ascii_uppercase();
+                let name = name.as_bytes();
+                let shared = runs_shared(name) && m.subs.is_empty();
+                (shared as u8 * SHARED) | (is_write(name) as u8 * WRITE)
+            })
+            .collect()
+    })[index]
 }
 
 /// Calls `f` with each key a successful write in the current database may

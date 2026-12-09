@@ -89,23 +89,7 @@ pub fn slots() -> usize {
 /// subcommand's own slot for container commands. `None` for unknown
 /// commands (and unknown subcommands, which count as the container).
 pub fn slot(name: &[u8], a: &Args) -> Option<usize> {
-    // Pipelines mostly repeat one command: remember the last lookup.
-    thread_local! {
-        static LAST: std::cell::RefCell<(Vec<u8>, usize)> = const {
-            std::cell::RefCell::new((Vec::new(), 0))
-        };
-    }
-    let i = LAST.with(|last| {
-        let mut last = last.borrow_mut();
-        if last.0 == name {
-            return Some(last.1);
-        }
-        let i = index(name)?;
-        last.0.clear();
-        last.0.extend_from_slice(name);
-        last.1 = i;
-        Some(i)
-    })?;
+    let i = command_index(name)?;
     let base = offsets()[i];
     let m = &META[i];
     if !m.subs.is_empty() {
@@ -121,6 +105,37 @@ pub fn slot(name: &[u8], a: &Args) -> Option<usize> {
         }
     }
     Some(base)
+}
+
+/// Position in [`META`] of a top-level command (any case).
+pub(super) fn command_index(name: &[u8]) -> Option<usize> {
+    // Pipelines mostly repeat one command: remember the last lookup.
+    thread_local! {
+        static LAST: std::cell::RefCell<(Vec<u8>, usize)> = const {
+            std::cell::RefCell::new((Vec::new(), 0))
+        };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0 == name {
+            return Some(last.1);
+        }
+        let i = index(name)?;
+        last.0.clear();
+        last.0.extend_from_slice(name);
+        last.1 = i;
+        Some(i)
+    })
+}
+
+/// The metadata at a [`command_index`].
+pub(super) fn meta_at(i: usize) -> &'static Meta {
+    &META[i]
+}
+
+/// Number of top-level commands.
+pub(super) fn commands() -> usize {
+    META.len()
 }
 
 /// [`slot_flags`] bit: a read-only command.
@@ -229,8 +244,8 @@ fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
 /// The stripes (see [`crate::db::Store::lock_stripes`]) holding the keys
 /// of a call, or `None` if the call isn't a known command with the right
 /// number of arguments (it then takes the slow path, which reports that).
-pub(super) fn stripe_mask(name: &[u8], a: &Args) -> Option<u64> {
-    let m = find(name)?;
+pub(super) fn stripe_mask(index: usize, a: &Args) -> Option<u64> {
+    let m = &META[index];
     // Container commands (OBJECT, ...) keep their key positions per
     // subcommand; they are rare, so they take the slow path.
     if !m.subs.is_empty() || !arity_ok(m, a.len()) {

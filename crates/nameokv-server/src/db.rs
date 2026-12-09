@@ -194,7 +194,7 @@ impl Part {
     /// Returns the live entry for `key`, deleting it first if it has
     /// expired, and records the access for eviction.
     pub fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
-        let now = Instant::now();
+        let now = crate::clock::now();
         let flags = crate::stats::flags();
         let counting = flags & crate::stats::COUNT_READS != 0;
         // One lookup on the common path; the expired case looks up again.
@@ -273,7 +273,7 @@ impl Part {
         match self.map.index_of(&key).map(|i| &mut self.map.at_mut(i).1) {
             Some(old) => {
                 entry.access =
-                    crate::evict::on_store(entry.access, Some(old.access), Instant::now());
+                    crate::evict::on_store(entry.access, Some(old.access), crate::clock::now());
                 let old_at = old.expires_at();
                 *old = entry;
                 if let Some(old_at) = old_at {
@@ -283,7 +283,7 @@ impl Part {
                 }
             }
             None => {
-                entry.access = crate::evict::on_store(entry.access, None, Instant::now());
+                entry.access = crate::evict::on_store(entry.access, None, crate::clock::now());
                 self.map.push_new((key.into_boxed_slice(), entry));
             }
         }
