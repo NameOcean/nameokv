@@ -464,6 +464,22 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   pipelining doesn't help it at all. Guess (not checked): 10 random stripes
   out of 64 per MSET collide with nearly every other connection's MSET,
   so they run one at a time; see item 6 (more stripes) and profile it.
+- Item 3 (c) done (`94a68f2`, `cdbafcb`, `0f8e739`): thread-per-core is
+  the default. The accept loop hands each connection round-robin to one
+  of `connection-threads` threads (0 = one per CPU of the affinity mask),
+  each running a `current_thread` runtime, pinned to its CPU on Linux; a
+  connection never moves. No `SO_REUSEPORT` needed. Unpinned, unpipelined
+  1000 connections got a worse p99 (1.6 -> 3.7 ms: two threads sharing a
+  core can't hand off work); pinning fixed it. Quick hizir runs against
+  the work-stealing runtime (`cb02b62`; `bench/compare/results/dev-perf/`):
+  GET/SET +14.3% over 36 cases, types +9.9%, none slower, no p99 worse.
+  Unpipelined 50 connections 803k -> 1.20M, p99 0.31 -> 0.07 ms (Valkey io8
+  1.01M / 0.06 ms, Dragonfly 1.0M); unpipelined types +15-20%. Blocking
+  wake-ups, pub/sub and CLIENT KILL across threads checked by hand and by
+  the ioredis/node-redis/go-redis suites. Known trade-off: a client waiting
+  on a slow script (`busy-reply-threshold`) holds its whole thread, as the
+  reference server holds everything. Still open from item 3: (a) the
+  4-branch `select!` per loop turn, (d) io_uring.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
@@ -511,7 +527,8 @@ Ordered by expected gain for the effort:
      use a fixed array or `SmallVec`.
    Expect 15-25% less CPU per command; helps pipelined throughput
    directly and unpipelined latency a little.
-3. **Connection loop and runtime** (unpipelined and many connections;
+3. **Connection loop and runtime** (step (c) done 2026-12-09, see
+   "Progress" above) (unpipelined and many connections;
    medium to large). `server.rs::serve_client` builds a 4-branch
    `tokio::select!` (socket read, inbox, kill `Notify`, idle sleep) and
    reads `live.timeout()` on every loop turn. Steps, measuring each:

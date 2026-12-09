@@ -39,6 +39,9 @@ The first release, still unreleased. Everything below is new.
 - **Performance:** sorted sets on a counted B+tree (O(log n) ranks), one
   hash-ordered table for the keyspace, hashes and sets, with incremental
   resizing, so a growing table never stalls a write (see docs/benchmarks.md).
+  Multi-core: the keyspace is striped so commands on different keys run in
+  parallel, and clients are served thread-per-core (`connection-threads`,
+  one pinned thread per CPU by default).
 - **Packaging:** static Linux binaries (x86_64, aarch64; mimalloc
   underneath), macOS binaries, a container image, a systemd unit.
 - **Upgrades:** a single-file AOF from before 7.0 is moved into the
