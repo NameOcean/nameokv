@@ -460,10 +460,23 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
 - Found: unpipelined at 50 connections our p99 is 0.31-0.37 ms against
   Valkey io8's 0.06-0.08 ms with nearly the same p50 (0.063 vs 0.055):
   a wake-up/scheduling tail, which points at item 3, not CPU.
-- Found: `MSET 10 keys` is 621k unpipelined and 630k with `-P 16`, so
-  pipelining doesn't help it at all. Guess (not checked): 10 random stripes
-  out of 64 per MSET collide with nearly every other connection's MSET,
-  so they run one at a time; see item 6 (more stripes) and profile it.
+- MSET fixed (item 6, `81c1217`, `f8dbba7`): `MSET 10 keys` gained nothing
+  from pipelining (621k / 630k). Profile (`-P 16`, thread-per-core):
+  `Mutex::lock_contended` 22% from `lock_stripes`, 2.7 of 8 cores busy:
+  each MSET holds ~10 of 64 stripes, so concurrent ones nearly always
+  overlap (and on thread-per-core a sleeping thread stalls all its
+  connections). Now 1024 stripes; `StripeMask` keeps up to 15 stripes in a
+  sorted inline list, a heap bitset beyond. A plain 128-byte bitset cost
+  single-key pipelined commands 3-4%; the inline list took that back.
+  Eviction samples and RANDOMKEY pick the first non-empty stripe from a
+  random one (was a weighted walk over all stripes, too slow at 1024).
+  Quick hizir runs against `0f8e739`: MSET `-P 16` 646k -> 1.92M (p99
+  7.4 -> 2.6 ms; Valkey io8 400-620k, Redis io8 up to 835k), unpipelined
+  666k -> 835k; GET/SET -0.6% (36 cases; two 1 KB cases -3 to -4%), other
+  single-key types -0.4 to -2.2%: within the ±2% of quick runs or a small
+  real cost of 64 -> 1024 stripes in cache; recheck with full runs. An empty
+  server uses ~2 MB more (16 databases x 1024 stripes: 1.0 -> 3.1 MB).
+  Not measured yet: memory per key and startup with 1024 stripes.
 - Item 3 (c) done (`94a68f2`, `cdbafcb`, `0f8e739`): thread-per-core is
   the default. The accept loop hands each connection round-robin to one
   of `connection-threads` threads (0 = one per CPU of the affinity mask),
@@ -562,7 +575,9 @@ Ordered by expected gain for the effort:
    its own `SELECT`. Exclusive commands (MULTI/EXEC, scripts, FLUSH*)
    flush all stripe buffers before writing theirs. Rewrite
    (`BGREWRITEAOF`) and the `always` group commit must keep working.
-6. **More stripes for hot keys.** 64 stripes; with a skewed key pattern
+6. **More stripes for hot keys.** (Done 2026-12-09 for multi-key
+   commands: 1024 stripes, see "Progress". The Gaussian-pattern check for
+   single hot keys is still to do.) Was: 64 stripes; with a skewed key pattern
    two hot keys share a stripe more often (`Mutex::lock_contended` was
    1.3% even with uniform keys). Measure with memtier's Gaussian pattern
    (`--key-pattern=G:G`); if it shows contention try 256 or 1024 stripes
