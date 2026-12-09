@@ -557,6 +557,20 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   Quick runs against `1c32de9`: GET/SET +2.5% (1:1 32 B `-P 16` +7 to
   +8%), types +1.1% (SADD `-P 16` +9%), nothing below -1%.
   `profile.sh` now writes `report-annotate.txt` too.
+- Rivals, 2026-12-09 (quick: 1 x 5 s per case; NameoKV `78e6485` run
+  ~30 min before Redis 8.12.2 io8, Valkey 9.2.1 io8, Dragonfly v2.1;
+  `bench/compare/results/dev-perf/*-rivals-78e6485.csv`). Geomean of
+  NameoKV over each: GET/SET (36 cases) Redis io8 +50%, Valkey io8
+  +72%, Dragonfly +41%; types (12) +33% / +70% / +32%. Unpipelined
+  +2 to +26% over every rival (1.10-1.23M ops/s), p99 equal or lower.
+  `-P 16` 32 B: 9.2-10.1M against 3.0-6.5M. Behind in two cases, both
+  one hot key with `-P 16`, all clients on one stripe: ZADD+ZRANGEBYSCORE
+  1.13M vs Redis io8 1.58M (-28%, p99 5.95 vs 2.32 ms) and
+  SADD+SISMEMBER 4.73M vs 6.22M (-24%). Still behind outside speed:
+  memory per string key (128 vs Redis 106, Valkey 81; item 7) and
+  startup (10.2 s vs 6.4-8.7; item 8). Next: one hot key (what Redis
+  io8 does faster on a single thread: the stripe lock handoff between 8
+  threads), and a full run to replace `docs/benchmarks.md`'s first look.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
