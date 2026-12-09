@@ -1,9 +1,27 @@
 name: CI
 
+# Docs-only changes don't run CI, and a newer push to the same branch
+# cancels the run still going for the older one.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "bench/**"
+      - LICENSE
+      - fabfile.py
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "bench/**"
+      - LICENSE
+      - fabfile.py
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -106,9 +124,10 @@ jobs:
         env:
           NAMEOKV_BIN: ${{ github.workspace }}/bin/nameokv-server
 
-  # A short run of each fuzz target on every push, starting from the seed
-  # files; longer runs happen on a schedule (fuzz.yml).
+  # A short run of each fuzz target on pull requests, starting from the
+  # seed files; pushes to main rely on the longer scheduled runs (fuzz.yml).
   fuzz:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

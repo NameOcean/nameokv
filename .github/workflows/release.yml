@@ -9,6 +9,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Build the macOS binaries too (macOS minutes count 10x)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,8 +93,10 @@ jobs:
           path: dist
 
   # Both macOS targets on one runner: macOS runners are scarce, and the
-  # arm64 runner cross-compiles x86_64 and runs it under Rosetta.
+  # arm64 runner cross-compiles x86_64 and runs it under Rosetta. Manual
+  # runs skip it unless asked, since macOS minutes are billed at 10x.
   macos:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.macos
     needs: version
     runs-on: macos-latest
     steps:
