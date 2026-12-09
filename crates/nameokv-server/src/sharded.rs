@@ -91,12 +91,6 @@ impl ShardedRwLock {
         })
     }
 
-    /// Whether a writer is waiting for (or holds) the lock: readers that
-    /// hold it across several commands let go when this is set.
-    pub fn writer_waiting(&self) -> bool {
-        self.writing.load(Ordering::Relaxed)
-    }
-
     fn drained(&self) -> bool {
         self.readers.iter().all(|r| r.0.load(Ordering::SeqCst) == 0)
     }

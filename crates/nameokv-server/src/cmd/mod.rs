@@ -69,48 +69,9 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
 }
 
 /// Runs one command line given as its arguments (name first).
-pub fn execute_command(args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
-    execute_command_held(args, db, client, &mut None)
-}
-
-/// The keyspace kept held shared from one command to the next of a
-/// connection's pipeline, so each command takes only its stripes: taking
-/// and releasing the shared guard are two full barriers per command,
-/// where each waits for the stores before it. Only stripes are taken per
-/// command (keeping those across commands made a hot key's convoy worse:
-/// other connections sleep on them); the shared guard keeps no other
-/// connection out, only a writer, and is let go when one waits.
-pub struct Held<'d> {
-    store: &'d crate::db::Store,
-    shared: crate::db::Shared<'d>,
-    db: usize,
-    uses: u32,
-}
-
-/// Commands run in a row under one shared guard.
-const HELD_USES: u32 = 128;
-
-/// [`execute_command`] for a connection that runs commands back to back:
-/// `held` carries the shared keyspace guard over between them (the caller
-/// drops it before anything else waits).
-pub fn execute_command_held<'d>(
-    mut args: Vec<Vec<u8>>,
-    db: &'d Db,
-    client: &mut Client,
-    held: &mut Option<Held<'d>>,
-) -> Outcome {
+pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
     if args.is_empty() {
         return Outcome::Silent;
-    }
-    // Let go before anything that would wait for the keyspace or for
-    // other holders: a writer waiting, a running script, eviction.
-    if held.as_ref().is_some_and(|h| {
-        h.uses >= HELD_USES
-            || db.writer_waiting()
-            || db.script_control().running()
-            || crate::evict::over_limit(&db.persistence().live)
-    }) {
-        *held = None;
     }
     let name = args[0].to_ascii_uppercase();
     // Unknown commands and unknown subcommands are refused before they
@@ -128,7 +89,7 @@ pub fn execute_command_held<'d>(
         flags |= crate::stats::NO_TOUCH;
     }
     crate::stats::set_flags(flags);
-    let outcome = execute_args(&mut args, name, db, client, held);
+    let outcome = execute_args(&mut args, name, db, client);
     crate::stats::set_flags(0);
     // Timed from when the keyspace lock was taken (commands that don't
     // take it are too quick to time).
@@ -226,13 +187,7 @@ pub fn parse_int(raw: &[u8]) -> Option<i64> {
     parse_i64(raw)
 }
 
-fn execute_args<'d>(
-    args: &mut Vec<Vec<u8>>,
-    name: Vec<u8>,
-    db: &'d Db,
-    client: &mut Client,
-    held: &mut Option<Held<'d>>,
-) -> Outcome {
+fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Client) -> Outcome {
     if name == b"QUIT" {
         return Outcome::Close(Frame::ok());
     }
@@ -266,24 +221,6 @@ fn execute_args<'d>(
             return Outcome::Reply(arity(a, 1, 2, pubsub::ping_subscribed));
         }
     }
-    if matches!(
-        name.as_slice(),
-        b"SUBSCRIBE"
-            | b"PSUBSCRIBE"
-            | b"UNSUBSCRIBE"
-            | b"PUNSUBSCRIBE"
-            | b"PUBLISH"
-            | b"PUBSUB"
-            | b"RESET"
-            | b"CLIENT"
-            | b"MULTI"
-            | b"EXEC"
-            | b"DISCARD"
-            | b"WATCH"
-            | b"UNWATCH"
-    ) {
-        *held = None;
-    }
     match name.as_slice() {
         b"SUBSCRIBE" => return pubsub::subscribe(client, a, false),
         b"PSUBSCRIBE" => return pubsub::subscribe(client, a, true),
@@ -314,7 +251,7 @@ fn execute_args<'d>(
             "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
         ));
     }
-    if let Some(reply) = run_shared(&name, a, db, client, held) {
+    if let Some(reply) = run_shared(&name, a, db, client) {
         return Outcome::Reply(reply);
     }
     if matches!(
@@ -594,52 +531,25 @@ const KEYSPACE_WIDE: &[&[u8]] = &[
 /// Runs a command with the keyspace held shared, locking only the stripes
 /// of its keys, so commands on other keys run at the same time. `None` if
 /// the command needs the keyspace exclusively ([`run_locked`]).
-fn run_shared<'d>(
-    name: &[u8],
-    a: &Args,
-    db: &'d Db,
-    client: &mut Client,
-    held: &mut Option<Held<'d>>,
-) -> Option<Frame> {
-    let shared_mask = introspect::command_index(name).and_then(|index| {
-        let flags = command_flags(index);
-        (flags & SHARED != 0)
-            .then(|| introspect::stripe_mask(index, a))
-            .flatten()
-            .map(|mask| (flags, mask))
-    });
-    let Some((flags, mask)) = shared_mask else {
-        // The exclusive path: nothing may stay held.
-        *held = None;
+fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
+    let index = introspect::command_index(name)?;
+    let flags = command_flags(index);
+    if flags & SHARED == 0 {
         return None;
-    };
+    }
+    let mask = introspect::stripe_mask(index, a)?;
     let p = db.persistence();
     let current = client.db;
+    let shared = db.shared();
+    let store = shared.store(current)?;
     let start = crate::clock::mono_ns();
-    if held.as_ref().is_some_and(|h| h.db != current) {
-        *held = None;
-    }
-    if held.is_none() {
-        let shared = db.shared();
-        // SAFETY: `store` is kept in `Held` with `shared` and never used
-        // after it (the stripe view below is dropped within this call).
-        let store = (unsafe { shared.store_unbound(current) })?;
-        *held = Some(Held {
-            store,
-            shared,
-            db: current,
-            uses: 0,
-        });
-    }
-    let h = held.as_mut().expect("held above");
-    h.uses += 1;
-    let mut keys = h.store.lock_stripes(mask);
+    let mut keys = store.lock_stripes(mask);
     crate::clock::begin_command();
     let reply = dispatch(name, a, &mut keys, p);
     crate::clock::end_command();
     if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
         p.record_write();
-        let signals = h.shared.signals();
+        let signals = shared.signals();
         written_keys(name, a, |k| signals.touch(current, k));
         if let Some(aof) = p.aof() {
             if let Some(entry) = aof_entry(name, a, &reply) {
@@ -651,9 +561,9 @@ fn run_shared<'d>(
         }
     }
     drop(keys);
-    if h.shared.signals().pending() {
-        // Serving blocked clients takes the keyspace exclusively.
-        *held = None;
+    let pending = shared.signals().pending();
+    drop(shared);
+    if pending {
         blocking::serve_ready(&mut db.lock(), db);
     }
     crate::stats::note_ran(start);
