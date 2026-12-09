@@ -364,7 +364,7 @@ impl SharedRun<'_> {
             self.script.set_needs_exclusive();
             return None;
         };
-        if !mask.minus(&self.view.mask()).is_empty() {
+        if !mask.minus(self.view.mask()).is_empty() {
             // A key the script didn't declare. Before any write, starting
             // over exclusively costs nothing; after one, the key's stripe
             // can be taken if that can't deadlock, else the writes are
@@ -414,8 +414,6 @@ impl SharedRun<'_> {
 }
 
 /// Where a script's commands run.
-// One per script run, on the stack: not worth a box for the stripe mask.
-#[allow(clippy::large_enum_variant)]
 enum Target<'a> {
     /// The keyspace held exclusively.
     Locked(&'a mut Keyspace),

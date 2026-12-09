@@ -434,12 +434,27 @@ impl Part {
 /// table still sees evenly spread hashes.
 pub const STRIPES: usize = 1024;
 
-/// A set of stripes (bit `i` = stripe `i`): the ones a command locks.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct StripeMask([u64; STRIPES / 64]);
+/// Stripes a [`StripeMask`] keeps in a sorted inline list before it
+/// switches to a bitset.
+const INLINE_STRIPES: usize = 15;
+
+/// A set of stripes: the ones a command locks. Most commands touch one
+/// stripe or a few, so up to [`INLINE_STRIPES`] are kept as a small sorted
+/// list (no allocation, cheap to copy and walk); more switch to a bitset
+/// of every stripe on the heap.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct StripeMask {
+    n: u8,
+    small: [u16; INLINE_STRIPES],
+    big: Option<Box<[u64; STRIPES / 64]>>,
+}
 
 impl StripeMask {
-    pub const EMPTY: StripeMask = StripeMask([0; STRIPES / 64]);
+    pub const EMPTY: StripeMask = StripeMask {
+        n: 0,
+        small: [0; INLINE_STRIPES],
+        big: None,
+    };
 
     /// Just stripe `i`.
     pub fn of(i: usize) -> StripeMask {
@@ -457,67 +472,103 @@ impl StripeMask {
         m
     }
 
-    #[inline]
-    pub fn insert(&mut self, i: usize) {
-        self.0[i / 64] |= 1 << (i % 64);
+    fn inline(&self) -> &[u16] {
+        &self.small[..self.n as usize]
     }
 
-    #[inline]
+    pub fn insert(&mut self, i: usize) {
+        if let Some(big) = &mut self.big {
+            big[i / 64] |= 1 << (i % 64);
+            return;
+        }
+        let at = match self.inline().binary_search(&(i as u16)) {
+            Ok(_) => return,
+            Err(at) => at,
+        };
+        let n = self.n as usize;
+        if n == INLINE_STRIPES {
+            let mut big = Box::new([0u64; STRIPES / 64]);
+            for &j in self.inline() {
+                big[j as usize / 64] |= 1 << (j % 64);
+            }
+            big[i / 64] |= 1 << (i % 64);
+            self.big = Some(big);
+            self.n = 0;
+            return;
+        }
+        self.small.copy_within(at..n, at + 1);
+        self.small[at] = i as u16;
+        self.n += 1;
+    }
+
     pub fn contains(&self, i: usize) -> bool {
-        self.0[i / 64] & (1 << (i % 64)) != 0
+        match &self.big {
+            Some(big) => big[i / 64] & (1 << (i % 64)) != 0,
+            None => self.inline().contains(&(i as u16)),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|&w| w == 0)
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.0.iter().map(|w| w.count_ones() as usize).sum()
+        match &self.big {
+            Some(big) => big.iter().map(|w| w.count_ones() as usize).sum(),
+            None => self.n as usize,
+        }
     }
 
     /// The stripes in `self` but not in `other`.
     pub fn minus(&self, other: &StripeMask) -> StripeMask {
-        let mut m = *self;
-        m.0.iter_mut().zip(other.0).for_each(|(a, b)| *a &= !b);
+        let mut m = StripeMask::EMPTY;
+        self.iter()
+            .filter(|&i| !other.contains(i))
+            .for_each(|i| m.insert(i));
         m
     }
 
     /// The stripes below `top`.
     pub fn below(&self, top: usize) -> StripeMask {
-        let mut m = *self;
-        for (w, word) in m.0.iter_mut().enumerate() {
-            let start = w * 64;
-            if top <= start {
-                *word = 0;
-            } else if top < start + 64 {
-                *word &= (1u64 << (top - start)) - 1;
-            }
-        }
+        let mut m = StripeMask::EMPTY;
+        self.iter()
+            .take_while(|&i| i < top)
+            .for_each(|i| m.insert(i));
         m
     }
 
     /// One past the highest stripe (0 if empty).
     pub fn top(&self) -> usize {
-        self.0
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, w)| **w != 0)
-            .map_or(0, |(i, w)| i * 64 + 64 - w.leading_zeros() as usize)
+        match &self.big {
+            Some(big) => big
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, w)| **w != 0)
+                .map_or(0, |(i, w)| i * 64 + 64 - w.leading_zeros() as usize),
+            None => self.inline().last().map_or(0, |&i| i as usize + 1),
+        }
     }
 
     /// The stripes, lowest first.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().enumerate().flat_map(|(w, &word)| {
-            let mut bits = word;
-            std::iter::from_fn(move || {
-                (bits != 0).then(|| {
-                    let i = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    w * 64 + i
+        let small = self
+            .big
+            .is_none()
+            .then(|| self.inline().iter().map(|&i| i as usize));
+        let big = self.big.iter().flat_map(|big| {
+            big.iter().enumerate().flat_map(|(w, &word)| {
+                let mut bits = word;
+                std::iter::from_fn(move || {
+                    (bits != 0).then(|| {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        w * 64 + i
+                    })
                 })
             })
-        })
+        });
+        small.into_iter().flatten().chain(big)
     }
 }
 
@@ -806,8 +857,8 @@ pub struct StripeView<'a> {
 
 impl<'a> StripeView<'a> {
     /// The stripes held.
-    pub fn mask(&self) -> StripeMask {
-        self.mask
+    pub fn mask(&self) -> &StripeMask {
+        &self.mask
     }
 
     /// Also locks the stripes in `mask`, for a script that reached past
@@ -1533,6 +1584,30 @@ mod tests {
             StripeMask::of_keys([b"a".as_slice(), b"a"]),
             StripeMask::of(stripe_of(b"a"))
         );
+        // Past the inline list: a bitset, same answers.
+        let mut many = StripeMask::EMPTY;
+        let picks: Vec<usize> = (0..40).map(|k| (k * 37 + 5) % STRIPES).rev().collect();
+        for &i in &picks {
+            many.insert(i);
+            many.insert(i);
+        }
+        let mut sorted = picks.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(many.iter().collect::<Vec<_>>(), sorted);
+        assert_eq!(many.len(), sorted.len());
+        assert_eq!(many.top(), sorted.last().unwrap() + 1);
+        let cut = sorted[sorted.len() / 2];
+        assert_eq!(
+            many.below(cut).iter().collect::<Vec<_>>(),
+            sorted
+                .iter()
+                .copied()
+                .filter(|&i| i < cut)
+                .collect::<Vec<_>>()
+        );
+        assert!(many.minus(&many).is_empty());
+        assert!(sorted.iter().all(|&i| many.contains(i)));
     }
     use std::time::Duration;
 
