@@ -164,6 +164,192 @@ the reference server.
       machine (2.5-6.4 ms, reference 3.5-10.6 ms; p99 equal), so the docs
       now quote p99.
 
+## Next: performance (started 2026-12-09)
+
+Goal: launch with the claim "fast in most areas" backed by the hizir
+comparison (`docs/benchmarks.md`, "Comparison"). Every number below is from
+hizir: server on cores 0-7, memtier on the other CCD, 200 connections.
+
+**Done so far (2026-12-09).**
+- foldhash instead of SipHash, one table lookup in `Store::get`/`set`,
+  cheaper eviction clock (commit `915aeeb`).
+- Striped keyspace (`106510b`, `1f9f1b3`, `2d49110`): each database is 64 stripes (`db.rs`:
+  `Store`, `Part`, `Stripe`, `stripe_of` = low 6 bits of `scan::hash`).
+  The keyspace sits behind an `RwLock` (`Db::lock` = exclusive,
+  `Db::shared` = shared). Commands whose keys are all in their arguments
+  run in `cmd/mod.rs::run_shared`: keyspace shared, only their keys'
+  stripes locked (`Store::lock_stripes`, a bit mask, locked lowest first),
+  command code sees them through the `Keys` trait (`StripeView`).
+  Everything else (`KEYSPACE_WIDE`, `NEEDS_WHOLE_DB`, blocking commands,
+  container commands such as OBJECT, MULTI/EXEC, scripts) still takes the
+  keyspace exclusively through `run_locked`. WATCH/blocked-client state
+  lives in `Signals` (own mutex, atomic counters so writes skip it).
+- Result, GET/SET 1:10, 32 B, 1M keys: `-P 16` 955k -> 5.37M ops/s
+  (Dragonfly 5.15M, Valkey io8 3.66M); unpipelined 707k -> 910k (Valkey
+  io8 1.03M, Dragonfly 1.05M).
+
+Benchmarking rules for whoever picks up a task below:
+- `fab bench-build` builds the local `HEAD` (pushed) into
+  `/opt/kvbench/nameokv-dev`; `fab bench-run --workload types --servers
+  "nameokv-dev valkey-io8 dragonfly" --quick` compares; `fab bench-profile
+  --variant nameokv-dev --args "<memtier args>"` records a perf profile
+  (reports under `/opt/kvbench/profiles/`). See the KB runbook
+  `runbooks/kvbench-hizir.md`.
+- hizir has **one** `nameokv-dev` slot and one benchmark at a time: two
+  agents must not build or run there at the same time (one would measure
+  the other's binary). Check `fab bench-status` first and take turns.
+- `cargo test --release`, `cargo clippy --release` clean, and the client
+  suites (`compat/run.sh ioredis node-redis go-redis`, plus redis-py /
+  celery / sidekiq where installed) before each push. Commit + push after
+  every working step.
+
+### Task A: Lua scripts (EVAL/EVALSHA) fast and parallel
+
+Where we stand (2026-12-08, before the striped keyspace): `EVALSHA` doing
+INCR+EXPIRE on one key (`bench/compare/run.sh`, "Rate limiter") reached
+254k ops/s unpipelined (Valkey io8 637k, Redis io8 773k, Dragonfly 839k)
+and 348k with `-P 16` (Dragonfly 2.32M), using ~2.7 cores. Re-measure
+first: the `types` workload on the current build gives the new baseline.
+
+Why it is slow:
+1. **Everything is serialized twice.** `EVAL*` is in `KEYSPACE_WIDE`
+   (`cmd/mod.rs`), so it takes the keyspace exclusively, stopping every
+   parallel command. And there is one Lua state behind one mutex
+   (`db.scripting()`, `script/mod.rs` `Engine::lock`), so scripts never run
+   in parallel even with each other.
+2. **Per-`redis.call` overhead** (`cmd/script.rs::call`): argument
+   strings copied into fresh `Vec`s, the name uppercased twice,
+   `table::arity_of` lookup, `NOSCRIPT.contains`, `may_write` (linear scan
+   of `WRITE_COMMANDS`), `normalize_relative_expiry` (moves the Vec),
+   `run_locked` (a long name `match` before `dispatch`), then `to_lua`.
+   `set_args` builds new KEYS/ARGV tables per call.
+
+What to do, in this order (measure after each step with a profile):
+1. **Cut per-call overhead.** Use `introspect::command_index` +
+   `command_flags` (`cmd/mod.rs`, computed once per command) instead of the
+   name lists; uppercase once; reuse the argv buffers and the KEYS/ARGV
+   tables; call `dispatch` directly for commands `run_shared` would accept
+   instead of going through `run_locked`'s match. Target: the remaining
+   profile is dominated by Lua itself and the command bodies.
+2. **A pool of Lua states** instead of one: one per runtime worker thread
+   (or N = available_parallelism), each with the same libraries and
+   `redis` table. The script cache (`SCRIPT LOAD`, sha -> source + flags)
+   stays shared; each state compiles a sha lazily on first use.
+   `SCRIPT FLUSH` must clear every state; `SCRIPT KILL` / `BUSY` (the
+   `Control` in `script/mod.rs`) must track running scripts per state, not
+   one global "running" flag (`wait_for_script` in `cmd/mod.rs` and
+   `Db::try_lock` read it).
+3. **Run scripts on the shared path.** A script gets the keyspace shared
+   plus the stripes of its declared `KEYS` (`introspect::stripe_mask`
+   already handles `eval`'s numkeys). `redis.call` then runs on that
+   `StripeView` like `run_shared` does (write signalling via `Signals`,
+   AOF feed under the stripe lock; keep the script's MULTI/EXEC wrapping
+   in the AOF that `client.script_multi` does today).
+   - **Undeclared keys.** Standalone Redis lets scripts touch keys not in
+     `KEYS`, and real libraries do it (BullMQ builds keys from a prefix in
+     `KEYS[1]`). Dragonfly refuses them by default
+     (`--default_lua_flags=allow-undeclared-keys` to allow). We must stay
+     compatible: when a script touches a key outside its stripes and has
+     **not written yet**, abort the run (nothing changed), remember its
+     sha as "needs exclusive", and rerun it on the exclusive path; later
+     calls of that sha go exclusive directly. If it **has already written**,
+     a key in a stripe above every held one can be locked in order
+     (safe); otherwise an ordered lock is impossible: design the fallback
+     (e.g. an undo log for the writes so far, then rerun exclusively) and
+     write the reasoning down. Never leave a half-run script's writes.
+   - `SELECT` inside a script, `redis.call` of a keyspace-wide command
+     (FLUSHALL, KEYS, SCAN, ...), `#!lua flags=no-writes` and
+     `allow-oom`, `EVAL_RO`: all must keep today's behaviour; anything
+     that can't run on a `StripeView` triggers the same "rerun
+     exclusively" path.
+   - Blocking commands are already refused inside scripts; keep it.
+4. **Tests**: scripts touching undeclared keys (before and after a write),
+   two scripts on different keys running at the same time (a test like
+   `db::tests::shared_and_exclusive`), SCRIPT KILL of a long script while
+   others run, SCRIPT FLUSH with several states, AOF replay of a script's
+   writes, WATCH invalidation by a script write. The existing script tests
+   in `cmd/tests.rs` and the compat suites (BullMQ is allowed to fail on
+   streams only; Sidekiq and Celery use Lua) must pass.
+
+Done when: EVALSHA INCR+EXPIRE unpipelined at or above Valkey io8, and
+with `-P 16` within 20% of Dragonfly or better; numbers and the
+undeclared-key rule written in `docs/benchmarks.md` and the docs on
+scripting.
+
+### Task B: Hashes (speed and memory: compact small hashes)
+
+Where we stand (2026-12-08, before the striped keyspace): HSET+HGET, one
+field per key, 1M keys: 515k ops/s unpipelined (Valkey io8 1.02M,
+Dragonfly 1.03M); `-P 16` 632k (Valkey io8 2.16M, Dragonfly 4.53M; part of
+that was the old global lock, so re-measure first). Memory: 1M hashes of
+10 x 32 B fields cost **1,615 RSS bytes per key** (Redis 505, Valkey 511,
+Dragonfly 530).
+
+Why: a hash is `Value::Hash(Box<Dict>)` (`db.rs`) and `Dict` is a full
+open-addressing `Table<(Vec<u8>, Vec<u8>)>` (`table.rs`, `struct Dict`)
+from the first field. One small hash = the Box, the table's arrays, and
+two heap `Vec`s per field (24 B header + allocation each). Redis/Valkey
+keep hashes up to `hash-max-listpack-entries` (512) fields of at most
+`hash-max-listpack-value` (64) bytes in one contiguous listpack.
+
+What to do:
+1. **Compact encoding inside `Dict`.** Make `Dict` an enum: `Packed` (one
+   contiguous buffer, e.g. `Vec<u8>` or `Box<[u8]>` of length-prefixed
+   field/value pairs, varint lengths, linear search) and `Table` (today's).
+   Start packed; convert to `Table` when the field count passes the
+   entries limit or a field/value passes the value limit; never convert
+   back (as Redis). Defaults 512/64 like Redis 8, or lower if profiling
+   shows linear search hurting at 512 (Dragonfly and Valkey both use a
+   listpack here; measure HGET on a 500-field hash).
+2. **API change.** `Dict` hands out `&Vec<u8>` today (`get`, `get_mut`,
+   `iter`, `keys`, `values`, `at`, `random`, `scan`, `FieldRef`). A packed
+   buffer can only give `&[u8]`; switch the API to `&[u8]` and replace
+   `get_mut` with update methods (`HINCRBY`, `HINCRBYFLOAT`, `HSETNX`,
+   `HSET` overwrite). Callers: `cmd/hash.rs`, `cmd/keys.rs` (OBJECT
+   ENCODING, COPY, DUMP/RESTORE), `cmd/memory.rs`, `cmd/scan.rs`
+   (`hscan`), `rdb/encode.rs`, `rdb/decode.rs`, `rdb/tests.rs`, `db.rs`.
+3. **Behaviour to keep / fix.**
+   - `HSCAN` on a packed hash returns everything with cursor 0 (as Redis
+     does for listpacks); `HRANDFIELD` with negative and positive counts.
+   - `OBJECT ENCODING` must report the real encoding (`listpack` vs
+     `hashtable`); `cmd/keys.rs::encoding` guesses it from sizes today.
+   - `MEMORY USAGE` / `INFO memory` accounting (`cmd/memory.rs`, the
+     `Hash` arm, `table_bytes`).
+   - Config: `hash-max-listpack-entries` / `-value` (and the `ziplist`
+     aliases) are accepted and ignored in `conffile.rs`; wire them to the
+     live config (`CONFIG GET/SET` too) and use them for the conversion.
+   - RDB: write small hashes as `RDB_TYPE_HASH_LISTPACK` (16) so files
+     stay compatible and load faster; reading already accepts it
+     (`rdb/decode.rs`, `TYPE_HASH_LISTPACK`), so loading can keep the
+     packed bytes' contents without building a table. Round-trip tests with Redis-written files.
+   - Field expiry (`HSETEX`/`HGETEX`, `cmd/hash.rs`) doesn't store per-field
+     deadlines today; keep that as is, but don't design the packed format
+     so that adding them later needs a rewrite (Redis converts hashes with
+     field TTLs to `listpackex` / hashtable).
+4. **Avoid the double allocation.** `Value::Hash(Box<Dict>)` plus a packed
+   buffer is two allocations for a one-field hash. Check `size_of::<Value>()`
+   and the table slot size: if `Dict::Packed(Box<[u8]>)` fits without the
+   outer Box, drop it; otherwise measure which costs less.
+5. **Same idea, optional:** small sets (`Members`: Redis uses intset /
+   listpack) and small sorted sets (`ZSet`: listpack up to 128) have the
+   same per-element overhead. Do hashes first; note numbers for the others.
+6. **Tests**: conversion at the limits (entries and value length, both
+   directions of HSET growth, HINCRBYFLOAT pushing a value past 64 B),
+   every hash command on both encodings (run the existing hash tests twice,
+   once with limits 0 so everything is a table), RDB round trip of both,
+   DUMP/RESTORE, OBJECT ENCODING, CONFIG SET of the limits at runtime
+   (affects new conversions only).
+
+Done when: `fab bench-run --workload memory` shows 1M hashes of 10 x 32 B
+at or below ~550 B/key, HSET+HGET unpipelined at or above Valkey io8 and
+`-P 16` at or above Valkey io8, no command slower than today on big
+hashes; numbers in `docs/benchmarks.md`.
+
+Tasks A and B touch different files (A: `cmd/script.rs`, `script/`,
+`cmd/mod.rs`; B: `table.rs`, `cmd/hash.rs`, `cmd/keys.rs`,
+`cmd/memory.rs`, `rdb/`, `conffile.rs`, `db.rs::Value`), so they can run
+side by side in separate branches; only hizir has to be shared in turns.
+
 ## Next: comparative benchmark (planned 2026-12-08, first look done)
 
 Status 2026-12-09: set up on hizir (`bench/compare/`, `fabfile.py`: `fab
