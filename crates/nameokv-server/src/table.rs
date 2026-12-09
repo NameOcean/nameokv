@@ -31,6 +31,9 @@ const SCAN_ALL: usize = 128;
 const CHUNK: usize = 1024;
 /// Slot arrays up to this many homes are resized in one go.
 const SYNC_RESIZE: usize = 1 << 12;
+/// Slots added at a time past the last home, when a run of slots
+/// overflows the array's end (usually by one or two).
+const TAIL: usize = 8;
 /// Old homes moved per write while a resize is in progress.
 const MIGRATE_STEP: usize = 16;
 
@@ -69,8 +72,10 @@ impl<V> Keyed for (Arc<[u8]>, V) {
 }
 
 /// Entries in chunks of [`CHUNK`]: indexes are stable and growing never
-/// copies what's there. The first chunk grows like a `Vec`, so small
-/// tables stay small.
+/// copies more than one chunk. Each chunk grows like a `Vec` up to
+/// [`CHUNK`], so small tables stay small and the last chunk of a big one
+/// doesn't hold a full chunk's worth of room (a keyspace has 1024 tables,
+/// one per stripe).
 #[derive(Debug, Clone)]
 struct Chunks<T> {
     chunks: Vec<Vec<T>>,
@@ -97,11 +102,7 @@ impl<T> Chunks<T> {
 
     fn push(&mut self, item: T) {
         if self.len % CHUNK == 0 {
-            self.chunks.push(if self.len == 0 {
-                Vec::new()
-            } else {
-                Vec::with_capacity(CHUNK)
-            });
+            self.chunks.push(Vec::new());
         }
         self.chunks.last_mut().expect("a chunk").push(item);
         self.len += 1;
@@ -190,6 +191,16 @@ impl Slots {
         1 << self.bits
     }
 
+    /// Appends past the last home. A plain `push` on a full array would
+    /// double its capacity for a slot or two: across many tables (a
+    /// keyspace of 1024 stripes) that cost ~4 bytes per key.
+    fn push(&mut self, s: Slot) {
+        if self.s.len() == self.s.capacity() {
+            self.s.reserve_exact(TAIL);
+        }
+        self.s.push(s);
+    }
+
     fn home(&self, h: u32) -> usize {
         if self.bits == 0 {
             0
@@ -221,7 +232,7 @@ impl Slots {
             i += 1;
         }
         if i == self.s.len() {
-            self.s.push(new);
+            self.push(new);
             return;
         }
         if is_free(self.s[i]) {
@@ -231,7 +242,7 @@ impl Slots {
         let gap = (i + 1..self.s.len())
             .find(|&j| is_free(self.s[j]))
             .unwrap_or_else(|| {
-                self.s.push(0);
+                self.push(0);
                 self.s.len() - 1
             });
         self.s.copy_within(i..gap, i + 1);
@@ -276,7 +287,7 @@ impl Slots {
             // its home or right after the previous one.
             let at = t.home(slot_hash(s)).max(next);
             if at == t.s.len() {
-                t.s.push(s);
+                t.push(s);
             } else {
                 t.s[at] = s;
             }
@@ -706,6 +717,28 @@ impl<T: Keyed + PartialEq> PartialEq for Table<T> {
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+
+    /// A run of slots past the last home adds a few slots, not a second
+    /// array's worth (a `Vec` doubling on a full array did that to about a
+    /// third of the tables).
+    #[test]
+    fn overflowing_the_last_home_adds_a_tail_only() {
+        let mut overflowed = 0;
+        for t in 0..300 {
+            let mut table: Table<(Vec<u8>, u32)> = Table::default();
+            for i in 0..3000u32 {
+                table.insert((format!("t{t}-k{i}").into_bytes(), i));
+            }
+            let homes = table.slots.homes();
+            overflowed += usize::from(table.slots.s.len() > homes);
+            assert!(
+                table.slots.s.capacity() <= homes + 4 * TAIL,
+                "{} slots of capacity for {homes} homes",
+                table.slots.s.capacity()
+            );
+        }
+        assert!(overflowed > 0, "no table ran past its last home");
+    }
 
     #[test]
     fn behaves_like_a_map() {
