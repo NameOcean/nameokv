@@ -1,0 +1,87 @@
+# NameoKV — release preparation (v0.1.0)
+
+Written 2026-12-09. The 14 MVP items in TODO.md are done; nothing has been
+tagged yet and the repository is private. This is what stands between the
+current `main` and a first release we use ourselves, in order.
+
+## 1. Release gate
+
+- [ ] **Sidekiq compat job fails now and then.** On 2026-12-09 it failed at
+  `6af8554`, `5953263` and `8f27ef1` and passed on the runs after:
+  `sidekiq_e2e.rb:41: check failed: processed count 10` (12 expected).
+  Likely a race in the test: Sidekiq writes its processed counter
+  periodically, and the faster server reaches the check before the
+  next write. Prove it (reproduce, or read Sidekiq's stats flush), then
+  wait for the count in the test instead of checking it once. If it is a
+  server bug, fix that instead. CI must be green except BullMQ, which is
+  an allowed failure until streams exist.
+- [ ] **24-hour soak on hizir** (`scripts/soak.py`, AOF on, 8 workers).
+  Never run for 24 hours; the 12-minute local run is from 2026-12-08,
+  before the striped keyspace, thread-per-core connections, the sharded
+  keyspace lock, the TSC command timer and per-thread counters. Pass:
+  RSS and `used_memory` flat after warm-up, no errors, data intact after a
+  restart (RDB and AOF both load), no crash. Coordinate with the
+  benchmark rule: one load on hizir at a time.
+- [ ] **Remeasure the growth latency** (TODO.md item 11: 0.25 ms worst-case
+  `SET` while growing to 4M keys) on hizir instead of a busy laptop.
+
+## 2. Documentation
+
+- [ ] **Full benchmark run** on hizir (whole matrix, 3 x 60 s; several
+  hours) with Redis, Redis io8, Valkey, Valkey io8, Dragonfly and the
+  release candidate; replace the 2026-12-08 "first look" in
+  `docs/benchmarks.md` (written when NameoKV used 1-1.5 cores). Include
+  memory per key and startup, and say plainly where NameoKV is behind:
+  one hot key with pipelining (Redis io8 faster), memory per string key,
+  startup time.
+- [ ] **CHANGELOG.md**: the 2026-12-09 work under Unreleased (striped
+  keyspace with 1024 stripes, thread-per-core connections and the
+  `connection-threads` directive, the string memory fix, the speed
+  changes) and the known limits (no streams/BullMQ, replication, TLS, ACL
+  users, keyspace notifications, cluster).
+- [ ] **README.md**: check the command count, the supported-libraries list
+  and the benchmark summary against the new numbers.
+- [ ] Regenerate `docs/commands.md` (`scripts/gen_command_docs.py`) if any
+  command changed.
+
+## 3. Tag v0.1.0
+
+- [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
+  push the tag; `.github/workflows/release.yml` publishes the Linux
+  (x86_64, aarch64) and macOS binaries with SHA256SUMS and the image on
+  `ghcr.io/nameocean/nameokv`. Private while the repository is.
+- [ ] If the macOS job isn't picked up again (runner capacity, seen
+  2026-12-08): `gh run rerun --failed`, or pin `macos-15`.
+- [ ] Check the published artifacts: download, verify the checksums,
+  start the binary and the image, `INFO server` shows the version and the
+  commit.
+
+## 4. First real use (dogfooding)
+
+- [ ] Choose the first workload with the user: low risk, one we already run
+  on Redis (a project's cache, or a Celery broker).
+- [ ] **A deploy path that follows our rule** (edit locally, commit, push,
+  `fab deploy`; never by hand on a server): a `fab deploy` task that
+  installs the released binary (or image) with `packaging/nameokv.service`
+  and the config from the repo, and restarts it through systemd.
+- [ ] Config for the first host: `appendonly yes`, `appendfsync
+  everysec`, `requirepass`, `maxmemory` and a policy if it is a cache,
+  `bind` and protected mode for the host's network.
+- [ ] Migrate with `docs/migration.md` (copy the RDB, or `MIGRATE` live)
+  and keep a way back: NameoKV's RDB and AOF load in Redis, so rolling back
+  is copying the files back.
+- [ ] Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
+  errors. Write what we learn to the KB.
+
+## 5. Public launch (the user decides when)
+
+- [ ] Make the repository public (the release and the image become public
+  with it), and decide on announcing it.
+
+## Not blocking the release
+
+From TODO.md "After MVP", in order of how many users each unblocks:
+streams (BullMQ), keyspace notifications, TLS, ACL users, replication
+(zero-downtime migration from Redis), hash field TTLs, client-side
+caching, cluster; and the open speed and memory items (TODO.md task C:
+memory per string key, startup, the rest of item 2).
