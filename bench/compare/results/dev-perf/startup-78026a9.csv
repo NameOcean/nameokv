@@ -1,0 +1,7 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,1,,,,,,,,10.21,seconds
+startup,nameokv-dev,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,2,,,,,,,,10.23,seconds
+startup,nameokv-dev,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,3,,,,,,,,10.22,seconds
+startup,nameokv-dev,keys after load,3,,,,,,,,20000000,keys

@@ -476,7 +476,15 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   single-key types -0.4 to -2.2%: within the ±2% of quick runs or a small
   real cost of 64 -> 1024 stripes in cache; recheck with full runs. An empty
   server uses ~2 MB more (16 databases x 1024 stripes: 1.0 -> 3.1 MB).
-  Not measured yet: memory per key and startup with 1024 stripes.
+  Full hizir runs, 64 (`0f8e739`) vs 1024 stripes (`f8dbba7`, `78026a9`),
+  medians of 3: memory per key the same for every type (strings 142 RSS
+  / 122 `used_memory`, hashes 507/459 vs 509/460, sets 505/431, intsets
+  165-167/140-141, zsets 507/444); startup of the 20M-key RDB 10.4 s vs
+  10.2 s (a first 1024 run spread 10.5-13.0 s; rerun 10.21-10.23 s).
+- Found while at it: strings RSS is 142 B/key on both, against 131 at
+  `2db4366` (`used_memory` 119-120 -> 122). It came between those builds,
+  most likely with thread-per-core (keys allocated on 8 threads' heaps);
+  not checked. Matters for item 7 (memory per string key).
 - Item 3 (c) done (`94a68f2`, `cdbafcb`, `0f8e739`): thread-per-core is
   the default. The accept loop hands each connection round-robin to one
   of `connection-threads` threads (0 = one per CPU of the affinity mask),
