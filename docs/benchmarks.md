@@ -144,6 +144,42 @@ Data types, 200 connections (ops/s):
 Single runs: treat differences under ~10% as noise. The full run (3 x 60 s)
 is still to do and will replace both tables.
 
+### Lua scripts in parallel (2026-12-09)
+
+Until `602428c`, `EVAL`/`EVALSHA` took the keyspace exclusively and all
+scripts shared one Lua state, so a script never ran beside anything else.
+Now there is one Lua state per core, and a script runs with the keyspace
+held shared and only its declared `KEYS`' stripes locked, like any other
+command on its keys. `da2fbcd` then trimmed the per-call path (one atomic
+load for the `BUSY` check, a four-entry command lookup cache, reused
+buffers).
+
+How undeclared keys are handled (scripts may still use them, as in
+standalone Redis): a script that reaches past its `KEYS`, calls a
+keyspace-wide command (`SELECT`, `KEYS`, `SCAN`, `DBSIZE`, `FLUSHALL`,
+`PUBLISH`, ...) or writes to a value too big to save cheaply (over 128
+elements or 64 KB) moves to the exclusive path, and that script stays
+there from then on. If it hasn't written yet, it simply starts over. If it
+has, a key in a stripe above all the ones it holds is locked in order
+(that can't deadlock); a lower stripe is only tried, and if it is busy the
+writes made so far are undone from the old values saved before each write,
+then the script starts over exclusively. Waiting for a lower stripe could
+deadlock with a command that holds it and waits for one of ours, which is
+why it is never waited for. Writes reach the AOF as one `MULTI`/`EXEC`
+when the script ends, so an undone run leaves nothing in the log either.
+
+`EVALSHA` doing INCR+EXPIRE on one key (the rate limiter case), quick run,
+same machine and settings as above (ops/s). Raw CSVs in
+`bench/compare/results/dev-lua/`:
+
+| | NameoKV `2d49110` | `602428c` | `da2fbcd` | Valkey io8 | Dragonfly |
+|---|---:|---:|---:|---:|---:|
+| no pipelining | 334k | 769k | **809k** | 673k | 869k |
+| `-P 16` | 371k | 2.58M | **2.85M** | 896k | 2.62M |
+
+Server CPU with `-P 16` went from ~1.4 to ~6.3 of the 8 cores. The other
+cases of the `types` workload didn't change (within noise).
+
 ### What it means for NameoKV
 
 - Pipelined traffic: NameoKV is now the fastest of the four for GET/SET,
@@ -152,11 +188,10 @@ is still to do and will replace both tables.
 - Unpipelined traffic: 90-95% of Valkey io8 and Dragonfly for most
   commands (the client's round trips set the pace there), ahead on MSET and
   the single-key sorted set.
-- Still weak: Lua scripts (EVALSHA about 40-50% unpipelined, 15% of
-  Dragonfly pipelined: scripts take the whole keyspace and share one Lua
-  state), MULTI/EXEC pipelined (85% of Valkey), and memory for small hashes
-  (three times the others, measured 2026-12-08). Both are tasks in
-  TODO.md ("Next: performance").
+- Lua scripts: no longer weak since `602428c` (see above): EVALSHA is
+  ahead of Valkey io8 unpipelined and level with Dragonfly pipelined.
+- Still weak: MULTI/EXEC pipelined (85% of Valkey), and memory for small
+  hashes (three times the others, measured 2026-12-08; TODO.md task B).
 
 ## Laptop measurements (M3 Max)
 

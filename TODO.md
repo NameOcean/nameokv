@@ -205,7 +205,35 @@ Benchmarking rules for whoever picks up a task below:
 
 ### Task A: Lua scripts (EVAL/EVALSHA) fast and parallel
 
-Where we stand: `EVALSHA` doing INCR+EXPIRE on one key
+**Done 2026-12-09** (`602428c`, `da2fbcd`). EVALSHA INCR+EXPIRE, quick
+hizir run: 809k unpipelined (Valkey io8 673k, Dragonfly 869k), 2.85M with
+`-P 16` (Dragonfly 2.62M); numbers and the undeclared-key rule are in
+`docs/benchmarks.md` ("Lua scripts in parallel") and the README's
+scripting section. What was done:
+- A pool of Lua states (one per core, `script/mod.rs` `Engine::acquire`),
+  shared script cache, each state compiling on first use; `SCRIPT FLUSH`
+  and EVAL-cache eviction mark scripts dead. `Controls` tracks each state
+  for `BUSY`/`SCRIPT KILL` (KILL stops the slow scripts only); the hook
+  counts slow scripts so the per-command check is one atomic load.
+- `cmd/script.rs::eval_shared`: keyspace shared, then a Lua state, then
+  the `KEYS` stripes. Undeclared keys, keyspace-wide commands (incl.
+  `SELECT`, `PUBLISH`) and writes to values over 128 elements / 64 KB move
+  the run to the exclusive path (`Script::needs_exclusive` remembers it).
+  After a write: higher stripes are locked in order, lower ones only tried
+  (`StripeView::extend`); on failure the undo log (old values saved before
+  each write) is applied first. Writes reach the AOF as one batch
+  (`Aof::feed_batch`) at the end, under the stripe locks.
+- `redis.call`: per-command flags (`CmdInfo`) computed once, reused
+  argument and name buffers, `dispatch` called directly; the
+  command-index cache keeps four entries.
+- Not done: reusing the KEYS/ARGV tables (~3% of the pipelined profile;
+  a reused table would keep fields a script added to it). In the profile
+  that is left, allocation (~12%), mlua value handling and Lua itself
+  dominate.
+
+The plan as it was written:
+
+Where we stood: `EVALSHA` doing INCR+EXPIRE on one key
 (`bench/compare/run.sh`, "Rate limiter"), after the striped keyspace
 (2026-12-09 quick run): 334k ops/s unpipelined (Valkey io8 673k, Dragonfly
 869k) and 371k with `-P 16` (Valkey io8 896k, Dragonfly 2.62M), using
