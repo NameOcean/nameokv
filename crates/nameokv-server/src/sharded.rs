@@ -126,22 +126,14 @@ impl Drop for WriteGuard<'_> {
 
 /// A counter added to on every thread and read rarely: each thread adds
 /// on its own cache line, reads sum the shards.
+#[derive(Default)]
 pub struct ShardedCounter {
     shards: [Padded<AtomicU64>; SHARDS],
 }
 
-impl Default for ShardedCounter {
-    fn default() -> Self {
-        ShardedCounter {
-            shards: std::array::from_fn(|_| Padded::default()),
-        }
-    }
-}
-
 impl ShardedCounter {
     pub fn add(&self, n: u64) {
-        let shard = my_shard();
-        crate::stats::bump(&self.shards[shard].0, n, shard);
+        self.shards[my_shard()].0.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Takes `n` off the total (it may go "below zero" in one shard; the

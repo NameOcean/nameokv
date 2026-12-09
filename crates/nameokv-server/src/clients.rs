@@ -107,8 +107,7 @@ impl ClientInfo {
         self.last_cmd
             .store(slot.map_or(0, |s| s + 1), Ordering::Relaxed);
         self.last_active_ms.store(now_ms, Ordering::Relaxed);
-        // Only the connection's own thread writes these.
-        crate::stats::bump_owned(&self.cmds, 1);
+        self.cmds.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn age_secs(&self) -> u64 {

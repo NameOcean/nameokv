@@ -467,12 +467,12 @@ async fn serve_client(
 
 fn count_in(db: &Db, client: &Client, n: usize) {
     db.stats().add_net_in(n as u64);
-    crate::stats::bump_owned(&client.info.net_in, n as u64);
+    client.info.net_in.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 fn count_out(db: &Db, client: &Client, n: usize) {
     db.stats().add_net_out(n as u64);
-    crate::stats::bump_owned(&client.info.net_out, n as u64);
+    client.info.net_out.fetch_add(n as u64, Ordering::Relaxed);
 }
 
 /// Makes the AOF writes so far durable (per the fsync policy) before their
