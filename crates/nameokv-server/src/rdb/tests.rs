@@ -49,7 +49,75 @@ fn sample_store() -> Store {
     z.insert(b("mid"), 1.5);
     z.insert(b("hi"), f64::INFINITY);
     s.set(b("zset"), Entry::new(Value::ZSet(z)));
+    s.set(
+        b("stream"),
+        Entry::new(Value::Stream(Box::new(sample_stream()))),
+    );
+    s.set(b("empty-stream"), Entry::new(Value::Stream(Box::default())));
     s
+}
+
+/// 250 entries (three nodes), mixed field sets, deletions, and a group
+/// with two consumers and pending entries.
+fn sample_stream() -> crate::stream::Stream {
+    use crate::stream::{Consumer, Group, Pending, Stream, StreamId};
+    let mut st = Stream::default();
+    for i in 1..=250u64 {
+        let fields: Vec<Vec<u8>> = if i % 7 == 0 {
+            vec![
+                b("other"),
+                i.to_string().into_bytes(),
+                b("x"),
+                vec![b'y'; 300],
+            ]
+        } else {
+            vec![b("n"), i.to_string().into_bytes(), b("tag"), b("abc")]
+        };
+        st.push(
+            StreamId::new(1000 + i / 3, i % 3),
+            fields.into_boxed_slice(),
+        );
+    }
+    st.delete(StreamId::new(1001, 0));
+    st.delete(StreamId::new(1050, 1));
+    let mut g = Group {
+        last_id: StreamId::new(1010, 0),
+        entries_read: Some(30),
+        ..Group::default()
+    };
+    for (id, who) in [
+        (StreamId::new(1002, 0), "alice"),
+        (StreamId::new(1003, 1), "bob"),
+    ] {
+        g.pending.insert(
+            id,
+            Pending {
+                consumer: b(who),
+                delivered_ms: 1_700_000_000_123,
+                deliveries: 2,
+            },
+        );
+        g.consumers.entry(b(who)).or_default().pending.insert(id);
+    }
+    g.consumers.get_mut(&b("alice")).unwrap().seen_ms = 1_700_000_000_500;
+    g.consumers.get_mut(&b("alice")).unwrap().active_ms = Some(1_700_000_000_400);
+    g.consumers.insert(
+        b("idle"),
+        Consumer {
+            seen_ms: 5,
+            active_ms: None,
+            ..Consumer::default()
+        },
+    );
+    st.groups.insert(b("g1"), g);
+    st.groups.insert(
+        b("unread"),
+        Group {
+            entries_read: None,
+            ..Group::default()
+        },
+    );
+    st
 }
 
 fn dump(s: &mut Store) -> Vec<(String, String)> {
@@ -72,6 +140,14 @@ fn dump(s: &mut Store) -> Vec<(String, String)> {
                     format!("hash:{m:?}")
                 }
                 Value::ZSet(z) => format!("zset:{:?}", z.iter().collect::<Vec<_>>()),
+                // Node sizes differ after a load (deleted entries are not
+                // saved); their boundaries don't.
+                Value::Stream(st) => {
+                    let masters: Vec<_> = st.nodes.iter().map(|n| n.master).collect();
+                    let mut st = st.clone();
+                    st.nodes.clear();
+                    format!("stream:{masters:?} {st:?}")
+                }
             };
             let ttl = e.expires_at().map(|_| " (ttl)").unwrap_or("");
             (String::from_utf8_lossy(&k).into_owned(), v + ttl)
@@ -89,7 +165,7 @@ fn roundtrips_every_type() {
     assert!(bytes.starts_with(b"REDIS0011"));
 
     let (mut loaded, stats) = read(&bytes).unwrap();
-    assert_eq!(stats.keys, 9);
+    assert_eq!(stats.keys, 11);
     assert_eq!(dump(loaded.db(0)), dump(&mut original));
 
     // The TTL survives within a second.
@@ -182,11 +258,11 @@ fn reads_compact_encodings_and_old_opcodes() {
 #[test]
 fn reports_unsupported_types() {
     let mut f = b"REDIS0011".to_vec();
-    f.extend([21, 1, b'k']); // a stream
+    f.extend([24, 1, b'k']); // a hash with field TTLs
     match read(&f) {
-        Err(RdbError::Unsupported(msg)) => assert!(msg.contains("stream"), "{msg}"),
+        Err(RdbError::Unsupported(msg)) => assert!(msg.contains("field expiration"), "{msg}"),
         Err(other) => panic!("{other}"),
-        Ok(_) => panic!("stream loaded"),
+        Ok(_) => panic!("hash with field TTLs loaded"),
     }
 }
 
@@ -197,7 +273,7 @@ fn save_is_atomic_and_loadable() {
     let path = dir.join("dump.rdb");
     save_to_path(&Keyspace::from(sample_store()), &path).unwrap();
     let (store, _) = load_from_path(&path).unwrap();
-    assert_eq!(store.len(), 9);
+    assert_eq!(store.len(), 11);
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok())

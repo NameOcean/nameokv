@@ -21,6 +21,7 @@ must be installed first:
 |---|---|---|
 | `redis-py` | redis-py 8 | `pip install -r compat/python/requirements.txt` |
 | `celery` | Celery 5.7, worker process, broker and result backend | same |
+| `rq` | RQ 2.1: burst worker, results (streams), failures, dependencies, scheduled jobs | same |
 | `ioredis` | ioredis 6 | `cd compat/node && npm ci` |
 | `node-redis` | node-redis 6 (RESP3, plus a RESP2 client) | same |
 | `bullmq` | BullMQ 6 | same |
@@ -28,13 +29,18 @@ must be installed first:
 | `jedis` | Jedis 8 | JDK 17, Maven |
 | `sidekiq` | Sidekiq 8, embedded | Ruby 3.2+, `cd compat/ruby && bundle install` |
 
-Known gaps (2026-12-08):
+No known gaps (2026-12-09): BullMQ's scripts use `XADD`, `XREAD`, `XRANGE`
+and `XTRIM` and no consumer groups, so it passes since streams landed.
 
-- **Streams.** BullMQ's scripts use `XADD`, `XREAD`, `XRANGE` and `XTRIM`,
-  so it fails until streams exist.
+CI runs every suite on each push (`.github/workflows/ci.yml`) and every
+one must pass.
 
-CI runs every suite on each push (`.github/workflows/ci.yml`); the
-blocked one is allowed to fail.
+Stream replies are also compared byte for byte with the reference server,
+in RESP2 and RESP3:
+
+    redis-server --port 6379 --save "" &
+    target/release/nameokv-server --port 6390 --save "" &
+    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt
 
 ## Fuzzing and soak
 

@@ -120,7 +120,7 @@ Verified against Redis 8.6: a dump with every type and encoding round-trips both
 - The `--save` rules trigger `BGSAVE` automatically. On Ctrl-C or SIGTERM, a final snapshot is written if rules are configured.
 - A snapshot that can't be read stops startup instead of being silently overwritten.
 - Every database is saved and loaded. A file with keys in a database beyond `--databases` stops startup instead of losing them.
-- Not supported yet: streams, module data, functions and hash field TTLs.
+- Not supported yet: module data, functions, hash field TTLs, and the IDMP state of Redis 8.6 streams (loaded and dropped). Streams themselves load and save in every RDB stream format.
 
 ## Persistence (AOF)
 
@@ -254,7 +254,7 @@ Pipelining and inline commands are supported. Each command locks only the stripe
 
 ## Compatibility testing
 
-Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend) and Sidekiq end to end. A BullMQ suite runs too but can't pass until streams exist. The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
+Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend), RQ, BullMQ and Sidekiq end to end. The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
 
 ## Roadmap
 
@@ -272,7 +272,8 @@ Every push runs real client libraries against a release build, through their own
 - [x] RESP3 (`HELLO 3`, maps, sets, doubles, push messages)
 - [x] Release builds: static Linux and macOS binaries, container image, systemd unit
 - [ ] Client-side caching (`CLIENT TRACKING`)
-- [ ] Streams (required by BullMQ)
+- [x] Streams: `XADD`, `XRANGE`, `XREAD` (with `BLOCK`), `XTRIM`, ... (BullMQ and RQ run)
+- [ ] Stream consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, ...) and `XINFO`
 - [x] Multi-core: thread-per-core connections, striped keyspace
 - [ ] Replication
 

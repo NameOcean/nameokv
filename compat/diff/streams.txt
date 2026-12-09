@@ -1,0 +1,209 @@
+# Stream commands, compared byte for byte with the reference server
+# (scripts/diff_replies.py). Explicit IDs keep the replies deterministic;
+# `*` is checked with @shape.
+
+# XADD: IDs, sequences, errors
+XADD s 1-1 a 1
+XADD s 1-1 a 1
+XADD s 1 b 2
+XADD s 1-* c 3
+XADD s 2-* c 3
+XADD s 2-0 c 3
+XADD s 0-0 a 1
+XADD new 0-0 a 1
+XADD new 0 a 1
+XADD new 0-* a 1
+XADD new 0-* a 1
+XADD s 3-1 a
+XADD s 3-1
+XADD s abc f v
+XADD s 1-abc f v
+XADD s -1 f v
+XADD s - f v
+XADD s + f v
+XADD s 3- f v
+XADD s 18446744073709551616 f v
+XADD s nomkstream 5-0 f v
+XADD missing NOMKSTREAM 5-0 f v
+EXISTS missing
+@shape XADD s * f v
+@shape XADD auto * f v
+@shape XADD auto * f v
+XLEN auto
+XADD s MAXLEN 2 100-0 f v
+XLEN s
+XADD s MAXLEN ~ 1 101-0 f v
+XLEN s
+XADD s MAXLEN -1 102-0 f v
+XADD s MAXLEN abc 102-0 f v
+XADD s MAXLEN 1 MINID 0 102-0 f v
+XADD s LIMIT 5 102-0 f v
+XADD s LIMIT 0 102-0 f v
+XADD s MAXLEN 1 LIMIT 5 102-0 f v
+XADD s MAXLEN ~ 1 LIMIT -1 102-0 f v
+XADD s MAXLEN ~ 1 LIMIT x 102-0 f v
+XADD s MINID = 101 103-0 f v
+XADD s MINID abc 104-0 f v
+XADD s MAXLEN
+XADD s MAXLEN 5
+XADD s MAXLEN = 5
+XADD s maxlen = 5 105-0 f v
+XADD s MAXLEN ~ 5 106-0 f v f2 v2 f3 v3
+XADD s 107-0 f
+XRANGE s - +
+
+# XRANGE / XREVRANGE
+@flush
+@repeat 12 XADD s {i}-1 name n{i} n {i}
+XADD s 13-0 other x
+XRANGE s - +
+XRANGE s - + COUNT 1
+XRANGE s - + COUNT 0
+XRANGE s - + COUNT -1
+XRANGE s - + COUNT
+XRANGE s - + COUNT 1 COUNT 2
+XRANGE s - + FOO 1
+XRANGE s - + COUNT x
+XRANGE s (7-1 +
+XRANGE s - (9-1
+XRANGE s (7 9
+XRANGE s 7 9
+XRANGE s 9 7
+XRANGE s 3-1 3-1
+XRANGE s (- +
+XRANGE s - (+
+XRANGE s ( +
+XRANGE s 18446744073709551615-18446744073709551615 +
+XRANGE s (18446744073709551615-18446744073709551615 +
+XRANGE s - (0-0
+XRANGE s - (0
+XRANGE s abc +
+XRANGE s - abc
+XRANGE s 5-x +
+XRANGE nokey - +
+XRANGE nokey - + COUNT 0
+XRANGE nokey abc +
+XREVRANGE s + -
+XREVRANGE s + - COUNT 2
+XREVRANGE s + - COUNT 0
+XREVRANGE s (9-1 -
+XREVRANGE s 9 7
+XREVRANGE s 7 9
+XREVRANGE nokey + -
+
+# types and wrong types
+SET str x
+XLEN str
+XADD str 1-0 f v
+XRANGE str - +
+XREVRANGE str + -
+XDEL str 1-0
+XTRIM str MAXLEN 0
+XREAD STREAMS str 0
+TYPE s
+OBJECT ENCODING s
+XLEN nokey
+
+# XDEL
+XDEL s 9-1 100-0 9-1
+XDEL s abc
+XDEL s 1-1 abc
+XLEN s
+XDEL nokey abc
+XDEL s 2
+XDEL s 2-1
+XRANGE s - + COUNT 3
+
+# XTRIM
+XTRIM nokey FOO
+XTRIM s FOO
+XTRIM s LIMIT 1
+XTRIM s MAXLEN
+XTRIM s MAXLEN x
+XTRIM s MAXLEN 1 MINID 1
+XTRIM s MAXLEN 1 LIMIT 1
+XTRIM s MAXLEN ~ 8
+XTRIM s MAXLEN = 8
+XLEN s
+XTRIM s MINID 6
+XRANGE s - + COUNT 2
+XTRIM s MINID ~ 100 LIMIT 0
+XTRIM s MAXLEN 0
+XLEN s
+EXISTS s
+XRANGE s - +
+XADD s 1-0 f v
+XADD s 13-1 f v
+XLEN s
+
+# approximate trimming removes whole nodes of 100
+@flush
+@repeat 350 XADD big {i}-0 f v
+XTRIM big MAXLEN ~ 120
+XLEN big
+XTRIM big MAXLEN ~ 120
+XLEN big
+XTRIM big MAXLEN ~ 0 LIMIT 50
+XLEN big
+XTRIM big MAXLEN ~ 0 LIMIT 100
+XLEN big
+@repeat 400 XADD big2 {i}-0 f v
+XADD big2 MAXLEN ~ 150 401-0 f v
+XLEN big2
+XTRIM big2 MINID ~ 390
+XLEN big2
+XTRIM big2 MINID 390
+XLEN big2
+XRANGE big2 - + COUNT 1
+
+# XREAD
+@flush
+XADD s 1-0 a 1
+XADD s 2-0 b 2
+XADD s 3-0 c 3
+XADD t 5-0 x y
+XREAD STREAMS s 0
+XREAD STREAMS s 1
+XREAD STREAMS s 1-0
+XREAD COUNT 2 STREAMS s 0
+XREAD COUNT 0 STREAMS s 0
+XREAD COUNT -5 STREAMS s 0
+XREAD COUNT x STREAMS s 0
+XREAD STREAMS s $
+XREAD STREAMS s +
+XREAD STREAMS s t 0 0
+XREAD STREAMS s t 2 $
+XREAD STREAMS s nokey 0 0
+XREAD STREAMS nokey $
+XREAD STREAMS nokey +
+XREAD STREAMS s
+XREAD STREAMS s t 0
+XREAD STREAMS
+XREAD streams s 0
+XREAD STREAMS s abc
+XREAD STREAMS s >
+XREAD STREAMS s -
+XREAD GROUP g c STREAMS s 0
+XREAD NOACK STREAMS s 0
+XREAD FOO STREAMS s 0
+XREAD COUNT
+XREAD BLOCK -1 STREAMS s 0
+XREAD BLOCK x STREAMS s 0
+XREAD BLOCK 1.5 STREAMS s 0
+XREAD BLOCK 10 STREAMS s 0
+XREAD BLOCK 20 STREAMS s $
+XREAD BLOCK 20 STREAMS nokey $
+XREAD BLOCK 20 COUNT 1 STREAMS s 3
+XDEL s 3-0
+XREAD STREAMS s +
+XREAD STREAMS s 2
+MULTI
+XREAD BLOCK 0 STREAMS s $
+XREAD BLOCK 0 STREAMS s 0
+EXEC
+COMMAND GETKEYS XREAD COUNT 2 STREAMS a b c 0 0 0
+COMMAND GETKEYS XADD s * f v
+# In a script BLOCK doesn't wait.
+EVAL "return redis.call('XREAD','BLOCK','0','STREAMS','s','$')" 0
+EVAL "return redis.call('XREAD','BLOCK','0','STREAMS','s','0')" 0
+EVAL "return redis.call('XADD',KEYS[1],'*','f','v') ~= nil" 1 sx

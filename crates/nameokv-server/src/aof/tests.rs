@@ -100,7 +100,7 @@ fn rejects_corruption_and_unknown_commands() {
     Aof::open_or_create(&tmp.0, "appendonly.aof", Fsync::No, &Keyspace::default()).unwrap();
     let incr = tmp.0.join("appendonly.aof.1.incr.aof");
 
-    fs::write(&incr, b"*2\r\n$4\r\nXADD\r\n$1\r\ns\r\n").unwrap();
+    fs::write(&incr, b"*2\r\n$6\r\nGEOADD\r\n$1\r\ns\r\n").unwrap();
     let err = load(&tmp.0, "appendonly.aof", 16).unwrap_err();
     assert!(err.contains("unsupported command"), "{err}");
 

@@ -13,8 +13,8 @@ current `main` and a first release we use ourselves, in order.
   periodically, and the faster server reaches the check before the
   next write. Prove it (reproduce, or read Sidekiq's stats flush), then
   wait for the count in the test instead of checking it once. If it is a
-  server bug, fix that instead. CI must be green except BullMQ, which is
-  an allowed failure until streams exist.
+  server bug, fix that instead. CI must be green (BullMQ included since
+  streams landed on 2026-12-09).
 - [ ] **24-hour soak on hizir** (`scripts/soak.py`, AOF on, 8 workers).
   Never run for 24 hours; the 12-minute local run is from 2026-12-08,
   before the striped keyspace, thread-per-core connections, the sharded
@@ -72,6 +72,11 @@ current `main` and a first release we use ourselves, in order.
   yuix.org and topselfhosted.com stay on redis/valkey: their RQ queues
   need streams (RQ 1.12+ keeps job results in `rq:results:<id>` streams;
   rq 2.1.0 and 1.16.0 fail on `XREVRANGE`). pixcarry doesn't use Redis.
+- [ ] Move the RQ projects (ipaddress.world, yuix.org, topselfhosted.com):
+  streams landed 2026-12-09 and RQ 1.16 / 2.1 / 3.0 pass (`compat/run.sh
+  rq`). Their queues hold data, so it is a migration, not a cache swap:
+  drain or copy the RDB from redis 6.x (NameoKV reads it; it can't go back
+  to 6.x, since it writes RDB v11).
 - [x] **A deploy path that follows our rule** (2026-12-09: `fab dist` here,
   then `fab setup-redis` in the project with `engine="nameokv"` in the shared
   `redis_local.py`; `engine="redis"` is the way back) (edit locally, commit, push,
@@ -96,7 +101,7 @@ current `main` and a first release we use ourselves, in order.
 ## Not blocking the release
 
 From TODO.md "After MVP", in order of how many users each unblocks:
-streams (BullMQ, and RQ: three of our own projects wait for it), keyspace notifications, TLS, ACL users, replication
+stream consumer groups and `XINFO` (no workload of ours uses them yet), keyspace notifications, TLS, ACL users, replication
 (zero-downtime migration from Redis), hash field TTLs, client-side
 caching, cluster; and the open speed and memory items (TODO.md task C:
 memory per string key, startup, the rest of item 2).

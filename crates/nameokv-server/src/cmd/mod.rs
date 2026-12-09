@@ -29,6 +29,7 @@ mod scan;
 mod script;
 mod server;
 mod set;
+mod stream;
 mod string;
 mod table;
 mod zset;
@@ -264,7 +265,7 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
     }
     let mut ks = db.lock();
     let start = crate::clock::mono_ns();
-    let outcome = if blocking::BLOCKING.contains(&name.as_slice()) {
+    let outcome = if blocking::blocks(&name, a) {
         blocking::start(&name, a, &mut ks, db, client)
     } else {
         Outcome::Reply(run_locked(&name, a, &mut ks, db, client))
@@ -534,7 +535,7 @@ const KEYSPACE_WIDE: &[&[u8]] = &[
 fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
     let index = introspect::command_index(name)?;
     let flags = command_flags(index);
-    if flags & SHARED == 0 {
+    if flags & SHARED == 0 || (name == b"XREAD" && stream::read_blocks(a)) {
         return None;
     }
     let mask = introspect::stripe_mask(index, a)?;
@@ -800,6 +801,14 @@ fn dispatch(
 
         // sorted sets
         b"ZADD" => arity(a, 4, ANY, |a| zset::zadd(s, a)),
+        b"XADD" => arity(a, 5, ANY, |a| stream::xadd(s, a)),
+        b"XLEN" => arity(a, 2, 2, |a| stream::xlen(s, a)),
+        b"XRANGE" => arity(a, 4, ANY, |a| stream::xrange(s, a, false)),
+        b"XREVRANGE" => arity(a, 4, ANY, |a| stream::xrange(s, a, true)),
+        b"XDEL" => arity(a, 3, ANY, |a| stream::xdel(s, a)),
+        b"XTRIM" => arity(a, 4, ANY, |a| stream::xtrim(s, a)),
+        // BLOCK only waits outside MULTI and scripts (see `blocking`).
+        b"XREAD" => arity(a, 4, ANY, |a| stream::xread(s, a)),
         b"ZINCRBY" => arity(a, 4, 4, |a| zset::zincrby(s, a)),
         b"ZSCORE" => arity(a, 3, 3, |a| zset::zscore(s, a)),
         b"ZMSCORE" => arity(a, 3, ANY, |a| zset::zmscore(s, a)),
@@ -858,6 +867,14 @@ fn aof_entry(name: &[u8], args: &Args, reply: &Frame) -> Option<Vec<Vec<u8>>> {
             ]);
         }
         (b"SPOP", _) => {}
+        // The ID that was used: replay must not pick another.
+        (b"XADD", Frame::Bulk(id)) => {
+            let mut entry = args.to_vec();
+            if let Some(at) = stream::xadd_id_pos(args) {
+                entry[at] = id.clone();
+            }
+            return Some(entry);
+        }
         // A relative TTL is logged as an absolute one, so replay restores
         // the same deadline.
         (b"RESTORE", _) => {
@@ -978,6 +995,7 @@ const WRITE_COMMANDS: &[&[u8]] = &[
     b"SADD", b"SREM", b"SPOP", b"SMOVE", b"SINTERSTORE", b"SUNIONSTORE", b"SDIFFSTORE",
     b"ZADD", b"ZINCRBY", b"ZREM", b"ZPOPMIN", b"ZPOPMAX", b"ZREMRANGEBYSCORE", b"ZREMRANGEBYRANK",
     b"ZREMRANGEBYLEX", b"ZRANGESTORE", b"ZUNIONSTORE", b"ZINTERSTORE", b"ZDIFFSTORE",
+    b"XADD", b"XDEL", b"XTRIM",
 ];
 
 pub(crate) fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {

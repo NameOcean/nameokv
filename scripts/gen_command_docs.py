@@ -22,6 +22,7 @@ PARTIAL = {
     "HELLO": "`AUTH` accepts only the default user (no ACL users).",
     "HSETEX": "No hash-field TTLs: `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL` return an error; `FNX`/`FXX` work.",
     "HGETEX": "No hash-field TTLs: only `PERSIST` (a no-op) is accepted.",
+    "XADD": "No `IDMP`/`IDMPAUTO` (idempotent producers, Redis 8.6).",
     "SHUTDOWN": "`NOSAVE` and `SAVE`; `NOW`, `FORCE` and `ABORT` aren't supported.",
     "WAIT": "There is no replication, so it returns 0 at once.",
     "WAITAOF": "Fsyncs the local AOF; the replica count is always 0.",

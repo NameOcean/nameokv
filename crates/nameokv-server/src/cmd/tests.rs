@@ -761,6 +761,19 @@ fn aof_forms_are_deterministic() {
         ),
         Some(args(&["HSET", "h", "x", "2"]))
     );
+    // XADD logs the ID it used, wherever the ID is.
+    let x = |a: &[&str], reply: Frame| aof_entry(b"XADD", &args(a), &reply);
+    assert_eq!(
+        x(
+            &["XADD", "s", "MAXLEN", "~", "5", "*", "f", "v"],
+            bulk("7-0")
+        ),
+        Some(args(&["XADD", "s", "MAXLEN", "~", "5", "7-0", "f", "v"]))
+    );
+    assert_eq!(
+        x(&["XADD", "s", "NOMKSTREAM", "3-*", "f", "v"], bulk("3-1")),
+        Some(args(&["XADD", "s", "NOMKSTREAM", "3-1", "f", "v"]))
+    );
 }
 
 #[test]

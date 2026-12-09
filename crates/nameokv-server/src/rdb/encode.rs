@@ -4,6 +4,7 @@ use std::time::Instant;
 use super::*;
 use crate::clock::{instant_to_unix_ms, unix_now};
 use crate::db::{Entry, Keyspace, Value};
+use crate::stream::{Stream, StreamId};
 
 /// Wraps a writer and keeps a running CRC64 of everything written.
 struct Crc<W> {
@@ -135,6 +136,7 @@ fn value_type(value: &Value) -> u8 {
         Value::Hash(_) => TYPE_HASH,
         Value::ZSet(z) if z.is_packed() => TYPE_ZSET_LISTPACK,
         Value::ZSet(_) => TYPE_ZSET_2,
+        Value::Stream(_) => TYPE_STREAM_LISTPACKS_3,
     }
 }
 
@@ -180,6 +182,114 @@ fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
             for (member, score) in z.iter() {
                 w.string(member)?;
                 w.bytes(&score.to_le_bytes())?;
+            }
+        }
+        Value::Stream(st) => write_stream(w, st)?,
+    }
+    Ok(())
+}
+
+/// A stream ID as the 16 big-endian bytes the reference server uses for
+/// radix tree keys and PEL records.
+fn stream_id_bytes(id: StreamId) -> [u8; 16] {
+    let mut b = [0; 16];
+    b[..8].copy_from_slice(&id.ms.to_be_bytes());
+    b[8..].copy_from_slice(&id.seq.to_be_bytes());
+    b
+}
+
+/// Entry flags in a stream listpack.
+const STREAM_ITEM_FLAG_SAME_FIELDS: i64 = 2;
+
+/// One listpack node: the master entry (the first entry's fields), then each
+/// entry as flags, ID offsets from the master ID, its fields (or only the
+/// values when the fields are the master's), and its element count.
+fn stream_node(
+    master_id: StreamId,
+    master_fields: &[Vec<u8>],
+    entries: &[(StreamId, &[Vec<u8>])],
+) -> Vec<u8> {
+    let master_fields: Vec<&[u8]> = master_fields.iter().map(Vec::as_slice).collect();
+    let mut items: Vec<Vec<u8>> = vec![
+        entries.len().to_string().into_bytes(),
+        b"0".to_vec(),
+        master_fields.len().to_string().into_bytes(),
+    ];
+    items.extend(master_fields.iter().map(|f| f.to_vec()));
+    items.push(b"0".to_vec());
+    for (id, fields) in entries {
+        let names: Vec<&[u8]> = fields.iter().step_by(2).map(Vec::as_slice).collect();
+        let same = names == master_fields;
+        let n = names.len() as i64;
+        items.push(
+            (if same {
+                STREAM_ITEM_FLAG_SAME_FIELDS
+            } else {
+                0
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        items.push(
+            (id.ms.wrapping_sub(master_id.ms) as i64)
+                .to_string()
+                .into_bytes(),
+        );
+        items.push(
+            (id.seq.wrapping_sub(master_id.seq) as i64)
+                .to_string()
+                .into_bytes(),
+        );
+        if same {
+            items.extend(fields.iter().skip(1).step_by(2).cloned());
+        } else {
+            items.push(n.to_string().into_bytes());
+            items.extend(fields.iter().cloned());
+        }
+        let lp_count = if same { n + 3 } else { 2 * n + 1 + 3 };
+        items.push(lp_count.to_string().into_bytes());
+    }
+    packed::encode_listpack(items.iter().map(Vec::as_slice))
+}
+
+fn write_stream<W: Write>(w: &mut Crc<W>, st: &Stream) -> io::Result<()> {
+    // The nodes as they are in memory, without the entries marked deleted.
+    w.len(st.nodes.len() as u64)?;
+    for (i, node) in st.nodes.iter().enumerate() {
+        let entries: Vec<(StreamId, &[Vec<u8>])> = st.node_entries(i).collect();
+        w.string(&stream_id_bytes(node.master))?;
+        w.string(&stream_node(node.master, &node.fields, &entries))?;
+    }
+    w.len(st.len() as u64)?;
+    w.len(st.last_id.ms)?;
+    w.len(st.last_id.seq)?;
+    let first = st.first_or_zero();
+    w.len(first.ms)?;
+    w.len(first.seq)?;
+    w.len(st.max_deleted.ms)?;
+    w.len(st.max_deleted.seq)?;
+    w.len(st.entries_added)?;
+    w.len(st.groups.len() as u64)?;
+    for (name, g) in &st.groups {
+        w.string(name)?;
+        w.len(g.last_id.ms)?;
+        w.len(g.last_id.seq)?;
+        // -1 (unknown) as the reference server writes it: cast to unsigned.
+        w.len(g.entries_read.unwrap_or(u64::MAX))?;
+        w.len(g.pending.len() as u64)?;
+        for (id, p) in &g.pending {
+            w.bytes(&stream_id_bytes(*id))?;
+            w.bytes(&(p.delivered_ms as i64).to_le_bytes())?;
+            w.len(p.deliveries)?;
+        }
+        w.len(g.consumers.len() as u64)?;
+        for (name, c) in &g.consumers {
+            w.string(name)?;
+            w.bytes(&(c.seen_ms as i64).to_le_bytes())?;
+            w.bytes(&c.active_ms.map_or(-1, |t| t as i64).to_le_bytes())?;
+            w.len(c.pending.len() as u64)?;
+            for id in &c.pending {
+                w.bytes(&stream_id_bytes(*id))?;
             }
         }
     }

@@ -94,7 +94,7 @@ fn to_lua3(lua: &Lua, frame: Frame) -> mlua::Result<Value> {
             }
             Value::Table(t)
         }
-        Frame::Map(items) => {
+        Frame::Map(items) | Frame::PairMap(items) => {
             let m = lua.create_table()?;
             let mut items = items.into_iter();
             while let (Some(k), Some(v)) = (items.next(), items.next()) {
@@ -283,6 +283,7 @@ fn cheap_to_copy(v: &DbValue) -> bool {
         DbValue::List(l) => l.len() <= UNDO_MAX_ITEMS,
         DbValue::Set(m) => m.len() <= UNDO_MAX_ITEMS,
         DbValue::ZSet(z) => z.len() <= UNDO_MAX_ITEMS,
+        DbValue::Stream(st) => st.len() <= UNDO_MAX_ITEMS && st.groups.is_empty(),
     }
 }
 

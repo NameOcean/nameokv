@@ -229,6 +229,14 @@ fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
         "zunionstore" | "zinterstore" | "zdiffstore" => Some(2),
         _ => None,
     };
+    // XREAD: the keys are the first half of what follows STREAMS.
+    if m.name == "xread" || m.name == "xreadgroup" {
+        if let Some(at) = a.iter().position(|w| w.eq_ignore_ascii_case(b"STREAMS")) {
+            let rest = a.len() - at - 1;
+            (at + 1..at + 1 + rest / 2).for_each(f);
+        }
+        return;
+    }
     if let Some(at) = numkeys_at {
         let count = a
             .get(at)

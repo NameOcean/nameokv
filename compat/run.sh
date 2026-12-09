@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # compat/run.sh <suite>: start a NameoKV server on a free port, run one
-# client suite against it, stop the server. Suites: redis-py, celery,
+# client suite against it, stop the server. Suites: redis-py, celery, rq,
 # ioredis, node-redis, bullmq, go-redis, jedis, sidekiq, all.
 #
 #   NAMEOKV_BIN   server binary (default: target/release/nameokv-server,
@@ -21,6 +21,7 @@ suite() {
   case "$1" in
     redis-py)   (cd python && python -m pytest -q test_redis_py.py) ;;
     celery)     (cd python && python celery_e2e.py) ;;
+    rq)         (cd python && python rq_e2e.py) ;;
     ioredis)    (cd node && node ioredis.mjs) ;;
     node-redis) (cd node && node node-redis.mjs) ;;
     bullmq)     (cd node && node bullmq.mjs) ;;
@@ -47,7 +48,7 @@ if ! kill -0 $SERVER 2>/dev/null; then
 fi
 
 if [ "$1" = all ]; then
-  set -- redis-py celery ioredis node-redis bullmq go-redis jedis sidekiq
+  set -- redis-py celery rq ioredis node-redis bullmq go-redis jedis sidekiq
 fi
 fail=0
 for s in "$@"; do

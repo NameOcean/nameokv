@@ -205,6 +205,7 @@ fn encoding(value: &Value) -> &'static str {
         Value::Set(set) => set.encoding(),
         Value::Hash(h) => h.encoding(),
         Value::ZSet(z) => z.encoding(),
+        Value::Stream(_) => "stream",
     }
 }
 

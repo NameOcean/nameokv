@@ -23,6 +23,7 @@ pub mod script;
 pub mod server;
 pub mod sharded;
 pub mod stats;
+pub mod stream;
 pub mod table;
 pub mod tx;
 pub mod zset;

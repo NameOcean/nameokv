@@ -7,6 +7,7 @@ use crate::clock::{instant_from_unix, unix_now};
 use crate::db::{Entry, Keyspace, MAX_DATABASES, Value};
 use crate::dict::Dict;
 use crate::members::Members;
+use crate::stream::{Consumer, Group, Pending, Stream, StreamId};
 use crate::zset::ZSet;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -207,8 +208,134 @@ impl<'a> Reader<'a> {
                 }
                 Value::List(Box::new(list))
             }
+            TYPE_STREAM_LISTPACKS
+            | TYPE_STREAM_LISTPACKS_2
+            | TYPE_STREAM_LISTPACKS_3
+            | TYPE_STREAM_LISTPACKS_4 => Value::Stream(Box::new(self.stream(kind)?)),
             other => return Err(RdbError::Unsupported(type_name(other))),
         })
+    }
+
+    /// 16 raw bytes: a big-endian stream ID.
+    fn stream_id_raw(&mut self) -> R<StreamId> {
+        let b: [u8; 16] = self.array()?;
+        Ok(stream_id_from(&b).expect("16 bytes"))
+    }
+
+    fn ms_time(&mut self) -> R<i64> {
+        Ok(i64::from_le_bytes(self.array()?))
+    }
+
+    fn stream(&mut self, kind: u8) -> R<Stream> {
+        let mut st = Stream::default();
+        let nodes = self.count()?;
+        for _ in 0..nodes {
+            let key = self.string()?;
+            let master = stream_id_from(&key).ok_or(RdbError::Corrupt("bad stream node key"))?;
+            let blob = self.string()?;
+            let items = packed::listpack(&blob).ok_or(RdbError::Corrupt("bad stream listpack"))?;
+            if items.is_empty() {
+                return Err(RdbError::Corrupt("empty listpack inside a stream"));
+            }
+            read_stream_node(&mut st, master, items)?;
+        }
+        let length = self.len()?;
+        if length != st.len() as u64 {
+            return Err(RdbError::Corrupt("stream length doesn't match its entries"));
+        }
+        st.last_id = StreamId::new(self.len()?, self.len()?);
+        if kind >= TYPE_STREAM_LISTPACKS_2 {
+            let _first = StreamId::new(self.len()?, self.len()?);
+            st.max_deleted = StreamId::new(self.len()?, self.len()?);
+            st.entries_added = self.len()?;
+        } else {
+            // 5.x files don't keep these; as the reference server assumes.
+            st.entries_added = length;
+        }
+        if st
+            .entries
+            .keys()
+            .next_back()
+            .is_some_and(|&id| id > st.last_id)
+        {
+            return Err(RdbError::Corrupt("stream entry past the last ID"));
+        }
+        let groups = self.count()?;
+        for _ in 0..groups {
+            let name = self.string()?;
+            let mut g = Group {
+                last_id: StreamId::new(self.len()?, self.len()?),
+                ..Group::default()
+            };
+            g.entries_read = if kind >= TYPE_STREAM_LISTPACKS_2 {
+                match self.len()? {
+                    u64::MAX => None,
+                    n => Some(n),
+                }
+            } else {
+                st.estimate_read(g.last_id)
+            };
+            let pel = self.count()?;
+            for _ in 0..pel {
+                let id = self.stream_id_raw()?;
+                let delivered_ms = self.ms_time()?.max(0) as u64;
+                let deliveries = self.len()?;
+                g.pending.insert(
+                    id,
+                    Pending {
+                        consumer: Vec::new(),
+                        delivered_ms,
+                        deliveries,
+                    },
+                );
+            }
+            let consumers = self.count()?;
+            for _ in 0..consumers {
+                let cname = self.string()?;
+                let seen_ms = self.ms_time()?.max(0) as u64;
+                let active_ms = if kind >= TYPE_STREAM_LISTPACKS_3 {
+                    u64::try_from(self.ms_time()?).ok()
+                } else {
+                    Some(seen_ms)
+                };
+                let mut c = Consumer {
+                    seen_ms,
+                    active_ms,
+                    ..Consumer::default()
+                };
+                let owned = self.count()?;
+                for _ in 0..owned {
+                    let id = self.stream_id_raw()?;
+                    let nack = g.pending.get_mut(&id).ok_or(RdbError::Corrupt(
+                        "consumer PEL entry missing from its group",
+                    ))?;
+                    nack.consumer = cname.clone();
+                    c.pending.insert(id);
+                }
+                g.consumers.insert(cname, c);
+            }
+            if g.pending.values().any(|p| p.consumer.is_empty()) {
+                return Err(RdbError::Corrupt("group PEL entry without a consumer"));
+            }
+            st.groups.insert(name, g);
+        }
+        if kind >= TYPE_STREAM_LISTPACKS_4 {
+            // IDMP (XADD IDMP/IDMPAUTO, Redis 8.6): duration, max entries,
+            // the producers with their (IID, ID) pairs, two counters.
+            // NameoKV has no IDMP; the state is read and dropped.
+            let _duration = self.len()?;
+            let _max_entries = self.len()?;
+            for _ in 0..self.count()? {
+                let _pid = self.string()?;
+                for _ in 0..self.count()? {
+                    let _iid = self.string()?;
+                    let _id = StreamId::new(self.len()?, self.len()?);
+                }
+            }
+            let _iids_added = self.len()?;
+            let _iids_duplicates = self.len()?;
+        }
+        Ok(st)
     }
 
     /// Reads a string holding a packed encoding and decodes it to byte items.
@@ -217,6 +344,82 @@ impl<'a> Reader<'a> {
         let items = decode(&blob).ok_or(RdbError::Corrupt("bad packed encoding"))?;
         Ok(items.into_iter().map(Item::into_bytes).collect())
     }
+}
+
+fn stream_id_from(b: &[u8]) -> Option<StreamId> {
+    let b: &[u8; 16] = b.try_into().ok()?;
+    Some(StreamId::new(
+        u64::from_be_bytes(b[..8].try_into().ok()?),
+        u64::from_be_bytes(b[8..].try_into().ok()?),
+    ))
+}
+
+fn item_int(item: &Item) -> R<i64> {
+    match item {
+        Item::Int(n) => Ok(*n),
+        Item::Bytes(b) => std::str::from_utf8(b)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or(RdbError::Corrupt(
+                "expected an integer in a stream listpack",
+            )),
+    }
+}
+
+/// Reads the entries of one listpack node (see `encode::stream_node`),
+/// skipping the ones marked deleted.
+fn read_stream_node(st: &mut Stream, master: StreamId, items: Vec<Item>) -> R<()> {
+    const DELETED: i64 = 1;
+    const SAME_FIELDS: i64 = 2;
+    let bad = || RdbError::Corrupt("bad stream node");
+    let mut it = items.into_iter();
+    let mut next = || it.next().ok_or_else(bad);
+    let live = item_int(&next()?)?;
+    let deleted = item_int(&next()?)?;
+    let nfields = usize::try_from(item_int(&next()?)?).map_err(|_| bad())?;
+    let mut fields = Vec::with_capacity(nfields.min(1024));
+    for _ in 0..nfields {
+        fields.push(next()?.into_bytes());
+    }
+    if item_int(&next()?)? != 0 {
+        return Err(bad());
+    }
+    let total = live.checked_add(deleted).ok_or_else(bad)?;
+    let mut kept = Vec::new();
+    let mut last = master;
+    for _ in 0..total {
+        let flags = item_int(&next()?)?;
+        let ms = master.ms.wrapping_add(item_int(&next()?)? as u64);
+        let seq = master.seq.wrapping_add(item_int(&next()?)? as u64);
+        let mut pairs = Vec::new();
+        if flags & SAME_FIELDS != 0 {
+            for f in &fields {
+                pairs.push(f.clone());
+                pairs.push(next()?.into_bytes());
+            }
+        } else {
+            let n = usize::try_from(item_int(&next()?)?).map_err(|_| bad())?;
+            for _ in 0..n * 2 {
+                pairs.push(next()?.into_bytes());
+            }
+        }
+        let _lp_count = next()?;
+        let id = StreamId::new(ms, seq);
+        last = id;
+        if flags & DELETED == 0 {
+            let previous =
+                kept.last()
+                    .map(|(id, _)| *id)
+                    .or(st.entries.keys().next_back().copied());
+            if previous.is_some_and(|p| p >= id) {
+                return Err(RdbError::Corrupt("stream entries out of order"));
+            }
+            kept.push((id, pairs.into_boxed_slice()));
+        }
+    }
+    let deleted = u64::try_from(deleted).map_err(|_| bad())?;
+    st.load_node(master, fields.into_boxed_slice(), kept, deleted, last);
+    Ok(())
 }
 
 fn pairs(items: Vec<Vec<u8>>) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -250,7 +453,6 @@ fn type_name(kind: u8) -> String {
     let name = match kind {
         6 | 7 => "module values",
         9 => "zipmap hashes (very old RDB)",
-        15 | 19 | 21 => "streams",
         22..=25 => "hashes with field expiration",
         _ => "unknown value type",
     };

@@ -14,6 +14,7 @@ use crate::members::Members;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
 use crate::scan;
+use crate::stream::Stream;
 use crate::table::Table;
 use crate::zset::ZSet;
 
@@ -28,6 +29,7 @@ pub enum Value {
     List(Box<VecDeque<Bytes>>),
     Set(Members),
     ZSet(ZSet),
+    Stream(Box<Stream>),
 }
 
 impl Value {
@@ -38,6 +40,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Set(_) => "set",
             Value::ZSet(_) => "zset",
+            Value::Stream(_) => "stream",
         }
     }
 
@@ -49,6 +52,8 @@ impl Value {
             Value::List(l) => l.is_empty(),
             Value::Set(s) => s.is_empty(),
             Value::ZSet(z) => z.is_empty(),
+            // An empty stream still holds its last ID and its groups.
+            Value::Stream(_) => false,
         }
     }
 
@@ -76,6 +81,13 @@ impl Value {
     pub fn as_set_mut(&mut self) -> Option<&mut Members> {
         match self {
             Value::Set(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_stream_mut(&mut self) -> Option<&mut Stream> {
+        match self {
+            Value::Stream(v) => Some(v),
             _ => None,
         }
     }

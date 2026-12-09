@@ -31,10 +31,10 @@ jobs:
           path: target/release/nameokv-server
           retention-days: 3
 
-  # Real client libraries and job queues against a release build. Suites
-  # marked `expected-failure` need a feature NameoKV doesn't have yet
-  # (BullMQ: streams); they run so the day they pass is visible, but don't
-  # fail the build.
+  # Real client libraries and job queues against a release build. A suite
+  # marked `expected-failure` (none now) needs a feature NameoKV doesn't
+  # have yet; it runs so the day it passes is visible, but doesn't fail the
+  # build.
   compat:
     needs: build
     runs-on: ubuntu-latest
@@ -45,9 +45,10 @@ jobs:
         include:
           - { suite: redis-py, lang: python, expected-failure: false }
           - { suite: celery, lang: python, expected-failure: false }
+          - { suite: rq, lang: python, expected-failure: false }
           - { suite: ioredis, lang: node, expected-failure: false }
           - { suite: node-redis, lang: node, expected-failure: false }
-          - { suite: bullmq, lang: node, expected-failure: true }
+          - { suite: bullmq, lang: node, expected-failure: false }
           - { suite: go-redis, lang: go, expected-failure: false }
           - { suite: jedis, lang: java, expected-failure: false }
           - { suite: sidekiq, lang: ruby, expected-failure: false }

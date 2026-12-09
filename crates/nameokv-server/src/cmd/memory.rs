@@ -75,6 +75,7 @@ pub fn usage(key: &[u8], entry: &Entry, samples: usize) -> usize {
             let per = 24 + 24 * 8 / 7 + 1 + 16;
             z.len() * per + sampled(z.len(), &mut z.iter().map(|(m, _)| m.len()))
         }
+        Value::Stream(st) => st.bytes(),
     };
     total
 }

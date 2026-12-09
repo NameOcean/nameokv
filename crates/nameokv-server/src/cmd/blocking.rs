@@ -1,6 +1,8 @@
 //! Blocking pops (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`,
 //! `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`) and their multi-key non-blocking
-//! relatives `LMPOP` and `ZMPOP`.
+//! relatives `LMPOP` and `ZMPOP`, and `XREAD ... BLOCK`, which reads
+//! without taking anything: every client waiting on a stream gets its new
+//! entries.
 //!
 //! A pop is always carried out by running the plain command (`LPOP`,
 //! `LMOVE`, `ZPOPMIN`, ...) through the normal write path, so the AOF, WATCH
@@ -14,7 +16,9 @@ use std::time::{Duration, Instant};
 use nameokv_protocol::Frame;
 use tokio::sync::oneshot;
 
-use super::{Args, Outcome, parse_i64, run_locked, syntax_error, table, wrong_args, wrong_type};
+use super::{
+    Args, Outcome, parse_i64, run_locked, stream, syntax_error, table, wrong_args, wrong_type,
+};
 use crate::block::{Wait, Waiter};
 use crate::db::{Db, Keyspace};
 use crate::pubsub::Client;
@@ -30,6 +34,11 @@ pub(super) const BLOCKING: &[&[u8]] = &[
     b"BZPOPMAX",
     b"BZMPOP",
 ];
+
+/// Whether this call may wait: the blocking pops, and `XREAD` with `BLOCK`.
+pub(super) fn blocks(name: &[u8], a: &Args) -> bool {
+    BLOCKING.contains(&name) || (name == b"XREAD" && stream::read_blocks(a))
+}
 
 /// Every command handled here (they all pop, so they all write).
 pub(super) const POPS: &[&[u8]] = &[
@@ -57,6 +66,8 @@ enum Kind {
     ZPop { max: bool },
     /// ZMPOP/BZMPOP: `[key, [[member, score], ...]]`.
     ZMPop { max: bool, count: usize },
+    /// XREAD BLOCK: the reply of XREAD (the call is in `Spec::args`).
+    XRead,
 }
 
 struct Spec {
@@ -66,6 +77,8 @@ struct Spec {
     dst: Option<Vec<u8>>,
     /// `None` for non-blocking commands; `Some(None)` blocks forever.
     timeout: Option<Option<Duration>>,
+    /// The whole call, for the kinds that rerun it (XREAD).
+    args: Vec<Vec<u8>>,
 }
 
 impl Spec {
@@ -148,6 +161,7 @@ fn parse(name: &[u8], a: &Args) -> Result<Spec, Frame> {
         keys,
         dst: None,
         timeout,
+        args: Vec::new(),
     };
     Ok(match name {
         b"BLPOP" | b"BRPOP" => spec(
@@ -175,6 +189,7 @@ fn parse(name: &[u8], a: &Args) -> Result<Spec, Frame> {
                 keys: vec![a[1].clone()],
                 dst: Some(a[2].clone()),
                 timeout: Some(parse_timeout(&a[last])?),
+                args: Vec::new(),
             }
         }
         b"LMPOP" | b"BLMPOP" | b"ZMPOP" | b"BZMPOP" => {
@@ -200,6 +215,16 @@ fn parse(name: &[u8], a: &Args) -> Result<Spec, Frame> {
             };
             spec(kind, keys, timeout)
         }
+        b"XREAD" => {
+            let r = stream::parse_read(a)?;
+            Spec {
+                kind: Kind::XRead,
+                keys: r.keys(a).to_vec(),
+                dst: None,
+                timeout: r.block,
+                args: a.to_vec(),
+            }
+        }
         _ => unreachable!("not a pop command"),
     })
 }
@@ -222,6 +247,13 @@ fn try_serve(
     client: &mut Client,
     serving: bool,
 ) -> Option<Frame> {
+    if let Kind::XRead = spec.kind {
+        // Nothing is taken, so nothing goes through the write path.
+        return match stream::xread(ks.db(client.db), &spec.args) {
+            Frame::NullArray => None,
+            reply => Some(reply),
+        };
+    }
     let want = if spec.wants_zset() { "zset" } else { "list" };
     for key in &spec.keys {
         let found = ks.db(client.db).get(key).map(|e| e.value.type_name());
@@ -300,6 +332,7 @@ fn try_serve(
                     other => other,
                 }
             }
+            Kind::XRead => unreachable!("handled above"),
         };
         return Some(reply);
     }
@@ -351,10 +384,16 @@ pub(super) fn start(
         return Outcome::Reply(reply);
     }
     let (tx, rx) = oneshot::channel();
+    // A blocked XREAD waits for entries after the ones there now: `$`
+    // becomes the current last ID before it is stored for retries.
+    let args = match spec.kind {
+        Kind::XRead => stream::pin_read_ids(ks.db(client.db), a),
+        _ => a.to_vec(),
+    };
     let id = ks.add_waiter(Waiter {
         db: client.db,
         keys: spec.keys.clone(),
-        args: a.to_vec(),
+        args,
         tx,
     });
     client.waiter = Some(id);

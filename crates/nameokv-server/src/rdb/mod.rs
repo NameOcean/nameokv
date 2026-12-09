@@ -57,6 +57,14 @@ const TYPE_HASH_LISTPACK: u8 = 16;
 const TYPE_ZSET_LISTPACK: u8 = 17;
 const TYPE_LIST_QUICKLIST_2: u8 = 18;
 const TYPE_SET_LISTPACK: u8 = 20;
+/// Streams of the reference server 5.x (no deletion bookkeeping), 7.0
+/// (first and max-deleted IDs, entries added, group read counters) and 7.2+
+/// (consumers' active time). NameoKV writes the last.
+const TYPE_STREAM_LISTPACKS: u8 = 15;
+const TYPE_STREAM_LISTPACKS_2: u8 = 19;
+const TYPE_STREAM_LISTPACKS_3: u8 = 21;
+/// Redis 8.6: type 21 followed by the idempotent-producer (IDMP) state.
+const TYPE_STREAM_LISTPACKS_4: u8 = 26;
 
 #[derive(Debug)]
 pub enum RdbError {

@@ -17,6 +17,12 @@ The first release, still unreleased. Everything below is new.
 - **Data types:** strings, hashes, lists, sets, sorted sets, bitmaps,
   bitfields and HyperLogLog, with TTLs; about 200 commands (see the table in
   README.md).
+- **Streams:** `XADD` (`NOMKSTREAM`, `MAXLEN`/`MINID` with `=`/`~` and
+  `LIMIT`), `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XREAD` with
+  `BLOCK`. Trimming follows the reference server's 100-entry / 4 KB nodes,
+  so `XLEN` after `MAXLEN ~` is the same. Streams load from and save to RDB
+  files both ways (types 15, 19, 21 and Redis 8.6's 26) and DUMP/RESTORE.
+  RQ (1.16, 2.x, 3.0) and BullMQ run on it.
 - **Iteration:** `SCAN`, `HSCAN`, `SSCAN`, `ZSCAN` with the reference
   server's guarantees, in O(COUNT) per call.
 - **Transactions:** `MULTI`/`EXEC`/`DISCARD`/`WATCH`.
@@ -57,7 +63,9 @@ The first release, still unreleased. Everything below is new.
 
 ### Known limitations
 
-- Not yet supported: streams (so BullMQ doesn't run), replication, TLS,
+- Not yet supported: stream consumer groups (`XGROUP`, `XREADGROUP`,
+  `XACK`, ...), `XINFO`, `XADD IDMP` (an RDB with IDMP state loads
+  without it), replication, TLS,
   ACL users, keyspace notifications, cluster mode, hash field TTLs,
   client-side caching, `FUNCTION`/`FCALL`, `SORT`, geo commands. A config
   file that turns on replication, TLS, ACL users or keyspace notifications

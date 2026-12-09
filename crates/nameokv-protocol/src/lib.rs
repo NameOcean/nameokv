@@ -36,6 +36,9 @@ pub enum Frame {
     /// Keys and values, alternating, sent as RESP3 two-element arrays
     /// (`[[member, score], ...]`) or a RESP2 flat array.
     Pairs(Vec<Frame>),
+    /// Keys and values, alternating: RESP3 map; RESP2 array of
+    /// `[key, value]` arrays (`XREAD`, `XINFO STREAM`'s nested replies).
+    PairMap(Vec<Frame>),
     /// RESP3 double; RESP2 bulk string of the same text.
     Double(f64),
     /// RESP3 boolean; RESP2 integer 1 or 0.
@@ -324,6 +327,13 @@ impl Frame {
                 }
             }
             Frame::Pairs(items) => aggregate(out, b'*', items, resp3),
+            Frame::PairMap(items) if resp3 => Frame::Map(items.clone()).encode(out, resp3),
+            Frame::PairMap(items) => {
+                line(out, b'*', (items.len() / 2).to_string().as_bytes());
+                for pair in items.chunks(2) {
+                    aggregate(out, b'*', pair, resp3);
+                }
+            }
             Frame::Double(v) if resp3 => line(out, b',', format_double(*v).as_bytes()),
             Frame::Double(v) => blob(out, b'$', format_double(*v).as_bytes()),
             Frame::Boolean(b) if resp3 => {
@@ -361,6 +371,12 @@ impl Frame {
             | Frame::Set(items)
             | Frame::Pairs(items)
             | Frame::Push(items) => Frame::Array(all(items)),
+            Frame::PairMap(items) => Frame::Array(
+                items
+                    .chunks(2)
+                    .map(|pair| Frame::Array(pair.iter().cloned().map(Frame::into_resp2).collect()))
+                    .collect(),
+            ),
             Frame::Double(v) => Frame::Bulk(format_double(v).into_bytes()),
             Frame::Boolean(b) => Frame::Integer(b as i64),
             Frame::Verbatim(text) => Frame::Bulk(text),
@@ -526,6 +542,9 @@ mod tests {
         assert_eq!(enc(&v, true), "=6\r\ntxt:hi\r\n");
         assert_eq!(enc(&v, false), "$2\r\nhi\r\n");
         assert_eq!(enc(&Frame::BigNumber("12".into()), true), "(12\r\n");
+        let pm = Frame::PairMap(vec![bulk("k"), Frame::Integer(1)]);
+        assert_eq!(enc(&pm, true), "%1\r\n$1\r\nk\r\n:1\r\n");
+        assert_eq!(enc(&pm, false), "*1\r\n*2\r\n$1\r\nk\r\n:1\r\n");
         let push = Frame::Push(vec![bulk("message")]);
         assert_eq!(enc(&push, true), ">1\r\n$7\r\nmessage\r\n");
         assert_eq!(enc(&push, false), "*1\r\n$7\r\nmessage\r\n");
@@ -536,6 +555,10 @@ mod tests {
         let f = Frame::Array(vec![
             Frame::Map(vec![bulk("k"), Frame::Set(vec![Frame::Double(0.5)])]),
             Frame::Pairs(vec![bulk("a"), Frame::Double(2.0)]),
+            Frame::PairMap(vec![
+                bulk("s"),
+                Frame::Pairs(vec![bulk("b"), Frame::Double(1.0)]),
+            ]),
             Frame::Boolean(true),
             Frame::Verbatim(b"t".to_vec()),
             Frame::Push(vec![Frame::BigNumber("9".into())]),
