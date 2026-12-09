@@ -571,6 +571,18 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   startup (10.2 s vs 6.4-8.7; item 8). Next: one hot key (what Redis
   io8 does faster on a single thread: the stripe lock handoff between 8
   threads), and a full run to replace `docs/benchmarks.md`'s first look.
+- One hot key, tried twice and reverted. Profile (SADD+SISMEMBER on one
+  key, `-P 16`, 1M members): 2.9 of 8 cores busy, waiters asleep on the
+  stripe's futex (`lock_contended` 8.3%, syscalls ~10%). (1) Spinning on
+  `try_lock` with backoff before sleeping (`8f27ef1`): 8 cores busy but
+  1.41M ops/s vs 1.55M (spinners slow the holder). (2) Keeping a
+  pipeline's stripes locked across consecutive commands on them
+  (`e19bc44`): SADD `-P 16` 4.73M -> 3.11M, ZADD -7%, MSET -13% (the
+  others sleep longer). The limit is the key's data passing between
+  cores with every command; Redis io8 (6.22M) runs every command on one
+  thread. Closing that gap means sending a hot stripe's commands to the
+  thread that owns it (Dragonfly-style shards, which Dragonfly itself
+  gets only 2.45M from here), a redesign of the execution model.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
