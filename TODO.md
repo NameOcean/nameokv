@@ -332,7 +332,18 @@ unpipelined, 6.98M with `-P 16` (was 936k / 6.26M). Numbers in
 - Linear search at 512 fields: `HGET` of the last of 500 fields on one hot
   key 264k ops/s locally (Redis 8.6: 237k; as a table: 928k), so the
   defaults stay as upstream's.
-- Not done: step 5 (small sets and sorted sets packed), not measured yet.
+- Step 5 done too (`f62e583` sets, `2db4366` sorted sets): intset /
+  packed strings / table for sets, packed / B+tree for sorted sets, all
+  limits in `limits.rs` (config file, `CONFIG SET`, old `ziplist` names),
+  RDB/DUMP in upstream's intset and listpack types (11, 17, 20; Redis
+  8.6 loads them). Full hizir memory run, RSS bytes/key: sets of 10 x 32 B
+  520-525 (Redis 443), integer sets 194-198 (Redis 102), sorted sets
+  527-532 (Redis 443); `used_memory` level with Redis except integer
+  sets. The rest is per-key overhead (strings show it too): see
+  "Remaining gap" in item 11.
+- Seen on the way, not fixed: extreme scores are formatted in full in
+  replies (`ZSCORE` of 1e300 gives 301 digits; Redis says `1e+300`), in
+  `nameokv_protocol::format_double`. The stored value is exact.
 
 The plan as it was written:
 

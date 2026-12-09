@@ -181,7 +181,51 @@ same machine and settings as above (ops/s). Raw CSVs in
 Server CPU with `-P 16` went from ~1.4 to ~6.3 of the 8 cores. The other
 cases of the `types` workload didn't change (within noise).
 
-### Small hashes packed (2026-12-09)
+### Small collections packed (2026-12-09)
+
+Hashes first (`fc42058`), then sets (`f62e583`) and sorted sets
+(`2db4366`) are stored compactly while small, as the reference server
+does; the details are below. Full memory run on hizir (3 runs, all four
+servers measured the same day; NameoKV `2db4366`), 1M keys each, RSS
+bytes per key (`used_memory` in brackets). Raw CSV:
+`bench/compare/results/dev-hash/memory-2db4366.csv`:
+
+| 1M keys of | Redis | Valkey | Dragonfly | NameoKV before | NameoKV now |
+|---|---:|---:|---:|---:|---:|
+| hashes, 10 x 32 B fields | 505 (501) | 511 (504) | 523-529 (513) | 1,615 | **525-536** (455) |
+| sets, 10 x 32 B members | 443 (437) | 449 (440) | 647-652 (641) | ~1,450 * | **520-525** (425) |
+| sets, 10 integers | 102 (101) | 108 (104) | 116-118 (113) | ~1,030 * | **194-198** (137) |
+| sorted sets, 10 x 32 B members | 443 (437) | 449 (440) | 452-460 (449) | ~1,900 * | **527-532** (440) |
+
+\* measured on the laptop before the change (the workload had no set
+cases then); Redis 8.6 on the laptop was within 10 bytes of hizir's
+numbers.
+
+What's left is per key, not per element: by `used_memory` NameoKV is now
+level with or below Redis for every case but integer sets, and RSS
+carries ~80-90 bytes per key more (allocator pages; strings show the
+same gap). The integer sets' extra ~35 bytes of `used_memory` are the
+same per-key overhead on a value that is otherwise only ~50 bytes.
+
+- **Sets** start as an intset (sorted integers, 2, 4 or 8 bytes wide,
+  found by binary search; `SMEMBERS` comes back sorted, as upstream) or a
+  packed buffer of strings. Limits: `set-max-intset-entries` (512),
+  `set-max-listpack-entries` (128), `set-max-listpack-value` (64). A
+  non-integer turns an intset into packed strings while that fits.
+  `SINTERSTORE` and friends store small results compactly. RDB/`DUMP`:
+  types 11 (intset) and 20 (set listpack).
+- **Sorted sets** are packed in (score, member) order up to
+  `zset-max-listpack-entries` (128) members of at most
+  `zset-max-listpack-value` (64) bytes, whole-number scores as varints;
+  past that, the B+tree as before. RDB/`DUMP`: type 17 (zset listpack).
+- Redis 8.6 loads all of these from our RDB files and `DUMP` payloads,
+  and we load its (checked locally, both directions).
+
+Speed: the quick `types` run after `2db4366` matched the one before
+within noise (the set and sorted-set cases use one big key, which stays
+a table or tree; raw CSV `dev-hash/types-2db4366.csv`).
+
+#### Hashes in detail
 
 Since `fc42058` a hash starts packed: one buffer holding a count and the
 fields and values with varint lengths, found by comparing fields in order,
@@ -227,7 +271,8 @@ hashes. Other cases of the `types` workload didn't change (within noise).
   the single-key sorted set.
 - Lua scripts: no longer weak since `602428c` (see above): EVALSHA is
   ahead of Valkey io8 unpipelined and level with Dragonfly pipelined.
-- Small hashes: as compact as the others since `fc42058` (see above).
+- Small hashes, sets and sorted sets: about as compact as the others since
+  `2db4366` (see above); integer sets still ~2x Redis per key.
 - Still weak: MULTI/EXEC pipelined (85% of Valkey).
 
 ## Laptop measurements (M3 Max)

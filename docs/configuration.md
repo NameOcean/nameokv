@@ -50,7 +50,17 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 | `maxmemory-policy <policy>` | `noeviction` | yes | At the limit: `noeviction` (writes get `OOM`), `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl`. |
 | `maxmemory-samples <n>` | `5` | yes | Keys sampled per database per eviction round (1 to 64). |
 | `hash-max-listpack-entries <n>` | `512` | yes | A hash with more fields than this is stored as a hash table instead of packed. `hash-max-ziplist-entries` is the old name. |
-| `hash-max-listpack-value <bytes>` | `64` | yes | Likewise for a field or value longer than this. A hash converts on the write that passes a limit, and never converts back; changing a limit affects later writes only. `hash-max-ziplist-value` is the old name. |
+| `hash-max-listpack-value <bytes>` | `64` | yes | Likewise for a field or value longer than this. `hash-max-ziplist-value` is the old name. |
+| `set-max-intset-entries <n>` | `512` | yes | A set of integers stays a sorted integer array (`intset`) up to this many members. |
+| `set-max-listpack-entries <n>` | `128` | yes | Other sets stay packed (`listpack`) up to this many members, |
+| `set-max-listpack-value <bytes>` | `64` | yes | and while no member is longer than this; past either they become a hash table. |
+| `zset-max-listpack-entries <n>` | `128` | yes | A sorted set stays packed up to this many members (`zset-max-ziplist-entries` is the old name), |
+| `zset-max-listpack-value <bytes>` | `64` | yes | and while no member is longer than this (`zset-max-ziplist-value`); past either it becomes a tree (`OBJECT ENCODING` says `skiplist`, as upstream). |
+
+A collection converts on the write that passes one of these limits and
+never converts back; changing a limit affects later writes only. RDB files
+and `DUMP` payloads keep the compact encodings in the reference server's
+formats (listpack, intset), so they load in it as they are.
 
 ### Scripts, background work, diagnostics
 
@@ -84,9 +94,8 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 The reference server's own config file loads unchanged.
 
 - **Accepted and ignored** (about 180): tuning knobs of the reference
-  implementation with no equivalent here, such as the encoding thresholds
-  of sets, sorted sets and lists (`set-max-listpack-entries`, ...),
-  defragmentation, lazy freeing, I/O
+  implementation with no equivalent here, such as the list encoding
+  thresholds (`list-max-listpack-size`, ...), defragmentation, lazy freeing, I/O
   threads, replication and cluster timeouts, `loglevel`. They're listed once
   at startup so nothing is silently dropped; the full list is `IGNORED` in
   [conffile.rs](../crates/nameokv-server/src/conffile.rs).
