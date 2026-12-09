@@ -1508,11 +1508,6 @@ impl Db {
         }
     }
 
-    /// Whether a command waits to hold the keyspace exclusively.
-    pub fn writer_waiting(&self) -> bool {
-        self.inner.lock.writer_waiting()
-    }
-
     /// The keyspace held shared, for a command that only touches some keys:
     /// others like it run at the same time, each in the stripes it locks.
     pub fn shared(&self) -> Shared<'_> {
@@ -1550,21 +1545,7 @@ pub struct Shared<'a> {
     ks: *const Keyspace,
 }
 
-impl<'a> Shared<'a> {
-    /// [`Shared::store`] for as long as the lock lives, so the caller can
-    /// keep a [`StripeView`] next to this guard.
-    ///
-    /// # Safety
-    ///
-    /// The `Store` must not be used after this guard is dropped.
-    pub unsafe fn store_unbound(&self, index: usize) -> Option<&'a Store> {
-        // SAFETY: as in `store`; the caller keeps the guard alive.
-        #[allow(clippy::needless_borrow)] // rustc wants it explicit
-        unsafe {
-            (&(*self.ks).dbs).get(index)
-        }
-    }
-
+impl Shared<'_> {
     /// Database `index`, if it exists.
     pub fn store(&self, index: usize) -> Option<&Store> {
         // SAFETY: the read lock keeps exclusive holders out, so the

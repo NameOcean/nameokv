@@ -52,59 +52,6 @@ async fn pipelined_and_split_writes() {
     assert_eq!(got, expect);
 }
 
-/// Commands on one key keep its stripe locked between them (`cmd::Held`):
-/// commands in the same pipeline that take the keyspace exclusively must
-/// not wait for it, nor another connection's.
-#[tokio::test]
-async fn held_stripes_never_block_the_exclusive_path() {
-    // The server on its own threads: if it deadlocks, the timeout below
-    // fails the test instead of the runtime's shutdown waiting forever.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let listener = TcpListener::from_std(listener).unwrap();
-            serve(listener, Db::new()).await
-        })
-    });
-    let mut a = TcpStream::connect(addr).await.unwrap();
-    let mut b = TcpStream::connect(addr).await.unwrap();
-    let run = async {
-        roundtrip(
-            &mut a,
-            b"INCR h\r\nINCR h\r\nINCR h\r\nKEYS *\r\nINCR h\r\nMULTI\r\nINCR h\r\nEXEC\r\n\
-              INCR h\r\nFLUSHALL\r\nINCR h\r\nSADD s a\r\nSISMEMBER s a\r\nRPUSH l x\r\n\
-              BLPOP l 0\r\nINCR h\r\n",
-            b":1\r\n:2\r\n:3\r\n*1\r\n$1\r\nh\r\n:4\r\n+OK\r\n+QUEUED\r\n*1\r\n:5\r\n\
-              :6\r\n+OK\r\n:1\r\n:1\r\n:1\r\n:1\r\n*2\r\n$1\r\nl\r\n$1\r\nx\r\n:2\r\n",
-        )
-        .await;
-        // One connection pipelines on a hot key while another takes the
-        // keyspace exclusively, over and over.
-        let hot = "INCR hot\r\n".repeat(500);
-        let mut expect = String::new();
-        for round in 0..20 {
-            expect.clear();
-            for i in 1..=500 {
-                expect += &format!(":{}\r\n", round * 500 + i);
-            }
-            let (_, _) = tokio::join!(
-                roundtrip(&mut a, hot.as_bytes(), expect.as_bytes()),
-                roundtrip(&mut b, b"KEYS nothing*\r\n", b"*0\r\n"),
-            );
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(20), run)
-        .await
-        .expect("deadlocked");
-}
-
 #[tokio::test]
 async fn quit_closes_connection() {
     let mut conn = start().await;
