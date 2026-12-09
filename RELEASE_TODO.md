@@ -66,13 +66,20 @@ current `main` and a first release we use ourselves, in order.
 
 ## 4. First real use (dogfooding)
 
-- [ ] Choose the first workload with the user: low risk, one we already run
-  on Redis (a project's cache, or a Celery broker).
-- [ ] **A deploy path that follows our rule** (edit locally, commit, push,
+- [x] First workloads (2026-12-09): the Django caches of flystayride.com,
+  techsciverse.com and promptpolis.com, in their own CTs, release build of
+  `3f54edd`. KB: `runbooks/nameokv-in-projects.md`. ipaddress.world,
+  yuix.org and topselfhosted.com stay on redis/valkey: their RQ queues
+  need streams (RQ 1.12+ keeps job results in `rq:results:<id>` streams;
+  rq 2.1.0 and 1.16.0 fail on `XREVRANGE`). pixcarry doesn't use Redis.
+- [x] **A deploy path that follows our rule** (2026-12-09: `fab dist` here,
+  then `fab setup-redis` in the project with `engine="nameokv"` in the shared
+  `redis_local.py`; `engine="redis"` is the way back) (edit locally, commit, push,
   `fab deploy`; never by hand on a server): a `fab deploy` task that
   installs the released binary (or image) with `packaging/nameokv.service`
   and the config from the repo, and restarts it through systemd.
-- [ ] Config for the first host: `appendonly yes`, `appendfsync
+- [x] (cache-only hosts: loopback, `allkeys-lru`, `maxmemory 128mb`, no
+  persistence, `connection-threads 2`) Config for the first host: `appendonly yes`, `appendfsync
   everysec`, `requirepass`, `maxmemory` and a policy if it is a cache,
   `bind` and protected mode for the host's network.
 - [ ] Migrate with `docs/migration.md` (copy the RDB, or `MIGRATE` live)
@@ -89,7 +96,7 @@ current `main` and a first release we use ourselves, in order.
 ## Not blocking the release
 
 From TODO.md "After MVP", in order of how many users each unblocks:
-streams (BullMQ), keyspace notifications, TLS, ACL users, replication
+streams (BullMQ, and RQ: three of our own projects wait for it), keyspace notifications, TLS, ACL users, replication
 (zero-downtime migration from Redis), hash field TTLs, client-side
 caching, cluster; and the open speed and memory items (TODO.md task C:
 memory per string key, startup, the rest of item 2).
