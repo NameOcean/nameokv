@@ -466,6 +466,83 @@ fn scripts_are_logged_as_their_effects() {
     assert_eq!(get(&mut ks, "c").as_deref(), Some("3"));
 }
 
+/// The same with scripts that declare their keys (run in parallel, with
+/// the keyspace held shared), including one that moves to the exclusive
+/// path after a write: only the run that counted is logged.
+#[test]
+fn shared_path_scripts_are_logged_as_their_effects() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("sharedscriptlog");
+    let config = Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    };
+    let db = Db::with_config(config.clone());
+    crate::persist::load_on_startup(&db).unwrap();
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut run = |parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+        match cmd::execute(frame, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    let rate = "local v = redis.call('INCR', KEYS[1]) \
+                if v == 1 then redis.call('EXPIRE', KEYS[1], 60) end return v";
+    assert_eq!(run(&["EVAL", rate, "1", "r"]), Frame::Integer(1));
+    assert_eq!(run(&["EVAL", rate, "1", "r"]), Frame::Integer(2));
+    run(&["EVAL", "return redis.call('GET', KEYS[1])", "1", "r"]);
+    // Writes, then reaches an undeclared key.
+    run(&[
+        "EVAL",
+        "redis.call('SET', KEYS[1], 'k') return redis.call('SET', 'u', 'v')",
+        "1",
+        "k",
+    ]);
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    let names: Vec<&str> = text
+        .split("\r\n")
+        .collect::<Vec<_>>()
+        .windows(3)
+        .filter(|w| w[0].starts_with('*'))
+        .map(|w| w[2])
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "SELECT",
+            "MULTI",
+            "INCR",
+            "PEXPIREAT",
+            "EXEC", // first call
+            "MULTI",
+            "INCR",
+            "EXEC", // second
+            "MULTI",
+            "SET",
+            "SET",
+            "EXEC", // the one that moved, once
+        ]
+    );
+    drop(db);
+    let (mut ks, _) = load(&tmp.0.join("appendonlydir"), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(get(&mut ks, "r").as_deref(), Some("2"));
+    assert!(ks.db(0).get(b"r").unwrap().expires_at().is_some());
+    assert_eq!(get(&mut ks, "k").as_deref(), Some("k"));
+    assert_eq!(get(&mut ks, "u").as_deref(), Some("v"));
+}
+
 #[test]
 fn upgrades_a_single_file_aof() {
     // Plain commands, as written by servers before 7.0.

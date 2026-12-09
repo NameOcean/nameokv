@@ -1985,6 +1985,184 @@ fn scripts_work_inside_transactions() {
     assert_eq!(run_as(&db, &mut c, &["EXEC"]), ints(&[1, 2]));
 }
 
+/// Two keys, the first in a lower stripe than the second.
+fn keys_in_order() -> (String, String) {
+    use crate::db::stripe_of;
+    let lo = (0..1000)
+        .map(|i| format!("lo{i}"))
+        .find(|k| stripe_of(k.as_bytes()) < 8)
+        .unwrap();
+    let hi = (0..1000)
+        .map(|i| format!("hi{i}"))
+        .find(|k| stripe_of(k.as_bytes()) > 56)
+        .unwrap();
+    (lo, hi)
+}
+
+fn needs_exclusive(db: &Db, body: &str) -> Option<bool> {
+    db.scripting()
+        .needs_exclusive(&crate::script::libs::sha1_hex(body.as_bytes()))
+}
+
+#[test]
+fn scripts_reaching_past_their_keys_move_to_the_exclusive_path() {
+    let db = Db::new();
+    let (lo, hi) = keys_in_order();
+    run(&db, &["SET", "other", "o"]);
+    run(&db, &["SET", "a", "x"]);
+    // Declared keys only: stays shared.
+    let plain = "return redis.call('INCR', KEYS[1])";
+    assert_eq!(run(&db, &["EVAL", plain, "1", "n"]), Frame::Integer(1));
+    assert_eq!(needs_exclusive(&db, plain), Some(false));
+    // Reads an undeclared key before writing: reruns exclusively.
+    let reads = "return redis.call('GET', KEYS[1]) .. redis.call('GET', 'other')";
+    assert_eq!(run(&db, &["EVAL", reads, "1", "a"]), bulk("xo"));
+    assert_eq!(needs_exclusive(&db, reads), Some(true));
+    assert_eq!(run(&db, &["EVAL", reads, "1", "a"]), bulk("xo"));
+    // Writes, then an undeclared key above every held stripe: taken in order.
+    let writes = "redis.call('INCR', KEYS[1]) redis.call('INCR', ARGV[1]) \
+                  return redis.call('GET', KEYS[1]) .. redis.call('GET', ARGV[1])";
+    assert_eq!(run(&db, &["EVAL", writes, "1", &lo, &hi]), bulk("11"));
+    assert_eq!(needs_exclusive(&db, writes), Some(true));
+    assert_eq!(run(&db, &["EVAL", writes, "1", &lo, &hi]), bulk("22"));
+    // A redis.call the script catches with pcall can't keep it going.
+    let caught = "pcall(redis.call, 'SET', 'other', 'p') return redis.call('INCR', KEYS[1])";
+    assert_eq!(run(&db, &["EVAL", caught, "1", "c"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["GET", "other"]), bulk("p"));
+    assert_eq!(run(&db, &["GET", "c"]), bulk("1"));
+    // SELECT and keyspace-wide commands need the whole keyspace.
+    let select = "redis.call('SELECT', 2) return redis.call('SET', KEYS[1], 's')";
+    assert_eq!(run(&db, &["EVAL", select, "1", "s"]), Frame::ok());
+    assert_eq!(needs_exclusive(&db, select), Some(true));
+    let dbsize = "redis.call('SET', KEYS[1], 'd') return redis.call('DBSIZE')";
+    assert_eq!(run(&db, &["EVAL", dbsize, "1", "d"]), Frame::Integer(7));
+    // A write to a big value (too costly to save first) too.
+    for i in 0..200 {
+        run(&db, &["RPUSH", "big", &i.to_string()]);
+    }
+    let push = "return redis.call('RPUSH', KEYS[1], 'x')";
+    assert_eq!(run(&db, &["EVAL", push, "1", "big"]), Frame::Integer(201));
+    assert_eq!(needs_exclusive(&db, push), Some(true));
+    // Read-only and no-writes scripts behave as before.
+    let e = err_text(run(
+        &db,
+        &["EVAL_RO", "return redis.call('SET', KEYS[1], 1)", "1", "r"],
+    ));
+    assert!(
+        e.starts_with("ERR Write commands are not allowed from read-only scripts"),
+        "{e}"
+    );
+    assert_eq!(run(&db, &["EXISTS", "r"]), Frame::Integer(0));
+}
+
+/// A script that has written and then needs a stripe it can't take
+/// without risking a deadlock puts its writes back and reruns with the
+/// keyspace held exclusively: nobody sees half of it.
+#[test]
+fn a_script_moving_after_a_write_leaves_nothing_behind() {
+    use crate::db::stripe_of;
+    let db = Db::new();
+    let (lo, hi) = keys_in_order();
+    run(&db, &["SET", &hi, "old"]);
+    let body = format!(
+        "redis.call('SET', KEYS[1], 'new') redis.call('SET', '{lo}', 'x') \
+         return redis.call('GET', KEYS[1])"
+    );
+    let sha = crate::script::libs::sha1_hex(body.as_bytes());
+    let shared = db.shared();
+    let held = shared
+        .store(0)
+        .unwrap()
+        .lock_stripes(1 << stripe_of(lo.as_bytes()));
+    let (db2, h) = (db.clone(), hi.clone());
+    let script = std::thread::spawn(move || run(&db2, &["EVAL", &body, "1", &h]));
+    // It writes `hi`, fails to take `lo`'s stripe, marks itself...
+    while db.scripting().needs_exclusive(&sha) != Some(true) {
+        std::thread::yield_now();
+    }
+    // ...and once it lets go of `hi`'s stripe, `hi` is as it was.
+    {
+        let mut view = shared
+            .store(0)
+            .unwrap()
+            .lock_stripes(1 << stripe_of(hi.as_bytes()));
+        let entry = view.get(hi.as_bytes()).unwrap();
+        assert!(matches!(&entry.value, Value::Str(v) if v == b"old"));
+    }
+    assert!(!script.is_finished());
+    drop(held);
+    drop(shared);
+    assert_eq!(script.join().unwrap(), bulk("new"));
+    assert_eq!(run(&db, &["GET", &lo]), bulk("x"));
+    assert_eq!(run(&db, &["GET", &hi]), bulk("new"));
+}
+
+/// Scripts lock only their keys' stripes: one waiting for a busy stripe
+/// holds its Lua state, and a script on other keys still runs.
+#[test]
+fn scripts_on_different_keys_run_at_the_same_time() {
+    use crate::db::stripe_of;
+    let db = Db::new();
+    let s = |k: &str| stripe_of(k.as_bytes());
+    let c = (0..1000)
+        .map(|i| format!("c{i}"))
+        .find(|k| s(k) != s("a"))
+        .unwrap();
+    let b = (0..1000)
+        .map(|i| format!("b{i}"))
+        .find(|k| s(k) != s("a") && s(k) != s(&c))
+        .unwrap();
+    let shared = db.shared();
+    let held = shared.store(0).unwrap().lock_stripes(1 << s(&c));
+    let (db2, c2) = (db.clone(), c.clone());
+    let waiting = std::thread::spawn(move || {
+        run(
+            &db2,
+            &[
+                "EVAL",
+                "redis.call('SET', KEYS[1], 1) return redis.call('INCR', KEYS[2])",
+                "2",
+                "a",
+                &c2,
+            ],
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (db3, b3) = (db.clone(), b.clone());
+    std::thread::spawn(move || {
+        tx.send(run(
+            &db3,
+            &["EVAL", "return redis.call('INCR', KEYS[1])", "1", &b3],
+        ))
+        .unwrap();
+    });
+    let other = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a script on other keys runs");
+    assert_eq!(other, Frame::Integer(1));
+    assert!(!waiting.is_finished());
+    drop(held);
+    drop(shared);
+    assert_eq!(waiting.join().unwrap(), Frame::Integer(1));
+    assert_eq!(run(&db, &["GET", "a"]), bulk("1"));
+}
+
+/// A script's write on the shared path aborts another client's EXEC.
+#[test]
+fn script_writes_invalidate_watches() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    run_as(&db, &mut c, &["WATCH", "w"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "w", "mine"]);
+    let body = "return redis.call('SET', KEYS[1], 'script')";
+    assert_eq!(run(&db, &["EVAL", body, "1", "w"]), Frame::ok());
+    assert_eq!(needs_exclusive(&db, body), Some(false));
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
+    assert_eq!(run(&db, &["GET", "w"]), bulk("script"));
+}
+
 fn text(f: Frame) -> String {
     match f {
         Frame::Bulk(b) => String::from_utf8(b).unwrap(),

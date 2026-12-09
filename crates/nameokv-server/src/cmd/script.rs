@@ -4,11 +4,18 @@
 use mlua::{Lua, MultiValue, Table, Value};
 use nameokv_protocol::Frame;
 
-use super::{Args, bulk_array, may_write, normalize_relative_expiry, parse_i64, run_locked, table};
-use crate::db::{Db, Keyspace};
+use std::sync::Arc;
+
+use super::{
+    Args, SHARED, WRITE, aof_entry, bulk_array, command_flags, dispatch, introspect, is_plain_read,
+    may_write, normalize_relative_expiry, note_locked_write, parse_i64, run_locked, table,
+    written_keys,
+};
+use crate::db::{Db, Entry, Keys, Keyspace, Signals, StripeView, Value as DbValue};
 use crate::evict;
 use crate::pubsub::Client;
 use crate::script::libs::{Raise, raise};
+use crate::script::{Control, Engine, Script, State};
 
 /// Commands scripts may not call (flagged `noscript` upstream).
 const NOSCRIPT: &[&[u8]] = &[
@@ -207,60 +214,325 @@ struct Limits {
     allow_oom: bool,
 }
 
+/// What `redis.call` checks about a command, computed once per command
+/// ([`introspect::command_index`]) instead of comparing names per call.
+#[derive(Clone, Copy, Default)]
+struct CmdInfo {
+    /// Implemented here (in [`table`]), with these argument counts.
+    known: bool,
+    min: usize,
+    max: usize,
+    noscript: bool,
+    /// Refused in read-only scripts.
+    read_only_refused: bool,
+    deny_oom: bool,
+    /// May change data (also counts for `SCRIPT KILL`).
+    may_write: bool,
+    /// Logged and counted as a write ([`super::is_write`]).
+    write: bool,
+    /// Runs in [`dispatch`] on the keys of its arguments only.
+    shared: bool,
+    /// Has relative expiries to make absolute first.
+    normalize: bool,
+}
+
+fn cmd_info(index: usize) -> CmdInfo {
+    static INFO: std::sync::OnceLock<Vec<CmdInfo>> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        (0..introspect::commands())
+            .map(|i| {
+                let upper = introspect::meta_at(i).name.to_ascii_uppercase();
+                let name = upper.as_bytes();
+                let Some((min, max)) = table::arity_of(name) else {
+                    return CmdInfo::default();
+                };
+                let flags = command_flags(i);
+                CmdInfo {
+                    known: true,
+                    min,
+                    max,
+                    noscript: NOSCRIPT.contains(&name),
+                    // Also refused: commands that may propagate a change
+                    // (PFCOUNT updates its cached count, PUBLISH reaches
+                    // subscribers), as upstream.
+                    read_only_refused: may_write(name) || matches!(name, b"PFCOUNT" | b"PUBLISH"),
+                    deny_oom: evict::deny_oom(name),
+                    may_write: may_write(name),
+                    write: flags & WRITE != 0,
+                    shared: flags & SHARED != 0,
+                    normalize: matches!(
+                        name,
+                        b"EXPIRE" | b"PEXPIRE" | b"SETEX" | b"PSETEX" | b"GETEX" | b"SET"
+                    ),
+                }
+            })
+            .collect()
+    })[index]
+}
+
+/// A write on the shared path whose key holds more than this can't be
+/// undone cheaply (its old value would have to be copied first), so the
+/// script moves to the exclusive path instead.
+const UNDO_MAX_ITEMS: usize = 128;
+const UNDO_MAX_BYTES: usize = 64 * 1024;
+
+fn cheap_to_copy(v: &DbValue) -> bool {
+    match v {
+        DbValue::Str(s) => s.len() <= UNDO_MAX_BYTES,
+        DbValue::Hash(h) => h.len() <= UNDO_MAX_ITEMS,
+        DbValue::List(l) => l.len() <= UNDO_MAX_ITEMS,
+        DbValue::Set(m) => m.len() <= UNDO_MAX_ITEMS,
+        DbValue::ZSet(z) => z.len() <= UNDO_MAX_ITEMS,
+    }
+}
+
+/// A script running with the keyspace held shared (see [`eval_shared`]).
+struct SharedRun<'a> {
+    view: StripeView<'a>,
+    signals: &'a Signals,
+    /// The database it runs in (scripts that SELECT run exclusively).
+    db: usize,
+    script: &'a Script,
+    /// The old value of every key written so far (`None`: didn't exist),
+    /// oldest first, to put back if the run has to move.
+    undo: Vec<(Vec<u8>, Option<Entry>)>,
+    /// The writes' AOF entries, logged as one transaction when it ends.
+    aof: Vec<Vec<Vec<u8>>>,
+    writes: u64,
+    /// The run must start over on the exclusive path: its writes have
+    /// been undone and every further `redis.call` fails.
+    moved: bool,
+}
+
+impl SharedRun<'_> {
+    /// Puts every key written back as it was.
+    fn undo(&mut self) {
+        while let Some((key, old)) = self.undo.pop() {
+            match old {
+                Some(entry) => self.view.set(key, entry),
+                None => {
+                    self.view.remove(&key);
+                }
+            }
+        }
+        self.aof.clear();
+        self.writes = 0;
+    }
+
+    /// Gives up on the shared path; the caller reruns the script.
+    fn moved(&mut self) {
+        self.undo();
+        self.moved = true;
+    }
+
+    /// Records the old values of the keys `name` may write, unless it
+    /// can't do so cheaply.
+    fn save_old_values(&mut self, name: &[u8], a: &Args) -> bool {
+        let mut ok = true;
+        let (view, undo) = (&mut self.view, &mut self.undo);
+        written_keys(name, a, |k| {
+            if !ok || undo.iter().any(|(saved, _)| saved.as_slice() == k) {
+                return;
+            }
+            match view.peek(k) {
+                None => undo.push((k.to_vec(), None)),
+                Some(e) if cheap_to_copy(&e.value) => undo.push((k.to_vec(), Some(e.clone()))),
+                Some(_) => ok = false,
+            }
+        });
+        ok
+    }
+
+    /// Runs one command, or `None` if the script must move to the
+    /// exclusive path.
+    fn run(
+        &mut self,
+        name: &[u8],
+        a: &Args,
+        index: usize,
+        info: CmdInfo,
+        db: &Db,
+        control: &Control,
+    ) -> Option<Frame> {
+        if !info.shared {
+            // SELECT, keyspace-wide commands, PUBLISH (it can't be taken
+            // back if the run moves), ...
+            self.script.set_needs_exclusive();
+            return None;
+        }
+        let Some(mask) = introspect::stripe_mask(index, a) else {
+            self.script.set_needs_exclusive();
+            return None;
+        };
+        if mask & !self.view.mask() != 0 {
+            // A key the script didn't declare. Before any write, starting
+            // over exclusively costs nothing; after one, the key's stripe
+            // can be taken if that can't deadlock, else the writes are
+            // undone and it starts over.
+            self.script.set_needs_exclusive();
+            if self.undo.is_empty() || !self.view.extend(mask) {
+                return None;
+            }
+        }
+        if info.write && !self.save_old_values(name, a) {
+            self.script.set_needs_exclusive();
+            return None;
+        }
+        let p = db.persistence();
+        let reply = dispatch(name, a, &mut self.view, p);
+        if info.write && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
+            self.writes += 1;
+            control.note_write();
+            written_keys(name, a, |k| self.signals.touch(self.db, k));
+            if p.aof().is_some() {
+                if let Some(entry) = aof_entry(name, a, &reply) {
+                    self.aof.push(entry);
+                }
+            }
+        }
+        Some(reply)
+    }
+
+    /// Makes the run's writes count: snapshot counter and the AOF (still
+    /// holding the stripes, so writes to a key are logged in order).
+    fn commit(&mut self, db: &Db) {
+        if self.writes == 0 {
+            return;
+        }
+        let p = db.persistence();
+        p.record_writes(self.writes);
+        if let Some(aof) = p.aof() {
+            if !self.aof.is_empty() {
+                let mut batch = Vec::with_capacity(self.aof.len() + 2);
+                batch.push(vec![b"MULTI".to_vec()]);
+                batch.append(&mut self.aof);
+                batch.push(vec![b"EXEC".to_vec()]);
+                aof.feed_batch(self.db, &batch);
+            }
+        }
+    }
+}
+
+/// Where a script's commands run.
+enum Target<'a> {
+    /// The keyspace held exclusively.
+    Locked(&'a mut Keyspace),
+    Shared(SharedRun<'a>),
+}
+
+/// The error a `redis.call` raises once the run has to move: the result
+/// is thrown away, so the text doesn't matter.
+fn moved_error() -> mlua::Error {
+    mlua::Error::RuntimeError("ERR script moved to the exclusive path".into())
+}
+
 /// Runs one command for `redis.call` / `redis.pcall`: the reply, or the
 /// error message (`Ok(Err(..))`) for the caller to raise or return.
-fn call(
-    lua: &Lua,
-    args: MultiValue,
-    ks: &mut Keyspace,
-    db: &Db,
-    client: &mut Client,
-    limits: Limits,
-) -> mlua::Result<Result<Value, String>> {
+fn call(lua: &Lua, args: MultiValue, ctx: &mut CallCtx) -> mlua::Result<Result<Value, String>> {
     let fail = |msg: &str| Ok(Err(msg.to_string()));
+    if let Target::Shared(run) = &ctx.target {
+        if run.moved {
+            return Err(moved_error());
+        }
+    }
     if args.is_empty() {
         return fail("ERR Please specify at least one argument for this redis lib call");
     }
-    let mut argv = Vec::with_capacity(args.len());
-    for v in args {
-        match v {
-            Value::String(s) => argv.push(s.as_bytes().to_vec()),
+    // Reuses the argument buffers of earlier calls.
+    let mut argv = std::mem::take(&mut ctx.argv);
+    argv.truncate(args.len());
+    for (i, v) in args.into_iter().enumerate() {
+        let s = match v {
+            Value::String(s) => s,
             Value::Number(_) | Value::Integer(_) => match lua.coerce_string(v)? {
-                Some(s) => argv.push(s.as_bytes().to_vec()),
+                Some(s) => s,
                 None => {
+                    ctx.argv = argv;
                     return fail("ERR Lua redis lib command arguments must be strings or integers");
                 }
             },
-            _ => return fail("ERR Lua redis lib command arguments must be strings or integers"),
+            _ => {
+                ctx.argv = argv;
+                return fail("ERR Lua redis lib command arguments must be strings or integers");
+            }
+        };
+        let bytes = s.as_bytes();
+        match argv.get_mut(i) {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(&bytes);
+            }
+            None => argv.push(bytes.to_vec()),
         }
     }
-    let name = argv[0].to_ascii_uppercase();
-    match table::arity_of(&name) {
-        None => return fail("ERR Unknown Redis command called from script"),
-        Some((min, max)) if argv.len() < min || argv.len() > max => {
-            return fail("ERR Wrong number of args calling Redis command from script");
-        }
-        Some(_) => {}
+    let result = call_args(lua, &mut argv, ctx);
+    ctx.argv = argv;
+    result
+}
+
+fn call_args(
+    lua: &Lua,
+    argv: &mut Vec<Vec<u8>>,
+    ctx: &mut CallCtx,
+) -> mlua::Result<Result<Value, String>> {
+    let fail = |msg: &str| Ok(Err(msg.to_string()));
+    let mut name = argv[0].to_ascii_uppercase();
+    let Some(mut index) = introspect::command_index(&name) else {
+        return fail("ERR Unknown Redis command called from script");
+    };
+    let mut info = cmd_info(index);
+    if !info.known {
+        return fail("ERR Unknown Redis command called from script");
     }
-    if NOSCRIPT.contains(&name.as_slice()) {
+    if argv.len() < info.min || argv.len() > info.max {
+        return fail("ERR Wrong number of args calling Redis command from script");
+    }
+    if info.noscript {
         return fail("ERR This Redis command is not allowed from script");
     }
-    // Also refused: commands that may propagate a change (PFCOUNT updates
-    // its cached count, PUBLISH reaches subscribers), as upstream.
-    if limits.read_only
-        && (may_write(&name) || [&b"PFCOUNT"[..], b"PUBLISH"].contains(&name.as_slice()))
-    {
+    if ctx.limits.read_only && info.read_only_refused {
         return fail("ERR Write commands are not allowed from read-only scripts.");
     }
-    if !limits.allow_oom && evict::deny_oom(&name) && evict::over_limit(&db.persistence().live) {
+    if !ctx.limits.allow_oom && info.deny_oom && evict::over_limit(&ctx.db.persistence().live) {
         return fail("OOM command not allowed when used memory > 'maxmemory'.");
     }
-    let argv = normalize_relative_expiry(argv);
-    let name = argv[0].to_ascii_uppercase();
-    if may_write(&name) {
-        db.script_control().note_write();
+    if info.normalize {
+        *argv = normalize_relative_expiry(std::mem::take(argv));
+        // SETEX becomes SET, EXPIRE becomes PEXPIREAT.
+        if !argv[0].eq_ignore_ascii_case(&name) {
+            name = argv[0].to_ascii_uppercase();
+            index = introspect::command_index(&name).expect("a known command");
+            info = cmd_info(index);
+        }
     }
-    match run_locked(&name, &argv, ks, db, client) {
+    let reply = match &mut ctx.target {
+        Target::Locked(ks) => {
+            if info.may_write {
+                ctx.control.note_write();
+            }
+            if info.shared {
+                // Straight to the command, past `run_locked`'s list of
+                // keyspace-wide commands.
+                let current = ctx.client.db;
+                let p = ctx.db.persistence();
+                let reply = dispatch(&name, argv, ks.db(current), p);
+                if info.write {
+                    note_locked_write(&name, argv, &reply, ks, ctx.db, ctx.client);
+                }
+                reply
+            } else {
+                run_locked(&name, argv, ks, ctx.db, ctx.client)
+            }
+        }
+        Target::Shared(run) => match run.run(&name, argv, index, info, ctx.db, ctx.control) {
+            Some(reply) => reply,
+            None => {
+                run.moved();
+                return Err(moved_error());
+            }
+        },
+    };
+    match reply {
         Frame::Error(e) => fail(&e),
         reply => Ok(Ok(to_lua(lua, reply)?)),
     }
@@ -287,10 +559,12 @@ fn script_error(t: &Table, sha: &str, killed: bool) -> Frame {
 
 /// What `redis.call` needs while a script runs.
 struct CallCtx<'a> {
-    ks: &'a mut Keyspace,
+    target: Target<'a>,
     db: &'a Db,
     client: &'a mut Client,
     limits: Limits,
+    control: &'a Control,
+    argv: Vec<Vec<u8>>,
 }
 
 thread_local! {
@@ -325,11 +599,11 @@ fn with_ctx(lua: &Lua, args: MultiValue) -> mlua::Result<Result<Value, String>> 
     if ptr.is_null() {
         return Ok(Err("ERR redis.call used outside of a script".into()));
     }
-    // SAFETY: `ACTIVE` points at a live `CallCtx` while `eval` runs the
-    // script on this thread (see `Active`), and nothing else uses it then:
-    // `eval` itself is inside `st.run`, and scripts can't nest.
+    // SAFETY: `ACTIVE` points at a live `CallCtx` while `run_script` runs
+    // the script on this thread (see `Active`), and nothing else uses it
+    // then: `run_script` itself is inside `st.run`, and scripts can't nest.
     let ctx = unsafe { &mut *ptr };
-    call(lua, args, ctx.ks, ctx.db, ctx.client, ctx.limits)
+    call(lua, args, ctx)
 }
 
 /// `redis.call` and `redis.pcall`, created once per Lua state.
@@ -347,87 +621,68 @@ fn install_calls(lua: &Lua, redis: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
-/// `EVAL script numkeys key... arg...` and its variants.
-pub(super) fn eval(
+/// `EVAL`'s numkeys, or the error to reply.
+fn numkeys(a: &Args) -> Result<usize, Frame> {
+    match parse_i64(&a[2]) {
+        None => Err(Frame::error("ERR value is not an integer or out of range")),
+        Some(n) if n < 0 => Err(Frame::error("ERR Number of keys can't be negative")),
+        Some(n) if n as u64 > (a.len() - 3) as u64 => Err(Frame::error(
+            "ERR Number of keys can't be greater than number of args",
+        )),
+        Some(n) => Ok(n as usize),
+    }
+}
+
+/// The script an `EVAL*` call names, compiled in `st`; or the error.
+fn resolve(
     name: &[u8],
     a: &Args,
-    ks: &mut Keyspace,
-    db: &Db,
-    client: &mut Client,
-) -> Frame {
-    let numkeys = match parse_i64(&a[2]) {
-        None => return Frame::error("ERR value is not an integer or out of range"),
-        Some(n) if n < 0 => return Frame::error("ERR Number of keys can't be negative"),
-        Some(n) if n as u64 > (a.len() - 3) as u64 => {
-            return Frame::error("ERR Number of keys can't be greater than number of args");
-        }
-        Some(n) => n as usize,
-    };
-    let engine = db.scripting();
-    let mut st = engine.lock();
-    let sha = if name.starts_with(b"EVALSHA") {
-        match std::str::from_utf8(&a[1]) {
-            Ok(sha) if st.get(sha).is_some() => sha.to_ascii_lowercase(),
-            _ => return Frame::error("NOSCRIPT No matching script. Please use EVAL."),
-        }
+    st: &mut State,
+    engine: &Engine,
+) -> Result<(String, Arc<Script>, mlua::Function), Frame> {
+    if name.starts_with(b"EVALSHA") {
+        let found = crate::script::sha_key(&a[1]).and_then(|sha| {
+            let (script, func) = st.get(engine, &sha)?;
+            Some((sha.into_owned(), script, func))
+        });
+        found.ok_or_else(|| Frame::error("NOSCRIPT No matching script. Please use EVAL."))
     } else {
-        match st.load(&a[1], true) {
-            Ok(sha) => sha,
-            Err(e) => return Frame::Error(e),
-        }
-    };
-    let (func, flags) = st.get(&sha).expect("just checked");
-    let limits = Limits {
-        read_only: name.ends_with(b"_RO") || flags.no_writes,
-        allow_oom: flags.allow_oom,
-    };
+        st.load(engine, &a[1], true).map_err(Frame::Error)
+    }
+}
+
+/// What a script may do, or the error that refuses it.
+fn limits(name: &[u8], script: &Script, db: &Db) -> Result<Limits, Frame> {
+    let flags = script.flags;
     if flags.shebang
         && !flags.allow_oom
         && !flags.no_writes
         && evict::over_limit(&db.persistence().live)
     {
-        return super::memory::oom();
+        return Err(super::memory::oom());
     }
-    if let Err(e) = st.set_args(&a[3..3 + numkeys], &a[3 + numkeys..]) {
-        return Frame::Error(format!("ERR {e}"));
-    }
+    Ok(Limits {
+        read_only: name.ends_with(b"_RO") || flags.no_writes,
+        allow_oom: flags.allow_oom,
+    })
+}
 
-    // The script's SELECT doesn't change the caller's database, and its
-    // writes reach the AOF as one MULTI/EXEC (opened at the first write).
-    let caller_db = client.db;
-    let outer = client.script_multi;
-    if outer.is_none() {
-        client.script_multi = Some(false);
-    }
-    let control = db.script_control();
-    if !st.calls_installed {
-        if let Err(e) = install_calls(&st.lua, &st.redis) {
-            return Frame::Error(format!("ERR {e}"));
-        }
-        st.calls_installed = true;
-    }
-    let mut ctx = CallCtx {
-        ks,
-        db,
-        client,
-        limits,
-    };
-    let result = {
+/// Runs a script with `ctx` as `redis.call`'s context. Returns where its
+/// commands ran and the argument buffers back, with the outcome.
+fn run_script<'a>(
+    st: &State,
+    func: &mlua::Function,
+    mut ctx: CallCtx<'a>,
+) -> (Target<'a>, Vec<Vec<u8>>, mlua::Result<MultiValue>, bool) {
+    let (result, killed) = {
         let _active = Active::set(&mut ctx);
-        st.run(&func, control)
+        st.run(func)
     };
-    let client = ctx.client;
-    client.db = caller_db;
-    if outer.is_none() {
-        if client.script_multi == Some(true) {
-            if let Some(aof) = db.persistence().aof() {
-                aof.feed(client.db, &[b"EXEC".to_vec()]);
-            }
-        }
-        client.script_multi = None;
-    }
+    (ctx.target, ctx.argv, result, killed)
+}
 
-    let (ran, killed) = result;
+/// The reply for a finished run.
+fn reply(ran: mlua::Result<MultiValue>, killed: bool, sha: &str) -> Frame {
     let values = match ran {
         Ok(values) => values,
         Err(e) => return Frame::Error(single_line(&format!("ERR {e}"))),
@@ -439,9 +694,164 @@ pub(super) fn eval(
         return to_frame(&first);
     }
     match first {
-        Value::Table(t) => script_error(&t, &sha, killed),
+        Value::Table(t) => script_error(&t, sha, killed),
         _ => Frame::error("ERR unknown error"),
     }
+}
+
+fn prepare(st: &mut State, keys: &[Vec<u8>], argv: &[Vec<u8>]) -> Result<(), Frame> {
+    st.set_args(keys, argv)
+        .map_err(|e| Frame::Error(format!("ERR {e}")))?;
+    if !st.calls_installed {
+        install_calls(&st.lua, &st.redis).map_err(|e| Frame::Error(format!("ERR {e}")))?;
+        st.calls_installed = true;
+    }
+    Ok(())
+}
+
+/// `EVAL`, `EVALSHA` and their `_RO` forms with the keyspace held shared
+/// and only the stripes of the declared `KEYS` locked, so scripts on
+/// other keys (and other commands) run at the same time. `None` means the
+/// call goes to the exclusive path ([`eval`]): the script is known to need
+/// it, or this run found out (see [`SharedRun::run`]), with nothing left
+/// changed.
+///
+/// Lock order: keyspace (shared), then a Lua state, then stripes. The
+/// exclusive path takes the keyspace, then a Lua state. A Lua state is
+/// never waited for while holding stripes, and the stripes a script adds
+/// later are waited for only in order (see [`StripeView::extend`]).
+pub(super) fn eval_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
+    if a.len() < 3 {
+        return None;
+    }
+    let numkeys = numkeys(a).ok()?;
+    let start = std::time::Instant::now();
+    let shared = db.shared();
+    let reply = eval_holding(name, a, numkeys, &shared, start, db, client)?;
+    let pending = shared.signals().pending();
+    drop(shared);
+    if pending {
+        super::blocking::serve_ready(&mut db.lock(), db);
+    }
+    crate::stats::note_ran(start);
+    Some(reply)
+}
+
+/// [`eval_shared`] once the keyspace is held shared.
+fn eval_holding(
+    name: &[u8],
+    a: &Args,
+    numkeys: usize,
+    shared: &crate::db::Shared<'_>,
+    start: std::time::Instant,
+    db: &Db,
+    client: &mut Client,
+) -> Option<Frame> {
+    let current = client.db;
+    let store = shared.store(current)?;
+    let engine = db.scripting();
+    let mut st = engine.acquire();
+    let (sha, script, func) = match resolve(name, a, &mut st, engine) {
+        Ok(found) => found,
+        Err(e) => return Some(e),
+    };
+    if script.needs_exclusive() {
+        return None;
+    }
+    let limits = match limits(name, &script, db) {
+        Ok(l) => l,
+        Err(e) => return Some(e),
+    };
+    let keys = &a[3..3 + numkeys];
+    if let Err(e) = prepare(&mut st, keys, &a[3 + numkeys..]) {
+        return Some(e);
+    }
+    let mask = keys
+        .iter()
+        .fold(0u64, |m, k| m | 1 << crate::db::stripe_of(k));
+    let view = store.lock_stripes(mask);
+    let argv = std::mem::take(&mut st.argv);
+    let ctx = CallCtx {
+        target: Target::Shared(SharedRun {
+            view,
+            signals: shared.signals(),
+            db: current,
+            script: &script,
+            undo: Vec::new(),
+            aof: Vec::new(),
+            writes: 0,
+            moved: false,
+        }),
+        db,
+        client,
+        limits,
+        control: db.script_control().slot(st.slot),
+        argv,
+    };
+    // The script sees one time throughout, as in Redis.
+    crate::clock::set_now(Some(start));
+    let (target, argv, ran, killed) = run_script(&st, &func, ctx);
+    crate::clock::set_now(None);
+    let mut run = match target {
+        Target::Shared(run) => run,
+        Target::Locked(_ks) => unreachable!("set above"),
+    };
+    if run.moved {
+        drop(run);
+        st.argv = argv;
+        return None;
+    }
+    run.commit(db);
+    drop(run);
+    st.argv = argv;
+    Some(reply(ran, killed, &sha))
+}
+
+/// `EVAL script numkeys key... arg...` and its variants, with the keyspace
+/// held exclusively: inside `MULTI`, and for scripts that need more than
+/// [`eval_shared`] offers.
+pub(super) fn eval(
+    name: &[u8],
+    a: &Args,
+    ks: &mut Keyspace,
+    db: &Db,
+    client: &mut Client,
+) -> Frame {
+    let numkeys = tri!(numkeys(a));
+    let engine = db.scripting();
+    let mut st = engine.acquire();
+    let (sha, script, func) = tri!(resolve(name, a, &mut st, engine));
+    let limits = tri!(limits(name, &script, db));
+    tri!(prepare(&mut st, &a[3..3 + numkeys], &a[3 + numkeys..]));
+
+    // The script's SELECT doesn't change the caller's database, and its
+    // writes reach the AOF as one MULTI/EXEC (opened at the first write).
+    let caller_db = client.db;
+    let outer = client.script_multi;
+    if outer.is_none() {
+        client.script_multi = Some(false);
+    }
+    let argv = std::mem::take(&mut st.argv);
+    let ctx = CallCtx {
+        target: Target::Locked(ks),
+        db,
+        client: &mut *client,
+        limits,
+        control: db.script_control().slot(st.slot),
+        argv,
+    };
+    let (_, argv, ran, killed) = run_script(&st, &func, ctx);
+    st.argv = argv;
+    client.db = caller_db;
+    if outer.is_none() {
+        if client.script_multi == Some(true) {
+            if let Some(aof) = db.persistence().aof() {
+                aof.feed(client.db, &[b"EXEC".to_vec()]);
+            }
+        }
+        client.script_multi = None;
+    }
+    reply(ran, killed, &sha)
 }
 
 const HELP: &[&str] = &[
@@ -472,16 +882,16 @@ pub(super) fn script(db: &Db, a: &Args) -> Frame {
         ))
     };
     match sub.as_slice() {
-        b"LOAD" if a.len() == 3 => match db.scripting().lock().load(&a[2], false) {
+        b"LOAD" if a.len() == 3 => match db.scripting().load(&a[2]) {
             Ok(sha) => Frame::Bulk(sha.into_bytes()),
             Err(e) => Frame::Error(e),
         },
         b"EXISTS" if a.len() >= 3 => {
-            let st = db.scripting().lock();
+            let engine = db.scripting();
             Frame::Array(
                 a[2..]
                     .iter()
-                    .map(|sha| Frame::Integer(st.exists(sha) as i64))
+                    .map(|sha| Frame::Integer(engine.exists(sha) as i64))
                     .collect(),
             )
         }
@@ -491,7 +901,7 @@ pub(super) fn script(db: &Db, a: &Args) -> Frame {
                     return Frame::error("ERR SCRIPT FLUSH only support SYNC|ASYNC option");
                 }
             }
-            db.scripting().lock().flush();
+            db.scripting().flush();
             Frame::ok()
         }
         b"KILL" if a.len() == 2 => match db.script_control().kill() {

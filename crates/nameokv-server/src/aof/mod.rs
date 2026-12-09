@@ -244,6 +244,22 @@ impl Aof {
         encode_command(&mut st.buf, args);
     }
 
+    /// Logs several commands with nothing from other threads between them
+    /// (a script's `MULTI ... EXEC`).
+    pub fn feed_batch(&self, db: usize, commands: &[Vec<Vec<u8>>]) {
+        let mut st = self.lock();
+        if st.selected_db != Some(db) {
+            encode_command(
+                &mut st.buf,
+                &[b"SELECT".to_vec(), db.to_string().into_bytes()],
+            );
+            st.selected_db = Some(db);
+        }
+        for args in commands {
+            encode_command(&mut st.buf, args);
+        }
+    }
+
     /// Writes queued commands to the file. With `always`, also waits until
     /// they are on disk; fsyncs are shared, so one covers every write made
     /// before it started (group commit). This can block for milliseconds, so

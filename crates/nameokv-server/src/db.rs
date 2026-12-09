@@ -720,7 +720,60 @@ pub struct StripeView<'a> {
     _many: Vec<MutexGuard<'a, ()>>,
 }
 
-impl StripeView<'_> {
+impl<'a> StripeView<'a> {
+    /// The stripes held (bit `i` = stripe `i`).
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    /// Also locks the stripes in `mask`, for a script that reached past
+    /// its declared keys. Stripes above every held one are waited for (in
+    /// order, as [`Store::lock_stripes`] does); lower ones are only tried,
+    /// since waiting for them could deadlock with a holder that waits for
+    /// one of ours. False if one of those was busy (the stripes taken so
+    /// far stay held until the view is dropped).
+    pub fn extend(&mut self, mask: u64) -> bool {
+        let new = mask & !self.mask;
+        if new == 0 {
+            return true;
+        }
+        let top = 64 - self.mask.leading_zeros(); // stripes below `top` may be held
+        let below = if top == 0 {
+            0
+        } else {
+            new & (u64::MAX >> (64 - top))
+        };
+        let mut bits = below;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            match self.store.stripes[i].lock.try_lock() {
+                Ok(g) => self.hold(i, g),
+                Err(std::sync::TryLockError::Poisoned(p)) => self.hold(i, p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            }
+        }
+        let mut bits = new & !below;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let g = self.store.stripes[i]
+                .lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.hold(i, g);
+        }
+        true
+    }
+
+    fn hold(&mut self, i: usize, g: MutexGuard<'a, ()>) {
+        if let Some(one) = self._one.take() {
+            self._many.push(one);
+        }
+        self._many.push(g);
+        self.mask |= 1 << i;
+    }
+
     fn part_mut(&mut self, key: &[u8]) -> &mut Part {
         let i = stripe_of(key);
         assert!(
@@ -1220,7 +1273,7 @@ pub struct Db {
     hub: Arc<Hub>,
     /// The Lua engine, created on first use.
     scripting: Arc<OnceLock<crate::script::Engine>>,
-    script_control: Arc<crate::script::Control>,
+    script_control: Arc<crate::script::Controls>,
     stats: Arc<crate::stats::Stats>,
 }
 
@@ -1264,7 +1317,7 @@ impl Db {
     }
 
     /// Running-script state; doesn't create the engine.
-    pub fn script_control(&self) -> &crate::script::Control {
+    pub fn script_control(&self) -> &crate::script::Controls {
         &self.script_control
     }
 

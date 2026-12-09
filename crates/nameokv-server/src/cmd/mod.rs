@@ -254,6 +254,14 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
     if let Some(reply) = run_shared(&name, a, db, client) {
         return Outcome::Reply(reply);
     }
+    if matches!(
+        name.as_slice(),
+        b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO"
+    ) {
+        if let Some(reply) = script::eval_shared(&name, a, db, client) {
+            return Outcome::Reply(reply);
+        }
+    }
     let mut ks = db.lock();
     let start = std::time::Instant::now();
     let outcome = if blocking::BLOCKING.contains(&name.as_slice()) {
@@ -266,9 +274,9 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
     outcome
 }
 
-/// While another client's script runs: `SCRIPT KILL` and `SHUTDOWN
-/// NOSAVE` act at once; anything else waits for the script, or gets
-/// `BUSY` once it has run for too long.
+/// While other clients' scripts run: `SCRIPT KILL` and `SHUTDOWN NOSAVE`
+/// act at once; while one of them is slow, anything else waits for it, or
+/// gets `BUSY` once it has run for too long.
 fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
     let control = db.script_control();
     if !control.running() {
@@ -292,8 +300,13 @@ fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
     }
     let threshold = std::time::Duration::from_millis(db.persistence().live.busy_reply_threshold());
     let wait = || {
-        while control.running() {
-            if control.busy_for() >= threshold {
+        loop {
+            let busy = control.busy_for();
+            // Quick scripts (others may run all the time) don't hold us.
+            if busy < crate::script::RELEASE_AFTER {
+                return None;
+            }
+            if busy >= threshold {
                 return Some(Outcome::Reply(Frame::error(
                     "BUSY NameoKV is busy running a script. You can only call SCRIPT KILL or \
                      SHUTDOWN NOSAVE.",
@@ -301,7 +314,6 @@ fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        None
     };
     // Don't hold up the other connections on this worker thread.
     let multi_thread = tokio::runtime::Handle::try_current()
@@ -421,23 +433,41 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
         Some(reply) => reply,
         None => dispatch(name, a, ks.db(current), p),
     };
-    if is_write(name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
-        p.record_write();
-        touch_written_keys(ks, current, name, a);
-        if let Some(aof) = p.aof() {
-            if let Some(entry) = aof_entry(name, a, &reply) {
-                // A script's writes are logged as one transaction.
-                if client.script_multi == Some(false) {
-                    aof.feed(current, &[b"MULTI".to_vec()]);
-                    client.script_multi = Some(true);
-                }
-                // Still under the keyspace lock: the log order must be the
-                // execution order.
-                aof.feed(current, &entry);
-            }
-        }
+    if is_write(name) {
+        note_locked_write(name, a, &reply, ks, db, client);
     }
     reply
+}
+
+/// After a write command ran with the keyspace held exclusively: counts
+/// and logs it if it succeeded, and tells `WATCH` about its keys.
+fn note_locked_write(
+    name: &[u8],
+    a: &Args,
+    reply: &Frame,
+    ks: &mut Keyspace,
+    db: &Db,
+    client: &mut Client,
+) {
+    if matches!(reply, Frame::Error(_)) || is_plain_read(name, a) {
+        return;
+    }
+    let p = db.persistence();
+    let current = client.db;
+    p.record_write();
+    touch_written_keys(ks, current, name, a);
+    if let Some(aof) = p.aof() {
+        if let Some(entry) = aof_entry(name, a, reply) {
+            // A script's writes are logged as one transaction.
+            if client.script_multi == Some(false) {
+                aof.feed(current, &[b"MULTI".to_vec()]);
+                client.script_multi = Some(true);
+            }
+            // Still under the keyspace lock: the log order must be the
+            // execution order.
+            aof.feed(current, &entry);
+        }
+    }
 }
 
 /// Commands of [`dispatch`] that can't run with the keyspace held shared:
@@ -565,7 +595,9 @@ fn command_flags(index: usize) -> u8 {
 }
 
 /// Calls `f` with each key a successful write in the current database may
-/// have changed (for the commands [`run_shared`] runs).
+/// have changed (for the commands [`run_shared`] runs). Scripts on the
+/// shared path rely on it to save the old values they may have to put
+/// back, so it must name every key a write can change.
 fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
     match name {
         b"MSET" | b"MSETNX" => a[1..].iter().step_by(2).for_each(|k| f(k)),
@@ -575,6 +607,11 @@ fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
             f(&a[2]);
         }
         b"COPY" => f(&a[2]),
+        b"BITOP" => {
+            if let Some(dest) = a.get(2) {
+                f(dest);
+            }
+        }
         _ => {
             if let Some(key) = a.get(1) {
                 f(key);

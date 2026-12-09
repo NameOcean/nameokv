@@ -55,6 +55,10 @@ impl Persistence {
         self.dirty.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_writes(&self, n: u64) {
+        self.dirty.fetch_add(n, Ordering::Relaxed);
+    }
+
     fn mark_saved(&self, dirty_at_start: u64) {
         // Keep writes that arrived while the snapshot was being written.
         self.dirty.fetch_sub(dirty_at_start, Ordering::Relaxed);

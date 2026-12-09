@@ -221,6 +221,17 @@ mod tests {
         assert!(COMMANDS.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
+    /// `redis.call` finds commands through the metadata.
+    #[test]
+    fn every_command_has_metadata() {
+        for (name, _, _) in COMMANDS {
+            assert!(
+                super::super::introspect::find(name.as_bytes()).is_some(),
+                "{name}"
+            );
+        }
+    }
+
     /// Every command the dispatcher matches on must be in the table, with
     /// the same argument counts.
     #[test]
