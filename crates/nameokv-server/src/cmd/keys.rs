@@ -207,15 +207,7 @@ fn encoding(value: &Value) -> &'static str {
                 "quicklist"
             }
         }
-        Value::Set(set) => {
-            if set.len() <= 512 && set.iter().all(|m| parse_i64(m).is_some()) {
-                "intset"
-            } else if small(set.len(), 128, set.iter().map(|m| m.as_slice())) {
-                "listpack"
-            } else {
-                "hashtable"
-            }
-        }
+        Value::Set(set) => set.encoding(),
         Value::Hash(h) => h.encoding(),
         Value::ZSet(z) => {
             if small(z.len(), 128, z.iter().map(|(m, _)| m)) {

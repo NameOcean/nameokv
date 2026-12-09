@@ -7,15 +7,15 @@ use super::{
     syntax_error,
 };
 use crate::db::{Entry, Keys, Value};
-use crate::table::Members;
+use crate::members::Members;
 
 fn new_set() -> Value {
-    Value::Set(Box::default())
+    Value::Set(Members::default())
 }
 
 pub(super) fn sadd(s: &mut dyn Keys, a: &Args) -> Frame {
     let set = tri!(lookup_or_create(s, &a[1], Value::as_set_mut, new_set));
-    let added = a[2..].iter().filter(|m| set.insert((*m).clone())).count();
+    let added = a[2..].iter().filter(|m| set.insert_from(m)).count();
     Frame::Integer(added as i64)
 }
 
@@ -35,7 +35,7 @@ fn set_reply(members: impl IntoIterator<Item = Vec<u8>>) -> Frame {
 
 pub(super) fn smembers(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_set_mut)) {
-        Some(set) => set_reply(set.iter().cloned()),
+        Some(set) => set_reply(set.iter().map(|m| m.into_owned())),
         None => set_reply([]),
     }
 }
@@ -68,7 +68,7 @@ fn parse_count(a: &Args) -> Result<Option<i64>, Frame> {
 }
 
 fn random_member(set: &Members) -> Option<Vec<u8>> {
-    set.random(random_below(set.len().max(1)) as u64).cloned()
+    set.random(random_below(set.len().max(1)) as u64)
 }
 
 /// `SPOP key [count]`.
@@ -122,7 +122,7 @@ pub(super) fn srandmember(s: &mut dyn Keys, a: &Args) -> Frame {
         Some(n) => {
             let n = n as usize;
             if n >= set.len() {
-                return bulk_array(set.iter().cloned());
+                return bulk_array(set.iter().map(|m| m.into_owned()));
             }
             let mut picked: HashSet<Vec<u8>> = HashSet::with_capacity(n);
             while picked.len() < n {
@@ -146,7 +146,7 @@ pub(super) fn smove(s: &mut dyn Keys, a: &Args) -> Frame {
     }
     s.remove_if_empty(src);
     let target = tri!(lookup_or_create(s, dst, Value::as_set_mut, new_set));
-    target.insert(member.clone());
+    target.insert_from(member);
     Frame::Integer(1)
 }
 
@@ -186,7 +186,7 @@ pub(super) fn combine(s: &mut dyn Keys, keys: &Args, op: Op, dest: Option<&Vec<u
             if len == 0 {
                 s.remove(dest);
             } else {
-                s.set(dest.clone(), Entry::new(Value::Set(Box::new(result))));
+                s.set(dest.clone(), Entry::new(Value::Set(result.compacted())));
             }
             Frame::Integer(len as i64)
         }
@@ -227,7 +227,7 @@ pub(super) fn sintercard(s: &mut dyn Keys, a: &Args) -> Frame {
     let (head, rest) = sets.split_first().expect("at least one key");
     let mut count = 0usize;
     for m in head.iter() {
-        if rest.iter().all(|other| other.contains(m)) {
+        if rest.iter().all(|other| other.contains(&m)) {
             count += 1;
             if limit > 0 && count >= limit {
                 break;

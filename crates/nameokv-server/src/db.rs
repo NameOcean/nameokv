@@ -8,10 +8,11 @@ use crate::block::Waiter;
 use crate::config::Config;
 use crate::dict::Dict;
 use crate::glob::glob_match;
+use crate::members::Members;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
 use crate::scan;
-use crate::table::{Members, Table};
+use crate::table::Table;
 use crate::zset::ZSet;
 
 pub type Bytes = Vec<u8>;
@@ -23,7 +24,7 @@ pub enum Value {
     // (most keys are strings).
     Hash(Dict),
     List(Box<VecDeque<Bytes>>),
-    Set(Box<Members>),
+    Set(Members),
     ZSet(Box<ZSet>),
 }
 

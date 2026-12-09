@@ -13,6 +13,8 @@ pub mod dict;
 pub mod evict;
 pub mod glob;
 pub mod hll;
+pub mod limits;
+pub mod members;
 pub mod persist;
 pub mod pubsub;
 pub mod rdb;

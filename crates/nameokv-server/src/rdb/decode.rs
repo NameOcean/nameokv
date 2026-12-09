@@ -6,7 +6,7 @@ use super::*;
 use crate::clock::{instant_from_unix, unix_now};
 use crate::db::{Entry, Keyspace, MAX_DATABASES, Value};
 use crate::dict::Dict;
-use crate::table::Members;
+use crate::members::Members;
 use crate::zset::ZSet;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -118,11 +118,11 @@ impl<'a> Reader<'a> {
             }
             TYPE_SET => {
                 let n = self.count()?;
-                let mut set = Members::with_capacity(n.min(1 << 16));
+                let mut members = Vec::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
-                    set.insert(self.string()?);
+                    members.push(self.string()?);
                 }
-                Value::Set(Box::new(set))
+                Value::Set(Members::from_members(members))
             }
             TYPE_ZSET | TYPE_ZSET_2 => {
                 let n = self.count()?;
@@ -153,16 +153,14 @@ impl<'a> Reader<'a> {
             TYPE_SET_INTSET => {
                 let blob = self.string()?;
                 let ints = packed::intset(&blob).ok_or(RdbError::Corrupt("bad intset"))?;
-                Value::Set(Box::new(
+                Value::Set(Members::from_members(
                     ints.into_iter()
                         .map(|n| n.to_string().into_bytes())
                         .collect(),
                 ))
             }
             TYPE_LIST_ZIPLIST => Value::List(Box::new(self.packed(packed::ziplist)?.into())),
-            TYPE_SET_LISTPACK => Value::Set(Box::new(
-                self.packed(packed::listpack)?.into_iter().collect(),
-            )),
+            TYPE_SET_LISTPACK => Value::Set(Members::from_members(self.packed(packed::listpack)?)),
             TYPE_HASH_ZIPLIST | TYPE_HASH_LISTPACK => {
                 let decode = if kind == TYPE_HASH_ZIPLIST {
                     packed::ziplist

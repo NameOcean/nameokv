@@ -105,7 +105,7 @@ pub(super) fn sscan(s: &mut dyn Keys, a: &Args) -> Frame {
     let items = members
         .into_iter()
         .filter(|m| matches(o.pattern, m))
-        .map(|m| Frame::Bulk(m.clone()))
+        .map(|m| Frame::Bulk(m.into_owned()))
         .collect();
     reply(next, items)
 }

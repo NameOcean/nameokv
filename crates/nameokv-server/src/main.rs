@@ -307,7 +307,7 @@ async fn main() -> ExitCode {
     };
     let rdb_path = cfg.rdb_path();
     evict::set_lfu(cfg.maxmemory_policy.is_lfu());
-    nameokv_server::dict::set_limits(cfg.hash_limits);
+    nameokv_server::limits::set(cfg.encodings);
     let db = Db::with_config(cfg);
 
     // Refuse to start on data we can't read rather than silently starting

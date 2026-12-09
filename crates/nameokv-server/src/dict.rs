@@ -9,67 +9,11 @@
 //! comes, gets its own variant (as upstream's `listpackex`) instead of
 //! changing this layout.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use crate::table::Table;
 
 type Pair = (Vec<u8>, Vec<u8>);
 
-/// When a hash stays packed: at most `entries` fields, none of them and
-/// no value longer than `value` bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    pub entries: usize,
-    pub value: usize,
-}
-
-impl Default for Limits {
-    /// The reference server's defaults.
-    fn default() -> Self {
-        Limits {
-            entries: 512,
-            value: 64,
-        }
-    }
-}
-
-static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(512);
-static MAX_VALUE: AtomicUsize = AtomicUsize::new(64);
-
-#[cfg(test)]
-thread_local! {
-    // Tests run in parallel in one process: each test thread has its own
-    // limits, so one test's CONFIG SET doesn't change another's encodings.
-    static TEST_LIMITS: std::cell::Cell<Option<Limits>> = const { std::cell::Cell::new(None) };
-}
-
-/// The limits new conversions use.
-pub fn limits() -> Limits {
-    #[cfg(test)]
-    if let Some(l) = TEST_LIMITS.with(|t| t.get()) {
-        return l;
-    }
-    Limits {
-        entries: MAX_ENTRIES.load(Ordering::Relaxed),
-        value: MAX_VALUE.load(Ordering::Relaxed),
-    }
-}
-
-/// Changes the limits; existing hashes keep their encoding until a write
-/// takes them past the new ones.
-pub fn set_limits(l: Limits) {
-    #[cfg(test)]
-    {
-        TEST_LIMITS.with(|t| t.set(Some(l)));
-    }
-    #[cfg(not(test))]
-    {
-        MAX_ENTRIES.store(l.entries, Ordering::Relaxed);
-        MAX_VALUE.store(l.value, Ordering::Relaxed);
-    }
-}
-
-fn put_varint(out: &mut Vec<u8>, mut n: usize) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut n: usize) {
     while n >= 0x80 {
         out.push(n as u8 | 0x80);
         n >>= 7;
@@ -77,7 +21,7 @@ fn put_varint(out: &mut Vec<u8>, mut n: usize) {
     out.push(n as u8);
 }
 
-fn varint_len(mut n: usize) -> usize {
+pub(crate) fn varint_len(mut n: usize) -> usize {
     let mut len = 1;
     while n >= 0x80 {
         n >>= 7;
@@ -86,7 +30,7 @@ fn varint_len(mut n: usize) -> usize {
     len
 }
 
-fn get_varint(buf: &[u8], pos: &mut usize) -> usize {
+pub(crate) fn get_varint(buf: &[u8], pos: &mut usize) -> usize {
     let mut n = 0usize;
     let mut shift = 0;
     loop {
@@ -387,8 +331,8 @@ impl Dict {
         let Dict::Packed(p) = self else {
             return None;
         };
-        let lim = limits();
-        if field.len() > lim.value || value.len() > lim.value {
+        let lim = crate::limits::get();
+        if field.len() > lim.hash_value || value.len() > lim.hash_value {
             return None;
         }
         match p.find(field) {
@@ -396,7 +340,7 @@ impl Dict {
                 p.set_value(span, field, value);
                 Some(false)
             }
-            None if p.len() < lim.entries => {
+            None if p.len() < lim.hash_entries => {
                 p.push(field, value);
                 Some(true)
             }
@@ -501,11 +445,11 @@ impl Dict {
 
     /// A hash from pairs (later duplicates win), packed if they fit.
     pub fn from_pairs(pairs: Vec<Pair>) -> Dict {
-        let lim = limits();
-        let fits = pairs.len() <= lim.entries
+        let lim = crate::limits::get();
+        let fits = pairs.len() <= lim.hash_entries
             && pairs
                 .iter()
-                .all(|(f, v)| f.len() <= lim.value && v.len() <= lim.value);
+                .all(|(f, v)| f.len() <= lim.hash_value && v.len() <= lim.hash_value);
         if fits && distinct(&pairs) {
             return Dict::Packed(Packed::build(
                 pairs.iter().map(|(f, v)| (f.as_slice(), v.as_slice())),
@@ -556,7 +500,16 @@ impl<const N: usize> From<[Pair; N]> for Dict {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{self, Limits};
     use std::collections::HashMap;
+
+    fn set_limits(entries: usize, value: usize) {
+        limits::set(Limits {
+            hash_entries: entries,
+            hash_value: value,
+            ..Limits::default()
+        });
+    }
 
     fn b(s: &str) -> Vec<u8> {
         s.as_bytes().to_vec()
@@ -571,7 +524,7 @@ mod tests {
     #[test]
     fn behaves_like_a_map_in_both_encodings() {
         for entries in [0, 3, 64, 512] {
-            set_limits(Limits { entries, value: 8 });
+            set_limits(entries, 8);
             let mut d = Dict::default();
             let mut model: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
             let mut x = 0x9e3779b97f4a7c15u64;
@@ -604,15 +557,12 @@ mod tests {
             want.sort();
             assert_eq!(seen, want);
         }
-        set_limits(Limits::default());
+        limits::set(Limits::default());
     }
 
     #[test]
     fn converts_at_the_limits() {
-        set_limits(Limits {
-            entries: 3,
-            value: 4,
-        });
+        set_limits(3, 4);
         let mut d = Dict::default();
         assert!(d.is_packed());
         d.insert(b("a"), b("1"));
@@ -637,7 +587,7 @@ mod tests {
         let mut d = Dict::default();
         d.insert(b("fffff"), b("1"));
         assert!(!d.is_packed(), "field past the limit");
-        set_limits(Limits::default());
+        limits::set(Limits::default());
     }
 
     #[test]
@@ -670,10 +620,7 @@ mod tests {
 
     #[test]
     fn long_lengths_round_trip() {
-        set_limits(Limits {
-            entries: 10,
-            value: 1 << 20,
-        });
+        set_limits(10, 1 << 20);
         let mut d = Dict::default();
         let big = vec![7u8; 300_000];
         d.insert(b("big"), big.clone());
@@ -681,6 +628,6 @@ mod tests {
         assert!(d.is_packed());
         assert_eq!(d.get(b"big"), Some(big.as_slice()));
         assert_eq!(d.get(b"small"), Some(&b"s"[..]));
-        set_limits(Limits::default());
+        limits::set(Limits::default());
     }
 }

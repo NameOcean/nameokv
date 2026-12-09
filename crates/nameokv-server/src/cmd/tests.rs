@@ -2620,10 +2620,7 @@ fn hgetdel_and_hgetex() {
 /// The hash tests again with every hash a table instead of packed.
 #[test]
 fn hash_commands_on_tables() {
-    crate::dict::set_limits(crate::dict::Limits {
-        entries: 0,
-        value: 0,
-    });
+    crate::limits::set(crate::limits::none());
     let db = Db::new();
     run(&db, &["HSET", "h", "f", "v"]);
     assert_eq!(run(&db, &["OBJECT", "ENCODING", "h"]), bulk("hashtable"));
@@ -2632,6 +2629,104 @@ fn hash_commands_on_tables() {
     random_members_and_fields();
     hgetdel_and_hgetex();
     scan_family();
+}
+
+/// The set tests again with sets as packed strings, then as tables.
+#[test]
+fn set_commands_in_every_encoding() {
+    crate::limits::set(crate::limits::Limits {
+        set_intset_entries: 0,
+        ..Default::default()
+    });
+    let db = Db::new();
+    run(&db, &["SADD", "s", "1"]);
+    assert_eq!(run(&db, &["OBJECT", "ENCODING", "s"]), bulk("listpack"));
+    sets();
+    scan_family();
+    crate::limits::set(crate::limits::none());
+    let db = Db::new();
+    run(&db, &["SADD", "s", "1"]);
+    assert_eq!(run(&db, &["OBJECT", "ENCODING", "s"]), bulk("hashtable"));
+    sets();
+    scan_family();
+    sorted_set_algebra();
+}
+
+#[test]
+fn set_encodings() {
+    let db = Db::new();
+    let enc = |k: &str| run(&db, &["OBJECT", "ENCODING", k]);
+    run(
+        &db,
+        &[
+            "CONFIG",
+            "SET",
+            "set-max-listpack-entries",
+            "4",
+            "set-max-intset-entries",
+            "3",
+        ],
+    );
+    run(&db, &["SADD", "i", "3", "1", "2"]);
+    assert_eq!(enc("i"), bulk("intset"));
+    // Intsets come back sorted, as upstream.
+    assert_eq!(run(&db, &["SMEMBERS", "i"]), bulks(&["1", "2", "3"]));
+    run(&db, &["SADD", "i", "x"]);
+    assert_eq!(enc("i"), bulk("listpack"));
+    run(&db, &["SADD", "i", "y"]);
+    assert_eq!(enc("i"), bulk("hashtable"));
+    assert_eq!(
+        sorted(run(&db, &["SMEMBERS", "i"])),
+        bulks(&["1", "2", "3", "x", "y"])
+    );
+    // A small result of a big set's algebra is compact again.
+    run(&db, &["SADD", "small", "2", "x"]);
+    assert_eq!(
+        run(&db, &["SINTERSTORE", "dst", "i", "small"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(enc("dst"), bulk("listpack"));
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "set-max-intset-entries"]),
+        bulks(&["set-max-intset-entries", "3"])
+    );
+}
+
+#[test]
+fn set_dump_restore_keeps_the_encoding() {
+    let db = Db::new();
+    run(&db, &["SADD", "ints", "-5", "70000", "5000000000"]);
+    run(&db, &["SADD", "strs", "a", "b", "17"]);
+    for i in 0..200 {
+        run(&db, &["SADD", "big", &format!("m{i}")]);
+    }
+    for (key, encoding, rdb_type) in [
+        ("ints", "intset", 11u8),
+        ("strs", "listpack", 20),
+        ("big", "hashtable", 2),
+    ] {
+        let Frame::Bulk(payload) = run(&db, &["DUMP", key]) else {
+            panic!("no payload");
+        };
+        assert_eq!(payload[0], rdb_type, "{key}");
+        let copy = format!("{key}-copy");
+        let (mut client, _inbox) = Client::new(db.hub().clone());
+        let restore = Frame::Array(vec![
+            bulk("RESTORE"),
+            bulk(&copy),
+            bulk("0"),
+            Frame::Bulk(payload),
+        ]);
+        let Outcome::Reply(reply) = execute(restore, &db, &mut client) else {
+            panic!("no reply");
+        };
+        assert_eq!(reply, Frame::ok());
+        assert_eq!(
+            sorted(run(&db, &["SMEMBERS", &copy])),
+            sorted(run(&db, &["SMEMBERS", key]))
+        );
+        assert_eq!(run(&db, &["OBJECT", "ENCODING", &copy]), bulk(encoding));
+    }
 }
 
 #[test]

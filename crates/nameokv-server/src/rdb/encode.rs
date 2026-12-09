@@ -126,7 +126,11 @@ fn value_type(value: &Value) -> u8 {
     match value {
         Value::Str(_) => TYPE_STRING,
         Value::List(_) => TYPE_LIST,
-        Value::Set(_) => TYPE_SET,
+        Value::Set(s) => match s.rdb_blob() {
+            Some((true, _)) => TYPE_SET_INTSET,
+            Some((false, _)) => TYPE_SET_LISTPACK,
+            None => TYPE_SET,
+        },
         Value::Hash(h) if h.is_packed() => TYPE_HASH_LISTPACK,
         Value::Hash(_) => TYPE_HASH,
         Value::ZSet(_) => TYPE_ZSET_2,
@@ -142,12 +146,15 @@ fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
                 w.string(item)?;
             }
         }
-        Value::Set(set) => {
-            w.len(set.len() as u64)?;
-            for member in set.iter() {
-                w.string(member)?;
+        Value::Set(set) => match set.rdb_blob() {
+            Some((_, blob)) => w.string(&blob)?,
+            None => {
+                w.len(set.len() as u64)?;
+                for member in set.iter() {
+                    w.string(&member)?;
+                }
             }
-        }
+        },
         Value::Hash(hash) if hash.is_packed() => {
             let items = hash.iter().flat_map(|(f, v)| [f, v]);
             w.string(&packed::encode_listpack(items))?;

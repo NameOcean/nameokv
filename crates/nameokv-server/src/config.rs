@@ -57,8 +57,8 @@ pub struct Config {
     pub pidfile: Option<PathBuf>,
     /// Where log lines go; `None` = standard error.
     pub logfile: Option<PathBuf>,
-    /// When hashes stay packed (`hash-max-listpack-entries` / `-value`).
-    pub hash_limits: crate::dict::Limits,
+    /// When collections stay compact (`hash-max-listpack-entries`, ...).
+    pub encodings: crate::limits::Limits,
     /// The config file the server started from, as an absolute path.
     /// `CONFIG REWRITE` writes to it.
     pub config_file: Option<PathBuf>,
@@ -145,7 +145,7 @@ impl Default for Config {
             slowlog_max_len: 128,
             pidfile: None,
             logfile: None,
-            hash_limits: crate::dict::Limits::default(),
+            encodings: crate::limits::Limits::default(),
             config_file: None,
         }
     }

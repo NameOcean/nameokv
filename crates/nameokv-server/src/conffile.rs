@@ -158,9 +158,6 @@ const IGNORED: &[&str] = &[
     "sanitize-dump-payload",
     "server_cpulist",
     "server-cpulist",
-    "set-max-intset-entries",
-    "set-max-listpack-entries",
-    "set-max-listpack-value",
     "set-proc-title",
     "shutdown-on-sigint",
     "shutdown-on-sigterm",
@@ -207,10 +204,6 @@ const IGNORED: &[&str] = &[
     "tracking-table-max-keys",
     "unixsocketperm",
     "vset-force-single-threaded-execution",
-    "zset-max-listpack-entries",
-    "zset-max-listpack-value",
-    "zset-max-ziplist-entries",
-    "zset-max-ziplist-value",
 ];
 
 fn hex(c: u8) -> Option<u8> {
@@ -610,11 +603,9 @@ impl Loader {
             "hz" => cfg.hz = (int(one()?, 0, i32::MAX as i64)? as u64).clamp(1, 500),
             "slowlog-log-slower-than" => cfg.slowlog_log_slower_than = int(one()?, -1, i64::MAX)?,
             "slowlog-max-len" => cfg.slowlog_max_len = int(one()?, 0, i64::MAX)? as usize,
-            "hash-max-listpack-entries" | "hash-max-ziplist-entries" => {
-                cfg.hash_limits.entries = int(one()?, 0, i64::MAX)? as usize
-            }
-            "hash-max-listpack-value" | "hash-max-ziplist-value" => {
-                cfg.hash_limits.value = int(one()?, 0, i64::MAX)? as usize
+            n if crate::limits::canonical(n).is_some() => {
+                let v = int(one()?, 0, i64::MAX)? as usize;
+                *cfg.encodings.field_mut(n).expect("a limit") = v;
             }
             "pidfile" => cfg.pidfile = optional_path(one()?),
             "logfile" => cfg.logfile = optional_path(one()?),
@@ -817,10 +808,11 @@ mod tests {
         assert_eq!(c.maxmemory, 100 << 20);
         assert_eq!(c.hz, 500);
         assert_eq!(
-            c.hash_limits,
-            crate::dict::Limits {
-                entries: 128,
-                value: 32
+            c.encodings,
+            crate::limits::Limits {
+                hash_entries: 128,
+                hash_value: 32,
+                ..Default::default()
             }
         );
         assert!(c.config_file.is_some());

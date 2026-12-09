@@ -515,7 +515,7 @@ fn read_input(s: &mut dyn Keys, key: &[u8]) -> Result<HashMap<Vec<u8>, f64>, Fra
     Ok(match s.get(key).map(|e| &e.value) {
         None => HashMap::new(),
         Some(Value::ZSet(z)) => z.iter().map(|(m, sc)| (m.to_vec(), sc)).collect(),
-        Some(Value::Set(set)) => set.iter().map(|m| (m.clone(), 1.0)).collect(),
+        Some(Value::Set(set)) => set.iter().map(|m| (m.into_owned(), 1.0)).collect(),
         Some(_) => return Err(wrong_type()),
     })
 }

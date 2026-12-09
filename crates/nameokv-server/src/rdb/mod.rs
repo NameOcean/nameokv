@@ -20,6 +20,7 @@ use crate::db::Keyspace;
 
 pub use decode::{LoadStats, RestoreError, read, read_prefix, restore};
 pub use encode::{dump, write};
+pub use packed::encode_listpack;
 
 /// Version written into new files (`REDIS0011`).
 pub const WRITE_VERSION: u32 = 11;

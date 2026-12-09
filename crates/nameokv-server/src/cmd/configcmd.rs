@@ -12,9 +12,9 @@ use super::{Args, introspect};
 use crate::conffile::{self, Setting};
 use crate::config::{Config, Fsync, Live, SavePoint, parse_save_points};
 use crate::db::{Db, Keyspace};
-use crate::dict::Limits;
 use crate::evict::{Policy, parse_memory};
 use crate::glob::glob_match;
+use crate::limits::{self, Limits};
 
 const HELP: &[&str] = &[
     "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -47,6 +47,9 @@ const NAMES: &[&str] = &[
     "hash-max-listpack-value",
     "hash-max-ziplist-entries",
     "hash-max-ziplist-value",
+    "set-max-intset-entries",
+    "set-max-listpack-entries",
+    "set-max-listpack-value",
     "hz",
     "logfile",
     "maxclients",
@@ -61,6 +64,10 @@ const NAMES: &[&str] = &[
     "slowlog-log-slower-than",
     "slowlog-max-len",
     "timeout",
+    "zset-max-listpack-entries",
+    "zset-max-listpack-value",
+    "zset-max-ziplist-entries",
+    "zset-max-ziplist-value",
 ];
 
 const IMMUTABLE: &[&str] = &[
@@ -79,9 +86,7 @@ const IMMUTABLE: &[&str] = &[
 fn canonical(name: &str) -> &str {
     match name {
         "lua-time-limit" => "busy-reply-threshold",
-        "hash-max-ziplist-entries" => "hash-max-listpack-entries",
-        "hash-max-ziplist-value" => "hash-max-listpack-value",
-        n => n,
+        n => limits::canonical(n).unwrap_or(n),
     }
 }
 
@@ -96,8 +101,8 @@ fn path_or_empty(p: &Option<std::path::PathBuf>) -> String {
 }
 
 /// A parameter's value from the startup config, the live settings, the
-/// slow log limits and the hash encoding limits.
-fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), hash: Limits, name: &str) -> String {
+/// slow log limits and the encoding limits.
+fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), enc: Limits, name: &str) -> String {
     match canonical(name) {
         "appenddirname" => cfg.appenddirname.clone(),
         "appendfilename" => cfg.appendfilename.clone(),
@@ -108,8 +113,6 @@ fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), hash: Limits, name: 
         "databases" => cfg.databases.to_string(),
         "dbfilename" => cfg.dbfilename.clone(),
         "dir" => cfg.dir.display().to_string(),
-        "hash-max-listpack-entries" => hash.entries.to_string(),
-        "hash-max-listpack-value" => hash.value.to_string(),
         "hz" => live.hz().to_string(),
         "logfile" => path_or_empty(&cfg.logfile),
         "maxclients" => live.maxclients().to_string(),
@@ -124,7 +127,7 @@ fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), hash: Limits, name: 
         "slowlog-log-slower-than" => slowlog.0.to_string(),
         "slowlog-max-len" => slowlog.1.to_string(),
         "timeout" => live.timeout().to_string(),
-        _ => String::new(),
+        n => enc.field(n).map(|v| v.to_string()).unwrap_or_default(),
     }
 }
 
@@ -135,7 +138,7 @@ fn value(db: &Db, name: &str) -> String {
         stats.slowlog_slower_than.load(Ordering::Relaxed),
         stats.slowlog_max_len.load(Ordering::Relaxed),
     );
-    render(&p.config, &p.live, slowlog, crate::dict::limits(), name)
+    render(&p.config, &p.live, slowlog, limits::get(), name)
 }
 
 /// `CONFIG REWRITE`: puts the current settings back into the config file
@@ -167,16 +170,17 @@ fn rewrite(db: &Db) -> Frame {
                 name,
                 aliases: match name {
                     "busy-reply-threshold" => &["lua-time-limit"],
-                    "hash-max-listpack-entries" => &["hash-max-ziplist-entries"],
-                    "hash-max-listpack-value" => &["hash-max-ziplist-value"],
-                    _ => &[],
+                    n => match limits::NAMES.iter().find(|(c, _)| *c == n) {
+                        Some((_, Some(old))) => std::slice::from_ref(old),
+                        _ => &[],
+                    },
                 },
                 force: v
                     != render(
                         &defaults,
                         &default_live,
                         default_slowlog,
-                        defaults.hash_limits,
+                        defaults.encodings,
                         name,
                     ),
                 lines,
@@ -227,10 +231,8 @@ fn parse(name: &str, raw: &str) -> Result<Value, String> {
         "timeout" => int_in(raw, 0, i32::MAX as i64),
         "maxclients" => int_in(raw, 1, u32::MAX as i64),
         "hz" => int_in(raw, 0, i32::MAX as i64),
-        "busy-reply-threshold"
-        | "slowlog-max-len"
-        | "hash-max-listpack-entries"
-        | "hash-max-listpack-value" => int_in(raw, 0, i64::MAX),
+        "busy-reply-threshold" | "slowlog-max-len" => int_in(raw, 0, i64::MAX),
+        n if limits::canonical(n).is_some() => int_in(raw, 0, i64::MAX),
         "slowlog-log-slower-than" => int_in(raw, -1, i64::MAX),
         "protected-mode" => match raw.to_ascii_lowercase().as_str() {
             "yes" => Ok(Value::Bool(true)),
@@ -268,15 +270,12 @@ fn apply(db: &Db, name: &str, v: Value) {
         ("slowlog-log-slower-than", Value::Int(n)) => {
             stats.slowlog_slower_than.store(n, Ordering::Relaxed);
         }
-        // Hashes convert by the new limits from their next write on.
-        ("hash-max-listpack-entries", Value::Int(n)) => crate::dict::set_limits(Limits {
-            entries: n as usize,
-            ..crate::dict::limits()
-        }),
-        ("hash-max-listpack-value", Value::Int(n)) => crate::dict::set_limits(Limits {
-            value: n as usize,
-            ..crate::dict::limits()
-        }),
+        // Collections convert by the new limits from their next write on.
+        (n, Value::Int(v)) if limits::canonical(n).is_some() => {
+            let mut l = limits::get();
+            *l.field_mut(n).expect("a limit") = v as usize;
+            limits::set(l);
+        }
         ("protected-mode", Value::Bool(b)) => live.set_protected_mode(b),
         ("save", Value::Save(points)) => live.set_save_points(points),
         ("appendfsync", Value::Fsync(f)) => {

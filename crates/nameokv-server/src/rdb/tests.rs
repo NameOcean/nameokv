@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::dict::Dict;
-use crate::table::Members;
+use crate::members::Members;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -35,7 +35,7 @@ fn sample_store() -> Store {
     );
     s.set(
         b("set"),
-        Entry::new(Value::Set(Box::new(Members::from([b("x"), b("y")])))),
+        Entry::new(Value::Set(Members::from([b("x"), b("y")]))),
     );
     s.set(
         b("hash"),
