@@ -619,29 +619,6 @@ struct Stripe {
 // shared.
 unsafe impl Sync for Stripe {}
 
-/// Takes a stripe lock, spinning a while before sleeping on it. Holders
-/// keep it for one command, and on a hot key (every client on one stripe)
-/// `Mutex::lock` soon put each waiter to sleep in the kernel: the futex
-/// wait and wake cost more than the command, and the cores sat idle (2.9
-/// of 8 busy). A connection thread has nothing else to do while it waits,
-/// so it spins (`try_lock`, which also keeps the unlock free of a wake-up
-/// call), backing off, and sleeps only if the holder takes long (a slow
-/// script).
-fn lock_spinning(m: &Mutex<()>) -> MutexGuard<'_, ()> {
-    const TRIES: u32 = 2000;
-    for i in 0..TRIES {
-        match m.try_lock() {
-            Ok(g) => return g,
-            Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {}
-        }
-        for _ in 0..(1u32 << (i / 64).min(4)) {
-            std::hint::spin_loop();
-        }
-    }
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 /// One database (`SELECT n`): its keys spread over [`STRIPES`] stripes.
 pub struct Store {
     stripes: Box<[Stripe]>,
@@ -705,7 +682,10 @@ impl Store {
         let mut guards = Vec::new();
         let mut one = None;
         for i in mask.iter() {
-            let g = lock_spinning(&self.stripes[i].lock);
+            let g = self.stripes[i]
+                .lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if single {
                 one = Some(g);
             } else {
