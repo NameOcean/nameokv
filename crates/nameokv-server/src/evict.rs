@@ -6,9 +6,7 @@
 //! candidates, and the best one is evicted. `volatile-ttl` is exact here
 //! (the expiry index is ordered by deadline).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use crate::alloc;
 use crate::db::{Entry, Keyspace};
@@ -118,31 +116,32 @@ const TICK_MS: u128 = 100;
 const LFU_INIT: u8 = 5;
 const LFU_LOG_FACTOR: f64 = 10.0;
 
-fn start() -> Instant {
-    static START: OnceLock<Instant> = OnceLock::new();
-    *START.get_or_init(Instant::now)
+/// Milliseconds on the clock that access stamps count in.
+pub type Ms = u64;
+
+/// The time for access stamps: a coarse clock (a few ms of resolution is
+/// plenty for 100 ms ticks), cheap enough for every read.
+pub fn now() -> Ms {
+    crate::clock::coarse_ms()
 }
 
 /// LRU clock: 100 ms ticks since startup, 31 bits (wraps after ~6 years).
-fn ticks(now: Instant) -> u32 {
-    // Not `as_millis()`: its u128 division showed up in profiles.
-    let d = now.saturating_duration_since(start());
-    let ms = d.as_secs() * 1000 + u64::from(d.subsec_millis());
-    (ms / TICK_MS as u64) as u32 & !STAMPED
+fn ticks(now: Ms) -> u32 {
+    (now / TICK_MS as u64) as u32 & !STAMPED
 }
 
-fn minutes(now: Instant) -> u16 {
-    (now.saturating_duration_since(start()).as_secs() / 60) as u16
+fn minutes(now: Ms) -> u16 {
+    (now / 60_000) as u16
 }
 
 /// The LFU counter after decaying by one per idle minute.
-fn lfu_decayed(stamp: u32, now: Instant) -> u8 {
+fn lfu_decayed(stamp: u32, now: Ms) -> u8 {
     let last = (stamp >> 8) as u16;
     let idle = minutes(now).wrapping_sub(last);
     ((stamp & 0xff) as u8).saturating_sub(idle.min(255) as u8)
 }
 
-fn lfu_stamp(counter: u8, now: Instant) -> u32 {
+fn lfu_stamp(counter: u8, now: Ms) -> u32 {
     STAMPED | (u32::from(minutes(now)) << 8) | u32::from(counter)
 }
 
@@ -152,11 +151,11 @@ fn random_unit() -> f64 {
 
 /// The stamp for a key just accessed. `old` is its previous stamp (0 for
 /// a new key).
-pub fn on_access(old: u32, now: Instant) -> u32 {
+pub fn on_access(old: u32, now: Ms) -> u32 {
     access(old, now, lfu())
 }
 
-fn access(old: u32, now: Instant, lfu: bool) -> u32 {
+fn access(old: u32, now: Ms, lfu: bool) -> u32 {
     if !lfu {
         return STAMPED | ticks(now);
     }
@@ -176,7 +175,7 @@ fn access(old: u32, now: Instant, lfu: bool) -> u32 {
 
 /// The stamp for a key being created or overwritten. With LFU an
 /// overwritten key keeps its frequency.
-pub fn on_store(new: u32, old: Option<u32>, now: Instant) -> u32 {
+pub fn on_store(new: u32, old: Option<u32>, now: Ms) -> u32 {
     if new & STAMPED != 0 {
         return new; // moved or renamed: keeps its history
     }
@@ -189,7 +188,7 @@ pub fn on_store(new: u32, old: Option<u32>, now: Instant) -> u32 {
 
 /// The stamp for a key restored with `IDLETIME` (used under an LRU
 /// policy) or `FREQ` (under LFU); 0 ("stamp it as new") otherwise.
-pub fn restored(idle_secs: Option<u64>, freq: Option<u8>, now: Instant) -> u32 {
+pub fn restored(idle_secs: Option<u64>, freq: Option<u8>, now: Ms) -> u32 {
     match (lfu(), idle_secs, freq) {
         (false, Some(idle), _) => {
             let back = (idle.saturating_mul(1000) / TICK_MS as u64).min(u64::from(!STAMPED)) as u32;
@@ -201,17 +200,17 @@ pub fn restored(idle_secs: Option<u64>, freq: Option<u8>, now: Instant) -> u32 {
 }
 
 /// Seconds since the key was last accessed (`OBJECT IDLETIME`).
-pub fn idle_seconds(stamp: u32, now: Instant) -> u64 {
+pub fn idle_seconds(stamp: u32, now: Ms) -> u64 {
     u64::from(ticks(now).wrapping_sub(stamp & !STAMPED) & !STAMPED) * TICK_MS as u64 / 1000
 }
 
 /// The decayed access frequency (`OBJECT FREQ`).
-pub fn frequency(stamp: u32, now: Instant) -> u8 {
+pub fn frequency(stamp: u32, now: Ms) -> u8 {
     lfu_decayed(stamp, now)
 }
 
 /// Eviction score: higher is evicted first.
-fn score(entry: &Entry, now: Instant) -> u64 {
+fn score(entry: &Entry, now: Ms) -> u64 {
     let stamp = entry.access();
     if lfu() {
         255 - u64::from(lfu_decayed(stamp, now))
@@ -290,7 +289,7 @@ pub fn deny_oom(name: &[u8]) -> bool {
 /// Picks the next key to evict under `policy`, or `None` if there is no
 /// candidate (no keys, or no keys with a TTL for the volatile policies).
 pub fn pick(ks: &mut Keyspace, policy: Policy, samples: usize) -> Option<(usize, Vec<u8>)> {
-    let now = Instant::now();
+    let stamp_now = self::now();
     let volatile = policy.volatile_only();
     match policy {
         Policy::NoEviction => None,
@@ -333,7 +332,7 @@ pub fn pick(ks: &mut Keyspace, policy: Policy, samples: usize) -> Option<(usize,
                     };
                     let Some(key) = key else { break };
                     let Some(entry) = s.peek(&key) else { continue };
-                    let sc = score(entry, now);
+                    let sc = score(entry, stamp_now);
                     if pool.iter().any(|(_, pd, pk)| *pd == d && *pk == key) {
                         continue;
                     }
@@ -384,7 +383,7 @@ mod tests {
 
     #[test]
     fn lfu_counter_grows_logarithmically_and_decays() {
-        let now = start() + std::time::Duration::from_secs(3600);
+        let now: Ms = 3_600_000;
         let mut stamp = lfu_stamp(LFU_INIT, now);
         // A few hundred hits move the counter only a little past the start.
         for _ in 0..200 {
@@ -393,18 +392,15 @@ mod tests {
         let hot = frequency(stamp, now);
         assert!(hot > LFU_INIT && hot < 40, "{hot}");
         // One per idle minute.
-        let later = now + std::time::Duration::from_secs(5 * 60);
+        let later = now + 5 * 60_000;
         assert_eq!(frequency(stamp, later), hot - 5);
     }
 
     #[test]
     fn idle_time_in_seconds() {
-        let t0 = start() + std::time::Duration::from_secs(10);
+        let t0: Ms = 10_000;
         let stamp = STAMPED | ticks(t0);
         assert_eq!(idle_seconds(stamp, t0), 0);
-        assert_eq!(
-            idle_seconds(stamp, t0 + std::time::Duration::from_millis(2500)),
-            2
-        );
+        assert_eq!(idle_seconds(stamp, t0 + 2500), 2);
     }
 }

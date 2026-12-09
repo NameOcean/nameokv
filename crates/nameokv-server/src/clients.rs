@@ -14,14 +14,7 @@ use tokio::sync::Notify;
 
 /// Milliseconds since the process started, for idle times.
 pub fn now_ms() -> u64 {
-    ms_at(Instant::now())
-}
-
-/// [`now_ms`] for an instant already read.
-pub fn ms_at(at: Instant) -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    at.saturating_duration_since(*START.get_or_init(Instant::now))
-        .as_millis() as u64
+    crate::clock::coarse_ms()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

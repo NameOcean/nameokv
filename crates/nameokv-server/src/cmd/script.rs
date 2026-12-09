@@ -756,6 +756,7 @@ pub(super) fn eval_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -
         return None;
     }
     let numkeys = numkeys(a).ok()?;
+    let started = crate::clock::mono_ns();
     let start = std::time::Instant::now();
     let shared = db.shared();
     let reply = eval_holding(name, a, numkeys, &shared, start, db, client)?;
@@ -764,7 +765,7 @@ pub(super) fn eval_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -
     if pending {
         super::blocking::serve_ready(&mut db.lock(), db);
     }
-    crate::stats::note_ran(start);
+    crate::stats::note_ran(started);
     Some(reply)
 }
 

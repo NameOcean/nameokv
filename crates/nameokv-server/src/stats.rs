@@ -419,18 +419,18 @@ pub const COUNT_READS: u8 = 1;
 pub const NO_TOUCH: u8 = 2;
 
 thread_local! {
-    static RAN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static RAN: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Notes when the command running on this thread started executing with
 /// the keyspace lock held (waiting for the lock doesn't count, as in the
 /// reference server).
-pub fn note_ran(start: Instant) {
+pub fn note_ran(start: u64) {
     RAN.with(|r| r.set(Some(start)));
 }
 
 /// What [`note_ran`] noted since the last call, if anything.
-pub fn take_ran() -> Option<Instant> {
+pub fn take_ran() -> Option<u64> {
     RAN.with(Cell::take)
 }
 

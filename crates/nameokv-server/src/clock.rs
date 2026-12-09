@@ -4,18 +4,132 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static IN_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The current time: the running command's start time if it set one
-/// ([`set_now`]), so a command reads the clock once.
+/// The current time. Within a command ([`begin_command`]) the first call
+/// reads the clock and later ones return the same time, so a command sees
+/// one time throughout (as in Redis) and one that needs no time (a read
+/// of a key without a TTL) reads no clock at all.
 #[inline]
 pub fn now() -> Instant {
-    NOW.with(|n| n.get()).unwrap_or_else(Instant::now)
+    if let Some(at) = NOW.with(|n| n.get()) {
+        return at;
+    }
+    let at = Instant::now();
+    if IN_COMMAND.with(|c| c.get()) {
+        NOW.with(|n| n.set(Some(at)));
+    }
+    at
 }
 
 /// Sets (or clears) the time [`now`] returns on this thread.
 pub fn set_now(at: Option<Instant>) {
     NOW.with(|n| n.set(at));
+}
+
+/// Starts a command: [`now`] reads the clock on first use and keeps it.
+pub fn begin_command() {
+    NOW.with(|n| n.set(None));
+    IN_COMMAND.with(|c| c.set(true));
+}
+
+pub fn end_command() {
+    IN_COMMAND.with(|c| c.set(false));
+    NOW.with(|n| n.set(None));
+}
+
+/// Nanoseconds on a monotonic clock, for timing commands: the time stamp
+/// counter where it runs at a constant rate (two of these per command,
+/// where `clock_gettime` cost ~10% of a pipelined GET/SET; Redis's
+/// `monotonic.c` does the same), `Instant` elsewhere. Only differences
+/// mean anything.
+#[inline]
+pub fn mono_ns() -> u64 {
+    tsc::now_ns().unwrap_or_else(|| anchor().elapsed().as_nanos() as u64)
+}
+
+fn anchor() -> Instant {
+    static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *ANCHOR.get_or_init(Instant::now)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod tsc {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    struct Calibration {
+        t0: u64,
+        /// Nanoseconds per tick, as a 32.32 fixed-point number.
+        ns_per_tick: u64,
+    }
+
+    fn calibration() -> Option<&'static Calibration> {
+        static CAL: OnceLock<Option<Calibration>> = OnceLock::new();
+        CAL.get_or_init(|| {
+            let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+            let flags = info.lines().find(|l| l.starts_with("flags"))?;
+            let has = |f: &str| flags.split_whitespace().any(|w| w == f);
+            if !has("constant_tsc") || !has("nonstop_tsc") {
+                return None;
+            }
+            // SAFETY: x86_64 always has RDTSC.
+            let read = || unsafe { core::arch::x86_64::_rdtsc() };
+            let (i0, t0) = (Instant::now(), read());
+            while i0.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+            }
+            let (ns, t1) = (i0.elapsed().as_nanos() as u64, read());
+            let ticks = t1.checked_sub(t0).filter(|&t| t > 0)?;
+            Some(Calibration {
+                t0,
+                ns_per_tick: ((u128::from(ns) << 32) / u128::from(ticks)) as u64,
+            })
+        })
+        .as_ref()
+    }
+
+    #[inline]
+    pub fn now_ns() -> Option<u64> {
+        let cal = calibration()?;
+        // SAFETY: x86_64 always has RDTSC.
+        let t = unsafe { core::arch::x86_64::_rdtsc() };
+        let ticks = t.saturating_sub(cal.t0);
+        Some(((u128::from(ticks) * u128::from(cal.ns_per_tick)) >> 32) as u64)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+mod tsc {
+    #[inline]
+    pub fn now_ns() -> Option<u64> {
+        None
+    }
+}
+
+/// Milliseconds on a cheap monotonic clock with a few milliseconds'
+/// resolution (`CLOCK_MONOTONIC_COARSE` on Linux), since first use: for
+/// LRU/LFU stamps and idle times, which count in 100 ms and more.
+#[inline]
+pub fn coarse_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: a valid clock id and a valid pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+        let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+        static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        ms.saturating_sub(*BASE.get_or_init(|| ms))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let d = anchor().elapsed();
+        d.as_secs() * 1000 + u64::from(d.subsec_millis())
+    }
 }
 
 const FAR_FUTURE: Duration = Duration::from_secs(100 * 365 * 24 * 3600);

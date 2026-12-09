@@ -245,7 +245,7 @@ pub(super) fn object(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(entry) = s.get_untouched(&a[2]) else {
         return Frame::Null;
     };
-    let now = std::time::Instant::now();
+    let now = crate::evict::now();
     match sub.as_slice() {
         b"ENCODING" => Frame::bulk(encoding(&entry.value)),
         b"REFCOUNT" => Frame::Integer(1),
@@ -338,7 +338,7 @@ pub(super) fn restore(s: &mut dyn Keys, a: &Args) -> Frame {
     }
     let expires = at_ms
         .map(|at| crate::clock::instant_from_unix(std::time::Duration::from_millis(at as u64)));
-    let stamp = crate::evict::restored(idle, freq, std::time::Instant::now());
+    let stamp = crate::evict::restored(idle, freq, crate::evict::now());
     s.set(
         a[1].clone(),
         Entry::with_expiry(value, expires).with_access(stamp),

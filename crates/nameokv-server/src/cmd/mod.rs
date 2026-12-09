@@ -93,8 +93,9 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
     crate::stats::set_flags(0);
     // Timed from when the keyspace lock was taken (commands that don't
     // take it are too quick to time).
-    let end = std::time::Instant::now();
-    let elapsed = crate::stats::take_ran().map_or(std::time::Duration::ZERO, |start| end - start);
+    let elapsed = crate::stats::take_ran().map_or(std::time::Duration::ZERO, |start| {
+        std::time::Duration::from_nanos(crate::clock::mono_ns().saturating_sub(start))
+    });
 
     let stats = db.stats();
     let error = match &outcome {
@@ -117,7 +118,7 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
             stats.log_slow(&args, elapsed, &client.info.addr, name);
         }
     }
-    note_client_state(client, slot, crate::clients::ms_at(end));
+    note_client_state(client, slot, crate::clients::now_ms());
     outcome
 }
 
@@ -262,7 +263,7 @@ fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Cl
         }
     }
     let mut ks = db.lock();
-    let start = std::time::Instant::now();
+    let start = crate::clock::mono_ns();
     let outcome = if blocking::BLOCKING.contains(&name.as_slice()) {
         blocking::start(&name, a, &mut ks, db, client)
     } else {
@@ -541,12 +542,11 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
     let current = client.db;
     let shared = db.shared();
     let store = shared.store(current)?;
-    let start = std::time::Instant::now();
+    let start = crate::clock::mono_ns();
     let mut keys = store.lock_stripes(mask);
-    // The command sees one time throughout (as Redis does), read once.
-    crate::clock::set_now(Some(start));
+    crate::clock::begin_command();
     let reply = dispatch(name, a, &mut keys, p);
-    crate::clock::set_now(None);
+    crate::clock::end_command();
     if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
         p.record_write();
         let signals = shared.signals();

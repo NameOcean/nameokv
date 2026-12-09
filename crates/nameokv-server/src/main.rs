@@ -330,6 +330,8 @@ async fn main() -> ExitCode {
         "NameoKV {} by NameOcean, listening on {addr}",
         long_version()
     );
+    // Calibrates the command timer now, not on the first command.
+    nameokv_server::clock::mono_ns();
     eprintln!("serving clients on {threads} threads");
     let cfg = &db.persistence().config;
     let pidfile = PidFile::write(cfg.pidfile.as_deref());
