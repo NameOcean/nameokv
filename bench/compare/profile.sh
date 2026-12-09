@@ -3,7 +3,8 @@
 # so nothing is installed on the host) and writes reports to
 # $ROOT/profiles/<variant>-<time>/: report-self.txt (self time by symbol),
 # report-children.txt (inclusive), report-callers.txt (who calls the top
-# symbols), memtier.log.
+# symbols), report-dso.txt (self time by binary or vDSO, then symbol),
+# memtier.log.
 #
 #   profile.sh <variant> <seconds> [memtier args...]
 #   profile.sh nameokv-dev 10 --ratio=1:10 --pipeline=16 -t 10 -c 20
@@ -53,6 +54,8 @@ docker run --rm --privileged --pid=host -v "$ROOT:$ROOT" -v "$OUT:/out" kvbench-
     | grep -v '^$' > /out/report-children.txt
   perf report -i /out/perf.data --stdio --no-children --sort symbol --percent-limit 3 -g caller,0.5,callee,function,percent 2>/dev/null \
     | grep -v '^$' > /out/report-callers.txt
+  perf report -i /out/perf.data --stdio --no-children --sort dso,symbol --percent-limit 0.4 -g none 2>/dev/null \
+    | grep -v '^$' > /out/report-dso.txt
   rm /out/perf.data; chown -R $(id -u):$(id -g) /out"
 echo "server CPU: $(( (t1 - t0) * 100 / $(getconf CLK_TCK) / SECS ))% of one core"
 grep -E '^Totals' "$OUT/memtier.log" || tail -3 "$OUT/memtier.log"
