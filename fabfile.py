@@ -14,6 +14,8 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
                                        scripts/soak.py against the installed NameoKV
                                        (--after-bench: start once the running benchmark ends)
     fab bench-fetch                    copy results into bench/compare/results/
+    fab dist [--run-id ID]             the release build of HEAD's server code into dist/, for
+                                       the projects' `fab setup-redis` (redis_local.py)
     fab bench-uninstall                remove /opt/kvbench and the memtier image
 
 The scripts are shipped from the committed tree (`git archive HEAD`), so a run
@@ -88,21 +90,44 @@ def _artifact_run(run_id: str | None) -> tuple[str, str]:
                      "run `gh workflow run release.yml`, wait for it, or pass --run-id")
 
 
+def _download_binary(run_id: str, d: str) -> str:
+    """The nameokv-server of the release run's Linux x86_64 artifact, unpacked into d."""
+    subprocess.run(["gh", "run", "download", run_id, "-n", ARTIFACT, "-D", d], check=True)
+    bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
+    if not bins:  # the artifact may hold a tarball instead of the bare binary
+        tars = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith(".tar.gz")]
+        if not tars:
+            raise SystemExit(f"no nameokv-server in artifact {ARTIFACT} of run {run_id}")
+        subprocess.run(["tar", "-xzf", tars[0], "-C", d], check=True)
+        bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
+    return bins[0]
+
+
+@task(help={"run-id": "release workflow run to take the binary from (default: newest for HEAD)"})
+def dist(ctx, run_id=None):
+    """dist/nameokv-server-x86_64-unknown-linux-musl (and dist/COMMIT): the binary the projects'
+    redis_local.py installs. Built by CI (release.yml), never on this machine."""
+    run_id, commit = _artifact_run(run_id)
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(here, "dist")
+    os.makedirs(out, exist_ok=True)
+    with tempfile.TemporaryDirectory() as d:
+        b = _download_binary(run_id, d)
+        dest = os.path.join(out, "nameokv-server-x86_64-unknown-linux-musl")
+        os.replace(b, dest)
+        os.chmod(dest, 0o755)
+    with open(os.path.join(out, "COMMIT"), "w") as f:
+        f.write(f"{commit}\nrelease run {run_id}\n")
+    print(f"{dest}: release run {run_id}, server code of {commit[:12]}")
+
+
 @task(help={"run-id": "release workflow run to take the NameoKV binary from (default: newest for HEAD)"})
 def bench_setup(ctx, run_id=None):
     c = _conn()
     run_id, nk_commit = _artifact_run(run_id)
     _ship_scripts(c)
     with tempfile.TemporaryDirectory() as d:
-        subprocess.run(["gh", "run", "download", run_id, "-n", ARTIFACT, "-D", d], check=True)
-        bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
-        if not bins:  # the artifact may hold a tarball instead of the bare binary
-            tars = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith(".tar.gz")]
-            if not tars:
-                raise SystemExit(f"no nameokv-server in artifact {ARTIFACT} of run {run_id}")
-            subprocess.run(["tar", "-xzf", tars[0], "-C", d], check=True)
-            bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
-        c.put(bins[0], f"{ROOT}/nameokv-server.incoming")
+        c.put(_download_binary(run_id, d), f"{ROOT}/nameokv-server.incoming")
     c.run(f"bash {SCRIPTS}/setup.sh {ROOT}/nameokv-server.incoming {nk_commit} "
           f"&& rm {ROOT}/nameokv-server.incoming")
 

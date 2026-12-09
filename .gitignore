@@ -2,3 +2,4 @@
 *.rdb
 *.aof
 .DS_Store
+/dist/
