@@ -195,16 +195,17 @@ The keyspace, hashes and sets grow and shrink incrementally: a resize moves a fe
 
 `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` and `SCRIPT LOAD|EXISTS|FLUSH|KILL|HELP` run Lua 5.1 scripts the way the reference server does. Replies, error texts and sandbox behavior were diffed against Redis 8.6 over about 150 cases.
 
-- Scripts run atomically: no other command runs while one is going.
+- Scripts run atomically: nothing else sees or touches their keys while one runs.
+- Scripts run in parallel. A script that only uses the keys it declares in `KEYS` locks just those keys' stripes (one Lua state per core), so scripts and commands on other keys keep running. Undeclared keys still work, as in standalone Redis (libraries such as BullMQ build key names inside the script): the first time a script reaches past its `KEYS`, it starts over with the whole keyspace to itself, which costs nothing if it hasn't written yet. If it has, an undeclared key whose stripe can be locked without risking a deadlock is simply locked; otherwise its writes are put back first, so no one ever sees half a script. That script then always runs with the whole keyspace. The same goes for scripts that `SELECT`, call keyspace-wide commands (`KEYS`, `SCAN`, `DBSIZE`, `FLUSHALL`, `PUBLISH`, ...) or write to a value too big to save cheaply before the write (over 128 elements or 64 KB).
 - `redis.call`, `redis.pcall`, `redis.error_reply`, `redis.status_reply`, `redis.sha1hex`, `redis.log`, `redis.setresp(2)` and the `redis.REDIS_VERSION` constants are available, plus the `cjson`, `cmsgpack`, `bit` and `struct` libraries.
 - Same sandbox as upstream: globals are read-only, no `io`, `os` (only `os.clock`), `require`, `loadfile`, `dofile` or `debug`.
 - `#!lua flags=no-writes,allow-oom` shebangs are honored, and so is `EVAL_RO`. Commands that can't run in a script (`MULTI`, `SUBSCRIBE`, `CONFIG`, ...) are refused.
 - A script's `SELECT` doesn't change the caller's database.
 - Scripts are replicated as their effects: the AOF records the writes a script made, wrapped in `MULTI` … `EXEC`, never the `EVAL`. A script that only reads logs nothing. If the server dies mid-script, loading drops the unfinished transaction.
 - Scripts sent with `EVAL` are cached for `EVALSHA`; past 500 of them, the oldest are forgotten, as upstream. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`.
-- After `--busy-reply-threshold` (alias `--lua-time-limit`, default 5000 ms), other clients get `BUSY`. `SCRIPT KILL` then stops a script that hasn't written anything. Otherwise `UNKILLABLE` is returned, and only `SHUTDOWN NOSAVE` remains.
+- After `--busy-reply-threshold` (alias `--lua-time-limit`, default 5000 ms), other clients get `BUSY`. `SCRIPT KILL` then stops the slow script if it hasn't written anything (quick scripts running beside it are left alone). Otherwise `UNKILLABLE` is returned, and only `SHUTDOWN NOSAVE` remains.
 
-Not supported: `FUNCTION`/`FCALL` and `SCRIPT DEBUG`. `redis.setresp(3)` works: replies reach the script in RESP3 form (`nil`, `{map=...}`, `{set=...}`, `{double=...}`), and a script can return those tables, which RESP2 clients receive in their RESP2 form. Without pipelining, `EVAL` throughput is above the reference server's. Heavily pipelined `EVAL` from many clients reaches about 85-90% of its rate (measured 2026-12-08), because scripts move between CPU cores; thread-per-core sharding is on the roadmap.
+Not supported: `FUNCTION`/`FCALL` and `SCRIPT DEBUG`. `redis.setresp(3)` works: replies reach the script in RESP3 form (`nil`, `{map=...}`, `{set=...}`, `{double=...}`), and a script can return those tables, which RESP2 clients receive in their RESP2 form. Throughput: see [docs/benchmarks.md](docs/benchmarks.md).
 
 ## RESP3
 

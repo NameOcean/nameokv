@@ -8,8 +8,8 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
     fab bench-status                   is a run going, last log lines
     fab bench-stop                     stop a run, restore the CPU governor
     fab bench-build                    build HEAD on hizir as the `nameokv-dev` variant
-    fab bench-profile --variant nameokv-dev --args "--pipeline=16 -t 10 -c 20"
-                                       perf profile under a memtier load
+    fab bench-profile --variant nameokv-dev --args "--pipeline=16 -t 10 -c 20" [--script "<lua>"]
+                                       perf profile under a memtier load (--script: SCRIPT LOAD first)
     fab bench-fetch                    copy results into bench/compare/results/
     fab bench-uninstall                remove /opt/kvbench and the memtier image
 
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 
@@ -192,12 +193,15 @@ def bench_build(ctx):
 
 @task(help={"variant": "nameokv | nameokv-dev | redis-io8",
             "seconds": "how long perf records",
-            "args": "memtier arguments for the load"})
-def bench_profile(ctx, variant="nameokv-dev", seconds=10, args="--ratio=1:10 --pipeline=16 -t 10 -c 20"):
+            "args": "memtier arguments for the load",
+            "script": "a Lua script to SCRIPT LOAD first (for EVALSHA loads)"})
+def bench_profile(ctx, variant="nameokv-dev", seconds=10, args="--ratio=1:10 --pipeline=16 -t 10 -c 20",
+                  script=""):
     c = _conn()
     if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
         raise SystemExit("a benchmark is running: fab bench-status")
     _ship_scripts(c)
-    r = c.run(f"bash {SCRIPTS}/profile.sh {variant} {seconds} {args}")
+    env = f"PRELOAD_SCRIPT={shlex.quote(script)} " if script else ""
+    r = c.run(f"{env}bash {SCRIPTS}/profile.sh {variant} {seconds} {args}")
     out = r.stdout.strip().splitlines()[-1].split(": ", 1)[1]
     c.run(f"head -60 {out}/report-self.txt")

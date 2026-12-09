@@ -7,6 +7,7 @@
 #
 #   profile.sh <variant> <seconds> [memtier args...]
 #   profile.sh nameokv-dev 10 --ratio=1:10 --pipeline=16 -t 10 -c 20
+#   PRELOAD_SCRIPT='return 1' profile.sh nameokv-dev 10 --command='EVALSHA <sha> 0'
 #
 # Variants: nameokv nameokv-dev redis-io8 (pinned like run.sh: server on
 # SERVER_CPUS, memtier on CLIENT_CPUS). The key space (1M keys, 32 B) is
@@ -28,6 +29,10 @@ taskset -c "$SERVER_CPUS" "$bin" --port "$PORT" --bind 127.0.0.1 "${args[@]}" >"
 PID=$!
 trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null || true' EXIT
 for _ in $(seq 100); do [[ $("$REDIS_DIR/bin/redis-cli" -p "$PORT" ping 2>/dev/null) == PONG ]] && break; sleep 0.05; done
+# A Lua script the load calls with EVALSHA (its SHA1 is the body's).
+if [[ -n ${PRELOAD_SCRIPT:-} ]]; then
+  echo "loaded script $("$REDIS_DIR/bin/redis-cli" -p "$PORT" script load "$PRELOAD_SCRIPT")"
+fi
 mt() { docker run --rm --network host --cpuset-cpus "$CLIENT_CPUS" "$MEMTIER_IMAGE" \
   -s 127.0.0.1 -p "$PORT" --protocol=redis --hide-histogram "$@"; }
 mt --ratio=1:0 --key-pattern=P:P --key-minimum=1 --key-maximum=1000000 --data-size=32 \
