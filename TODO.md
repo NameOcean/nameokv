@@ -549,6 +549,14 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   unlock), `execute_command` self 13% (the name compared again and again:
   QUIT, auth list, MULTI list, a 14-arm match, `may_write`,
   `command_index`, then `dispatch`'s match).
+- Stripe unlock (`78e6485`): annotating showed ~90% of the
+  `StripeView` drop on the unlock's `xchg` (a full barrier waiting for the
+  command's stores to lines other cores had). `Stripe` is now
+  `repr(C, align(64))` on Linux (two lines; lock and hits/misses in the
+  first), and a read stores the LRU/LFU stamp only when it changed.
+  Quick runs against `1c32de9`: GET/SET +2.5% (1:1 32 B `-P 16` +7 to
+  +8%), types +1.1% (SADD `-P 16` +9%), nothing below -1%.
+  `profile.sh` now writes `report-annotate.txt` too.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
