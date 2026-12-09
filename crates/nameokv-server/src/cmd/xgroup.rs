@@ -608,36 +608,25 @@ pub(super) fn xautoclaim(s: &mut dyn Keys, a: &Args) -> Frame {
         let mut count = count;
         let mut claimed = Vec::new();
         let mut deleted = Vec::new();
-        let mut next = start;
+        // Where to look next; `None` once past the last possible ID.
+        let mut next = Some(start);
         let mut cursor = StreamId::MIN;
-        loop {
-            let Some(id) = g.pending.range(next..).next().map(|(id, _)| *id) else {
-                break;
-            };
+        while let Some(id) = next.and_then(|n| g.pending.range(n..).next().map(|(id, _)| *id)) {
             if attempts == 0 || count == 0 {
                 cursor = id;
                 break;
             }
             attempts -= 1;
-            next = match id.next() {
-                Some(n) => n,
-                None => StreamId::MAX,
-            };
+            next = id.next();
             let p = g.pending[&id].clone();
             let Some(fields) = st.entries.get(&id) else {
                 effect(claim_effect(key, name, id, &p, g.last_id));
                 g.ack(id);
                 deleted.push(id_frame(id));
                 count -= 1;
-                if id == StreamId::MAX {
-                    break;
-                }
                 continue;
             };
             if min_idle != 0 && (now as i64) - (p.delivered_ms as i64) < min_idle {
-                if id == StreamId::MAX {
-                    break;
-                }
                 continue;
             }
             let deliveries = if justid {
@@ -657,9 +646,6 @@ pub(super) fn xautoclaim(s: &mut dyn Keys, a: &Args) -> Frame {
                 .expect("made above")
                 .active_ms = Some(now);
             effect(claim_effect(key, name, id, &g.pending[&id], g.last_id));
-            if id == StreamId::MAX {
-                break;
-            }
         }
         Frame::Array(vec![
             id_frame(cursor),
