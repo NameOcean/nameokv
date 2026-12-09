@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
 
-pub(crate) const SHARDS: usize = 16;
+/// Per-thread shards of hot counters. Shard 0 is shared by the threads
+/// that find no free one; every other shard belongs to one thread at a
+/// time, which adds to its counters without a locked instruction.
+pub(crate) const SHARDS: usize = 64;
 /// Distinct error codes tracked, as upstream; further ones aren't counted.
 const MAX_ERROR_CODES: usize = 128;
 /// Slow log arguments kept per entry, and bytes kept per argument.
@@ -50,18 +53,69 @@ struct Net {
 
 thread_local! {
     static SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Gives the thread's own shard back when it exits.
+    static OWNED: OwnedShard = const { OwnedShard(Cell::new(0)) };
 }
-static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(1);
+static FREE_SHARDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+struct OwnedShard(Cell<usize>);
+
+impl Drop for OwnedShard {
+    fn drop(&mut self) {
+        let i = self.0.get();
+        if i != 0 {
+            // Anything this thread still counts goes to the shared shard.
+            let _ = SHARD.try_with(|s| s.set(0));
+            FREE_SHARDS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(i);
+        }
+    }
+}
+
+/// This thread's shard: its own (1..) while there are free ones, else
+/// the shared shard 0.
 pub(crate) fn my_shard() -> usize {
     SHARD.with(|s| {
-        let mut i = s.get();
-        if i == usize::MAX {
-            i = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
-            s.set(i);
+        let i = s.get();
+        if i != usize::MAX {
+            return i;
+        }
+        let free = FREE_SHARDS.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let i = free.unwrap_or_else(|| {
+            let n = NEXT_SHARD.fetch_add(1, Ordering::Relaxed);
+            if n < SHARDS { n } else { 0 }
+        });
+        s.set(i);
+        if i != 0 {
+            OWNED.with(|o| o.0.set(i));
         }
         i
     })
+}
+
+/// Adds `n` to a counter of shard `shard`: a plain load and store on a
+/// thread's own shard (no other thread writes it; readers only load), an
+/// atomic add on the shared one. A locked add is a full barrier: it waits
+/// for every store the command made, which showed up in profiles.
+#[inline]
+pub(crate) fn bump(counter: &AtomicU64, n: u64, shard: usize) {
+    if shard == 0 {
+        counter.fetch_add(n, Ordering::Relaxed);
+    } else {
+        counter.store(
+            counter.load(Ordering::Relaxed).wrapping_add(n),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// [`bump`] for a counter only its owner writes (a connection's own).
+#[inline]
+pub(crate) fn bump_owned(counter: &AtomicU64, n: u64) {
+    bump(counter, n, 1);
 }
 
 /// How a command call ended, for the counters.
@@ -90,7 +144,9 @@ struct Rates {
 }
 
 pub struct Stats {
-    shards: Vec<Box<[Counters]>>,
+    /// Allocated on first use: most shards never are.
+    shards: Box<[std::sync::OnceLock<Box<[Counters]>>]>,
+    slots: usize,
     errors: Mutex<HashMap<String, u64>>,
     pub total_errors: AtomicU64,
     pub connections_received: AtomicU64,
@@ -115,9 +171,8 @@ impl Stats {
     pub fn new() -> Stats {
         let slots = crate::cmd::stat_slots();
         Stats {
-            shards: (0..SHARDS)
-                .map(|_| (0..slots).map(|_| Counters::default()).collect())
-                .collect(),
+            shards: (0..SHARDS).map(|_| std::sync::OnceLock::new()).collect(),
+            slots,
             errors: Mutex::default(),
             total_errors: AtomicU64::new(0),
             connections_received: AtomicU64::new(0),
@@ -135,17 +190,16 @@ impl Stats {
     /// Counts a call of the command in `slot` (if it is a known command).
     pub fn record(&self, slot: Option<usize>, elapsed: Duration, result: Result) {
         let Some(slot) = slot else { return };
-        let c = &self.shards[my_shard()][slot];
+        let shard = my_shard();
+        let c = &self.shards[shard]
+            .get_or_init(|| (0..self.slots).map(|_| Counters::default()).collect())[slot];
         match result {
-            Result::Rejected => {
-                c.rejected.fetch_add(1, Ordering::Relaxed);
-            }
+            Result::Rejected => bump(&c.rejected, 1, shard),
             Result::Ok | Result::Failed => {
-                c.calls.fetch_add(1, Ordering::Relaxed);
-                c.nanos
-                    .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+                bump(&c.calls, 1, shard);
+                bump(&c.nanos, elapsed.as_nanos() as u64, shard);
                 if result == Result::Failed {
-                    c.failed.fetch_add(1, Ordering::Relaxed);
+                    bump(&c.failed, 1, shard);
                 }
             }
         }
@@ -165,7 +219,7 @@ impl Stats {
 
     pub fn command(&self, slot: usize) -> CommandStat {
         let mut s = CommandStat::default();
-        for shard in &self.shards {
+        for shard in self.shards.iter().filter_map(|s| s.get()) {
             let c = &shard[slot];
             s.calls += c.calls.load(Ordering::Relaxed);
             s.nanos += c.nanos.load(Ordering::Relaxed);
@@ -179,6 +233,7 @@ impl Stats {
     pub fn total_calls(&self) -> u64 {
         self.shards
             .iter()
+            .filter_map(|s| s.get())
             .flat_map(|s| s.iter())
             .map(|c| c.calls.load(Ordering::Relaxed))
             .sum()
@@ -198,7 +253,12 @@ impl Stats {
 
     /// `CONFIG RESETSTAT` (the slow log stays).
     pub fn reset(&self) {
-        for c in self.shards.iter().flat_map(|s| s.iter()) {
+        for c in self
+            .shards
+            .iter()
+            .filter_map(|s| s.get())
+            .flat_map(|s| s.iter())
+        {
             c.calls.store(0, Ordering::Relaxed);
             c.nanos.store(0, Ordering::Relaxed);
             c.rejected.store(0, Ordering::Relaxed);
@@ -223,11 +283,13 @@ impl Stats {
     }
 
     pub fn add_net_in(&self, n: u64) {
-        self.net[my_shard()].inb.fetch_add(n, Ordering::Relaxed);
+        let shard = my_shard();
+        bump(&self.net[shard].inb, n, shard);
     }
 
     pub fn add_net_out(&self, n: u64) {
-        self.net[my_shard()].outb.fetch_add(n, Ordering::Relaxed);
+        let shard = my_shard();
+        bump(&self.net[shard].outb, n, shard);
     }
 
     pub fn net_in(&self) -> u64 {
@@ -445,6 +507,30 @@ pub fn flags() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads add to their own shards without locked adds, give them back
+    /// when they exit, and the totals stay exact: more threads than shards,
+    /// some at once, some one after another.
+    #[test]
+    fn per_thread_shards_count_exactly() {
+        let s = std::sync::Arc::new(Stats::new());
+        for _ in 0..4 {
+            let hs: Vec<_> = (0..40)
+                .map(|_| {
+                    let s = std::sync::Arc::clone(&s);
+                    std::thread::spawn(move || {
+                        for _ in 0..1000 {
+                            s.record(Some(3), Duration::from_nanos(2), Result::Ok);
+                        }
+                    })
+                })
+                .collect();
+            hs.into_iter().for_each(|h| h.join().unwrap());
+        }
+        let c = s.command(3);
+        assert_eq!((c.calls, c.nanos), (160_000, 320_000));
+        assert_eq!(s.total_calls(), 160_000);
+    }
 
     #[test]
     fn counts_and_resets() {
