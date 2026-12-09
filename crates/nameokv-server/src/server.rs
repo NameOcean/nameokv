@@ -596,10 +596,7 @@ fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut
                     break;
                 }
                 match outcome {
-                    Outcome::Reply(reply) => {
-                        reply.encode(output, client.resp3());
-                        crate::reply::recycle(reply);
-                    }
+                    Outcome::Reply(reply) => reply.encode(output, client.resp3()),
                     Outcome::Replies(replies) => {
                         for reply in replies {
                             reply.encode(output, client.resp3());
