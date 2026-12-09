@@ -583,6 +583,8 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   thread. Closing that gap means sending a hot stripe's commands to the
   thread that owns it (Dragonfly-style shards, which Dragonfly itself
   gets only 2.45M from here), a redesign of the execution model.
+  Decided 2026-12-09: accepted for now (behind only Redis io8 there;
+  level with or ahead of Valkey io8 and Dragonfly).
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
