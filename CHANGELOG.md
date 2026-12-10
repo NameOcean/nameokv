@@ -7,9 +7,11 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
-### Added
+## [0.1.0] - 2026-12-11
 
-The first release, still unreleased. Everything below is new.
+The first release. Everything below is new.
+
+### Added
 
 - **Protocol:** RESP2 and RESP3 (`HELLO 3`: maps, sets, doubles, push
   messages), pipelining, inline commands. Replies were diffed against the
@@ -80,3 +82,6 @@ The first release, still unreleased. Everything below is new.
   Redis with I/O threads: the key's data passes between cores.
 - A string key takes more memory than in Redis or Valkey, and loading a
   large RDB at startup takes longer (see docs/benchmarks.md).
+
+[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/NameOcean/nameokv/releases/tag/v0.1.0
