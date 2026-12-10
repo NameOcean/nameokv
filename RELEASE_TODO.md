@@ -107,8 +107,14 @@ current `main` and a first release we use ourselves, in order.
 
 ## 5. Public launch (the user decides when)
 
-- [ ] Make the repository public (the release and the image become public
-  with it), and decide on announcing it.
+- [ ] Make the repository public (the release becomes public with it; the
+  ghcr image needs its package set public by hand), and decide on announcing it.
+  Prepared 2026-12-10: page https://nameocean.net/nameokv/ (website commit,
+  deployed together with the visibility change), secret scan of the whole
+  history clean (gitleaks: one false positive, a sha256 in
+  `bench/compare/versions.env`), Show HN title and first comment in the KB:
+  `runbooks/nameokv-launch.md`. Order: soak passes → tag v0.1.0 → public →
+  deploy the page → post.
 
 ## Not blocking the release
 
