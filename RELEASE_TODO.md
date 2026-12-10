@@ -65,8 +65,10 @@ current `main` and a first release we use ourselves, in order.
 
 Prepared 2026-12-10: branch `release-0.1.0` has the CHANGELOG move; the
 release dry run of `58ea6fb` (run 48573210074, macOS included) passed every
-job. The soak covers `241550c`, not `e7c1a3d` (connection buffers shrink
-back): tag HEAD on that soak plus `tests/buffers.rs`, or soak HEAD first.
+job. The soak was requeued on `58ea6fb` (includes `e7c1a3d`, connection
+buffers shrink back): started 2026-12-10 16:44 UTC, ends 2026-12-11 ~16:44
+UTC, log `/opt/kvbench/logs/soak-2026-12-10-164354.log`. Tag only if no
+server code changed after `58ea6fb`.
 Steps: KB `runbooks/nameokv-launch.md`.
 
 - [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
