@@ -208,7 +208,8 @@ def bench_soak(ctx, hours=24, after_bench=False, run_id=None):
     # The name is built from a variable: a command line that contains it
     # would find itself in the wait loop.
     wait = "while pgrep -f [k]vbench-run >/dev/null; do sleep 60; done; " if running else ""
-    soak = (f"echo soak of {nk_commit[:12]} (release run {run_id}), scripts {commit[:12]}; "
+    note = f"soak of {nk_commit[:12]} (release run {run_id}), scripts {commit[:12]}"
+    soak = (f"echo {shlex.quote(note)}; "
             f"cd {SOAK} && {SOAK}/venv/bin/python -I {SOAK}/soak.py --hours {hours} "
             f"--bin {SOAK}/nameokv-server")
     run = f"{wait}n=kvbench; exec -a $n-run bash -c {shlex.quote(soak)}"
