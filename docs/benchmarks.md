@@ -10,6 +10,45 @@ on them:
 scripts/bench.sh nameokv=target/release/nameokv-server reference=$(which redis-server)
 ```
 
+## Summary
+
+From the full run of 2026-12-09 (details below): one server on 8 cores,
+200 client connections. "Pipelined" means 16 commands in flight per
+connection. Redis and Valkey are counted with their default single I/O
+thread and with `io-threads 8`.
+
+| NameoKV's throughput against | Redis | Redis io8 | Valkey io8 | Dragonfly |
+|---|---:|---:|---:|---:|
+| Cache (GET/SET 10:1) | 7.7x | +19% | +14% | +7% |
+| Cache, pipelined | 5.5x | 2.1x | 2.1x | 1.4x |
+| Queue (LPUSH+RPOP) | 6.7x | +11% | +9% | +6% |
+| Queue, pipelined | 5.8x | 2.5x | 3.4x | 1.6x |
+
+**As a cache.** Below its peak, every server answers in about 0.2-0.3 ms
+at the 99th percentile, so a site that isn't pushing its cache hard sees
+no difference in response time. What changes is how much one server
+carries: 1.2M requests a second without pipelining, where single-threaded
+Redis stops at 160k; with pipelining (`mget`, client pipelines) 7.6M,
+twice Valkey with 8 I/O threads. Past 1,000 connections its p99 stays at
+1.5 ms unpipelined (Redis 7.4 ms) and 2.5-5.3 ms pipelined (Redis
+13-19 ms).
+
+**As a queue.** Against Redis as it ships (one I/O thread), the queue
+case runs 6-7x faster; against the multi-threaded servers, 6-11% faster
+unpipelined and 1.6-3.4x pipelined. That case spreads the traffic over
+1,000 lists. A queue whose producers and workers all use one list is one
+hot key, which this run didn't measure for lists; on a single hot set or
+sorted set NameoKV was 40-50% of the fastest server when pipelined, and
+level or ahead of the multi-threaded servers on the set unpipelined (see
+"Where NameoKV is behind").
+
+**Overall.** For commands on many keys (strings, lists, hashes, `MSET`,
+Lua, AOF writes) NameoKV was the fastest of the four: up to 22% ahead of
+the next one unpipelined (level on AOF writes), 1.2-2x pipelined, and 2-8x
+single-threaded Redis. It is behind on pipelined `MULTI`/`EXEC` (below single-threaded Redis), on
+one hot key pipelined, in memory per string key (~20% more than Redis)
+and in loading a large RDB at startup (~20% longer than Redis).
+
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
 Made with [bench/compare/](../bench/compare/README.md) (scripts, settings
@@ -78,8 +117,10 @@ Each server at 50% and 80% of its own peak:
 | EVALSHA (INCR+EXPIRE) | 695k | 987k | 630k | 763k | 2.38M | **2.75M** |
 | MULTI + 5 commands + EXEC | 1.33M | 2.95M | 1.41M | 2.48M | **3.51M** | 1.24M |
 
-Ops/s counts commands (a MULTI/EXEC transaction is 7). Where NameoKV is
-behind:
+Ops/s counts commands (a MULTI/EXEC transaction is 7).
+
+#### Where NameoKV is behind
+
 
 - **MULTI/EXEC, pipelined**: below even single-threaded Redis. A
   transaction still takes the whole keyspace exclusively, so the 8 threads

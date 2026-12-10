@@ -13,12 +13,32 @@ It is a clean-room implementation: written from the protocol and documented comm
 - **Multi-core:** clients are served thread-per-core and each database is split into 1024 independently locked stripes, so commands on different keys run in parallel instead of in one event loop.
 - **Truly open source:** BSD-3-Clause, forever. NameOcean builds and sponsors it as part of giving back to open source.
 
+## Performance
+
+One server on 8 cores, 200 connections, 3 runs of 60 s per case
+(2026-12-09; [full results and method](docs/benchmarks.md)). NameoKV's
+throughput against each:
+
+| | Redis | Redis io8 | Valkey io8 | Dragonfly |
+|---|---:|---:|---:|---:|
+| Cache (GET/SET 10:1) | 7.7x | +19% | +14% | +7% |
+| Cache, 16 commands pipelined | 5.5x | 2.1x | 2.1x | 1.4x |
+| Queue (LPUSH+RPOP) | 6.7x | +11% | +9% | +6% |
+| Queue, 16 commands pipelined | 5.8x | 2.5x | 3.4x | 1.6x |
+
+Below peak load every server answers in 0.2-0.3 ms (p99), so a lightly
+loaded cache won't feel faster; one NameoKV server carries more (1.2M
+requests/s unpipelined, 7.6M pipelined) and keeps its tail latency lower
+with many connections. It is behind on pipelined `MULTI`/`EXEC`, on one
+hot key with pipelining, in memory per string key (~20% more than Redis)
+and in startup time with a large RDB.
+
 ## Documentation
 
 - [Command compatibility](docs/commands.md): every command, supported, partial or missing
 - [Migrating to NameoKV](docs/migration.md): moving an RDB, an AOF or live keys across, and back
 - [Configuration reference](docs/configuration.md): every directive, defaults, `CONFIG SET`
-- [Benchmarks](docs/benchmarks.md): throughput, latency and memory against the reference server
+- [Benchmarks](docs/benchmarks.md): throughput, latency and memory against Redis, Valkey and Dragonfly
 - [Changelog](CHANGELOG.md)
 
 ## Install
