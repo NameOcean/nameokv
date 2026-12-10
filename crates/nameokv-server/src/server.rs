@@ -19,6 +19,21 @@ use crate::pubsub::{Client, Inbox, Push, QUEUE_LIMIT_BYTES};
 
 const READ_CHUNK: usize = 16 * 1024;
 
+/// A connection's buffers keep at most this much room once they are empty.
+/// A large request or reply grows them for the time it takes; keeping
+/// that room would hold, for every connection that ever read one big
+/// value, as much memory as the value, counted against `maxmemory`.
+const IDLE_BUFFER_MAX: usize = 64 * 1024;
+
+/// Gives back the room a large request or reply left in an empty buffer
+/// (one still holding part of a request keeps it, or a big request
+/// arriving in pieces would be copied over and over).
+fn release_room(buf: &mut Vec<u8>) {
+    if buf.len() < READ_CHUNK && buf.capacity() > IDLE_BUFFER_MAX {
+        buf.shrink_to(READ_CHUNK);
+    }
+}
+
 /// Accepts connections forever, serving each on its own task.
 /// Connections run on the current runtime (as embedded and in tests).
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
@@ -356,6 +371,7 @@ async fn serve_client(
             0 => None,
             secs => Some(Duration::from_secs(secs)),
         };
+        release_room(&mut input);
         input.reserve(READ_CHUNK);
         let idle = async {
             match idle_timeout {
@@ -407,6 +423,7 @@ async fn serve_client(
                             return Ok(());
                         }
                         output.clear();
+                        release_room(&mut output);
                     }
                     match after {
                         After::Continue => break,
@@ -453,6 +470,7 @@ async fn serve_client(
                     return Ok(());
                 }
                 output.clear();
+                release_room(&mut output);
             }
             Event::Killed => {
                 // CLIENT KILL, or a subscriber whose queue overflowed.
