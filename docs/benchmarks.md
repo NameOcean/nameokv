@@ -1,7 +1,8 @@
 # Benchmarks
 
-NameoKV against the reference server 8.6, on the same machine, measured with
-`redis-benchmark`. These are the numbers of one laptop on one day; run
+NameoKV against Redis, Valkey and Dragonfly on one benchmark machine
+(below), and against the reference server 8.6 on a laptop (further down).
+These are one machine's numbers on one day; run
 [scripts/bench.sh](../scripts/bench.sh) on your own hardware before relying
 on them:
 
@@ -9,141 +10,150 @@ on them:
 scripts/bench.sh nameokv=target/release/nameokv-server reference=$(which redis-server)
 ```
 
-## Comparison with Redis, Valkey and Dragonfly (first look, 2026-12-08)
+## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
-A short run on our benchmark machine, made with
-[bench/compare/](../bench/compare/README.md) (scripts, settings and every
-command line are there; raw CSVs in `bench/compare/results/`). It is a
-first look: one 15-second run per case (the `rate` rows are 3 runs of 60 s),
-and the machine also ran other services. The full run (3 runs of 60 s, the
-whole matrix) is still to do. Treat differences under ~10% as noise.
+Made with [bench/compare/](../bench/compare/README.md) (scripts, settings
+and every command line are there). Every case is 3 runs of 60 s after a
+10 s warm-up; the tables give the median. Run to run, nearly every case
+moved by 2% or less. Raw CSVs, with each run's command lines and server
+versions, in `bench/compare/results/2026-12-09/` (`memory.csv` and
+`startup.csv` there also hold earlier same-day sessions: the full run is
+their last 198 and 36 rows).
 
 **Machine.** hizir: AMD Ryzen AI Max+ 395 (16 cores, 32 threads, two CCDs),
 30 GB, Ubuntu 26.04, kernel 7.1, governor `performance`, THP `madvise`. The
 server is pinned to 8 cores of one CCD (`taskset -c 0-7`), memtier_benchmark
-2.6.2 to the other CCD. Client CPU stayed under 60% in every case.
+2.6.2 to the other CCD. Client CPU stayed under 60% in every case. One
+unrelated process used ~0.7 of a core during most workloads (not pinned
+away from the server's cores).
 
 **Servers.** Redis 8.12.2 and Valkey 9.2.1 built from source (jemalloc),
 each with the default single I/O thread and with `io-threads 8`; Dragonfly
-v2.1 with `--proactor_threads=8`; NameoKV 0.1.0 (`38fc9d50`, static musl
-build, 8 Tokio workers). Persistence off unless stated, no `maxmemory`,
-fresh process per workload.
+v2.1 with `--proactor_threads=8`; NameoKV 0.1.0 (`3f54edd`, static musl
+build, 8 connection threads: one per CPU it may use). Persistence off
+unless stated, no `maxmemory`, fresh process per workload.
 
 ### GET/SET (10:1, 32 B values, 1M keys, 200 connections)
 
 | | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
 |---|---:|---:|---:|---:|---:|---:|
-| ops/s, no pipelining | 163k | 1.02M | 163k | 1.06M | 1.07M | 729k |
-| p99 ms | 1.39 | 0.38 | 1.55 | 0.27 | 0.33 | 0.56 |
-| ops/s, `-P 16` | 1.41M | 3.61M | 1.63M | 3.59M | 5.34M | 0.99M |
-| p99 ms | 4.42 | 1.05 | 3.84 | 1.38 | 1.04 | 6.78 |
-| server CPU, `-P 16` (cores) | 0.9 | 3.2 | 0.9 | 3.5 | 7.9 | 1.3 |
+| ops/s, no pipelining | 158k | 1.02M | 165k | 1.06M | 1.13M | **1.21M** |
+| p99 ms | 1.50 | 0.38 | 1.56 | 0.26 | 0.28 | 0.26 |
+| ops/s, `-P 16` | 1.39M | 3.54M | 1.65M | 3.69M | 5.37M | **7.61M** |
+| p99 ms | 4.48 | 1.09 | 3.79 | 1.12 | 1.01 | 0.57 |
 
-Without pipelining NameoKV reaches about 70% of the multi-threaded servers
-and is 4.5x the single-threaded ones. With pipelining it falls behind even
-single-threaded Redis: it holds the one keyspace lock for a whole pipelined
-batch, so its 8 workers take turns and it uses 1.3 cores. Every pipelined
-case below shows the same 1-1.5 cores.
+The other GET/SET cases (1:1, 50 to 1,000 connections, 10M keys, 1 KB
+values) rank the same way: NameoKV leads every one of the 36, by 5-14%
+without pipelining and by 1.3-2x over Dragonfly with `-P 16`; its p99
+with 1,000 pipelined connections is 2.5-5.3 ms, the others' 5.3-19 ms.
+All 36 are in `getset.csv` (render it with `bench/compare/render.py`).
 
 ### Latency at a fixed rate (GET/SET 10:1, no pipelining, 200 connections)
 
-Each server at 50% and 80% of its own peak (3 runs of 60 s, median):
+Each server at 50% and 80% of its own peak:
 
 | | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
 |---|---:|---:|---:|---:|---:|---:|
-| peak ops/s | 161k | 1.02M | 167k | 1.06M | 1.08M | 727k |
-| p99 ms at 50% | 0.20 | 0.25 | 0.21 | 0.26 | 0.24 | 0.34 |
-| p99 ms at 80% | 0.21 | 0.29 | 0.22 | 0.30 | 0.29 | 0.57 |
+| peak ops/s | 163k | 1.04M | 165k | 1.06M | 1.09M | 1.17M |
+| p99 ms at 50% | 0.19 | 0.24 | 0.18 | 0.26 | 0.23 | 0.21 |
+| p99 ms at 80% | 0.18 | 0.28 | 0.24 | 0.29 | 0.29 | 0.27 |
 
 ### Data types (ops/s, 200 connections)
 
 | Case | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
 |---|---:|---:|---:|---:|---:|---:|
-| LPUSH+RPOP, 1000 lists | 171k | 1.06M | 170k | 1.02M | 1.08M | 912k |
-| HSET+HGET | 164k | 1.05M | 165k | 1.02M | 1.03M | 515k |
-| ZADD+ZRANGEBYSCORE, one 1M-member key | 152k | 745k | 138k | 467k | 508k | 400k |
-| SADD+SISMEMBER, one key | 166k | 1.03M | 165k | 1.04M | 858k | 855k |
-| MSET 10 keys | 128k | 437k | 127k | 374k | 449k | 129k |
-| EVALSHA (INCR+EXPIRE) | 143k | 773k | 139k | 637k | 839k | 254k |
-| MULTI + 5 commands + EXEC | 166k | 1.02M | 168k | 1.02M | 1.02M | 828k |
+| LPUSH+RPOP, 1000 lists | 176k | 1.06M | 176k | 1.07M | 1.10M | **1.17M** |
+| HSET+HGET | 161k | 1.05M | 164k | 1.07M | 1.06M | **1.15M** |
+| ZADD+ZRANGEBYSCORE, one 1M-member key | 148k | **742k** | 132k | 492k | 526k | 463k |
+| SADD+SISMEMBER, one 1M-member key | 168k | 1.04M | 174k | 1.08M | 877k | **1.12M** |
+| MSET 10 keys | 131k | 441k | 127k | 372k | 473k | **576k** |
+| EVALSHA (INCR+EXPIRE) | 145k | 763k | 146k | 677k | 854k | **895k** |
+| MULTI + 5 commands + EXEC | 164k | 997k | 167k | **1.06M** | 1.01M | 955k |
 | *with `-P 16`:* | | | | | | |
-| LPUSH+RPOP | 1.45M | 3.49M | 1.41M | 2.55M | 5.13M | 1.47M |
-| HSET+HGET | 1.35M | 3.34M | 1.24M | 2.16M | 4.53M | 632k |
-| ZADD+ZRANGEBYSCORE, one key | 678k | 1.04M | 457k | 540k | 533k | 518k |
-| SADD+SISMEMBER, one key | 1.10M | 3.09M | 1.22M | 3.26M | 1.71M | 1.24M |
-| MSET 10 keys | 395k | 509k | 337k | 400k | 665k | 136k |
-| EVALSHA (INCR+EXPIRE) | 708k | 1.00M | 642k | 790k | 2.32M | 348k |
-| MULTI + 5 commands + EXEC | 1.38M | 3.02M | 1.41M | 2.50M | 3.59M | 1.02M |
+| LPUSH+RPOP | 1.45M | 3.34M | 1.40M | 2.47M | 5.18M | **8.44M** |
+| HSET+HGET | 1.33M | 3.39M | 1.25M | 2.23M | 4.60M | **6.68M** |
+| ZADD+ZRANGEBYSCORE, one key | 689k | **1.07M** | 439k | 472k | 552k | 536k |
+| SADD+SISMEMBER, one key | 1.20M | 3.37M | 1.27M | **3.39M** | 1.82M | 1.34M |
+| MSET 10 keys | 400k | 522k | 340k | 418k | 700k | **819k** |
+| EVALSHA (INCR+EXPIRE) | 695k | 987k | 630k | 763k | 2.38M | **2.75M** |
+| MULTI + 5 commands + EXEC | 1.33M | 2.95M | 1.41M | 2.48M | **3.51M** | 1.24M |
 
-Ops/s counts commands (a MULTI/EXEC transaction is 7). NameoKV's weak spots
-even without pipelining: `MSET` (1.8 cores used), Lua (2.7 cores) and
-`HSET`/`HGET` (half the others).
+Ops/s counts commands (a MULTI/EXEC transaction is 7). Where NameoKV is
+behind:
+
+- **MULTI/EXEC, pipelined**: below even single-threaded Redis. A
+  transaction still takes the whole keyspace exclusively, so the 8 threads
+  take turns (1.75 cores used). Unpipelined it is 90% of Valkey io8.
+- **One hot key, pipelined** (the single set or sorted set every
+  connection writes to): all traffic goes through that key's lock, and the
+  threads spend their time handing it over (about 2 cores used). Valkey
+  io8 runs commands on one thread, so it pays nothing for that, and
+  Redis io8 leads the sorted set. With the keys spread out (the list and
+  hash cases), NameoKV leads.
 
 ### With AOF (`appendfsync everysec`, SET, 32 B, 200 connections)
 
 | | Redis | Redis io8 | Valkey | Valkey io8 | Dragonfly | NameoKV |
 |---|---:|---:|---:|---:|---:|---:|
-| ops/s | 156k | 811k | 155k | 882k | n/a (no AOF) | 544k |
-| ops/s, `-P 16` | 966k | 1.34M | 1.17M | 2.01M | n/a | 752k |
+| ops/s | 152k | 787k | 158k | 824k | n/a (no AOF) | **827k** |
+| p99 ms | 2.48 | 0.65 | 2.37 | 2.19 | | 0.38 |
+| ops/s, `-P 16` | 974k | 1.35M | 1.17M | 1.81M | n/a | **2.81M** |
+| p99 ms | 6.40 | 3.12 | 5.31 | 4.45 | | 2.91 |
 
 ### Memory per key and startup
 
+RSS bytes per key, `used_memory` in brackets (1M keys each; strings 10M):
+
 | | Redis | Valkey | Dragonfly | NameoKV |
 |---|---:|---:|---:|---:|
-| 10M strings, 32 B values: RSS bytes/key | 106 | 81 | 86 | 126 |
-| 1M hashes of 10×32 B fields: RSS bytes/key | 505 | 511 | 530 | 1,615 |
-| load a 2.4 GB RDB (20M keys), seconds | 7.3 | 8.7 | 6.4 | 9.4 |
+| strings, 32 B values | 106 (105) | **81** (78) | 86 (85) | 127 (118) |
+| hashes, 10 x 32 B fields | 505 (501) | 511 (504) | 528 (513) | **499** (453) |
+| sets, 10 x 32 B members | **443** (437) | 449 (440) | 651 (641) | 497 (424) |
+| sets, 10 integers | **102** (101) | 108 (104) | 118 (113) | 154 (134) |
+| sorted sets, 10 x 32 B members | **443** (437) | 449 (440) | 457 (449) | 501 (438) |
+| load a 2.4 GB RDB (20M keys), seconds | 7.8 | 9.0 | **6.6** | 9.4 |
 
-The RDB was written by NameoKV (RDB 11): Redis 8.12 writes RDB 17, which
-neither Valkey 9.2 nor NameoKV loads. Small hashes cost NameoKV three times
-as much: the others pack them into one listpack, NameoKV gave every field
-its own table entry. Fixed since `fc42058`: 530-544 bytes/key, see "Small
-hashes packed" below.
+By `used_memory` NameoKV is level with or below Redis for hashes, sets and
+sorted sets; its RSS sits 45-75 bytes per key above `used_memory`
+(allocator pages), where the others' gap is under 20.
+Strings and integer sets, whose values are small, show the per-key
+overhead most: about 13 bytes more than Redis per string key by
+`used_memory`, 20 more in RSS. The RDB was written by NameoKV (RDB 11):
+Redis 8.12 writes RDB 17, which neither Valkey 9.2 nor NameoKV loads.
 
-### After the striped keyspace (2026-12-09)
+### Since the first look (2026-12-08)
 
-The numbers above are NameoKV `38fc9d50`, with one lock around the whole
-keyspace. Since then (commits `915aeeb` to `2d49110`): foldhash instead of
-SipHash, one table lookup per GET/SET, and a striped keyspace: each
-database is 64 stripes, and commands whose keys are all in their
-arguments hold the keyspace shared and lock only their keys' stripes, so
-connections run side by side. Scripts, MULTI/EXEC, SCAN/KEYS and other
-whole-keyspace commands still take it exclusively.
+The first comparison (one 15 s run per case, NameoKV `38fc9d50`) found
+NameoKV behind the multi-threaded servers almost everywhere it was
+pipelined: it held one lock around the whole keyspace for a pipelined
+batch, so its 8 workers took turns. What changed, in NameoKV ops/s:
 
-Quick run (`run.sh --quick`: one 10-second run per case, 10k-100k keys),
-same machine and settings; `nameokv` is `38fc9d50`, `nameokv-dev` the new
-build (`2d49110`). Raw CSVs in `bench/compare/results/2026-12-09-quick/`.
+| Case | `38fc9d50` (12-08) | `3f54edd` (12-09) |
+|---|---:|---:|
+| GET/SET, no pipelining | 729k | 1.21M |
+| GET/SET, `-P 16` | 0.99M | 7.61M |
+| HSET+HGET, no pipelining | 515k | 1.15M |
+| HSET+HGET, `-P 16` | 632k | 6.68M |
+| MSET 10 keys, `-P 16` | 136k | 819k |
+| EVALSHA, `-P 16` | 348k | 2.75M |
+| AOF SET, `-P 16` | 752k | 2.81M |
+| hashes, RSS bytes/key | 1,615 | 499 |
 
-GET/SET 10:1, 32 B values, 100k keys, 200 connections (ops/s):
+- Striped keyspace (`915aeeb` to `2d49110`): foldhash instead of SipHash,
+  one table lookup per GET/SET, and each database split into stripes
+  (64 at first, 1024 now).
+  Commands whose keys are all in their arguments hold the keyspace shared
+  and lock only their keys' stripes, so connections run side by side.
+  Scripts with undeclared keys, MULTI/EXEC, SCAN/KEYS and other
+  whole-keyspace commands still take it exclusively.
+- Connections served thread per core (`connection-threads`, one event
+  loop per CPU, each connection staying on its thread) instead of on a
+  Tokio work-stealing pool; stripes on their own cache lines.
+- Lua scripts in parallel (`602428c`, `da2fbcd`) and small collections
+  packed (`fc42058`, `f62e583`, `2db4366`): the next two sections.
 
-| | NameoKV before | NameoKV now | Valkey io8 | Dragonfly |
-|---|---:|---:|---:|---:|
-| no pipelining | 849k | 944k | 1.04M | 1.10M |
-| `-P 16` | 1.39M | **7.37M** | 3.50M | 5.82M |
-| `-P 16`, 1 KB values, 10k keys | 1.75M | **6.74M** | 4.06M | 4.52M |
-
-Data types, 200 connections (ops/s):
-
-| Case | NameoKV before | NameoKV now | Valkey io8 | Dragonfly |
-|---|---:|---:|---:|---:|
-| LPUSH+RPOP | 950k | 947k | 1.04M | 1.08M |
-| HSET+HGET | 895k | 936k | 1.03M | 1.10M |
-| ZADD+ZRANGEBYSCORE, one key | 671k | 830k | 775k | 791k |
-| SADD+SISMEMBER, one key | 948k | 961k | 1.02M | 840k |
-| MSET 10 keys | 369k | **621k** | 488k | 553k |
-| EVALSHA (INCR+EXPIRE) | 323k | 334k | 673k | 869k |
-| MULTI + 5 commands + EXEC | 975k | 941k | 1.03M | 987k |
-| *with `-P 16`:* | | | | |
-| LPUSH+RPOP | 1.45M | **6.39M** | 2.59M | 5.28M |
-| HSET+HGET | 1.46M | **6.26M** | 3.31M | 5.48M |
-| ZADD+ZRANGEBYSCORE, one key | 895k | **1.20M** | 897k | 1.12M |
-| SADD+SISMEMBER, one key | 2.01M | 3.87M | 3.89M | 2.54M |
-| MSET 10 keys | 396k | 630k | 619k | 879k |
-| EVALSHA (INCR+EXPIRE) | 430k | 371k | 896k | 2.62M |
-| MULTI + 5 commands + EXEC | 1.70M | 2.60M | 3.06M | 2.38M |
-
-Single runs: treat differences under ~10% as noise. The full run (3 x 60 s)
-is still to do and will replace both tables.
+The first look's CSVs are in `bench/compare/results/2026-12-08/`, the quick
+runs in between in `2026-12-09-quick/` and `dev-*/`.
 
 ### Lua scripts in parallel (2026-12-09)
 
@@ -169,8 +179,9 @@ deadlock with a command that holds it and waits for one of ours, which is
 why it is never waited for. Writes reach the AOF as one `MULTI`/`EXEC`
 when the script ends, so an undone run leaves nothing in the log either.
 
-`EVALSHA` doing INCR+EXPIRE on one key (the rate limiter case), quick run,
-same machine and settings as above (ops/s). Raw CSVs in
+`EVALSHA` doing INCR+EXPIRE on one key (the rate limiter case), quick run
+(one 10 s run per case, 10k-100k keys), same machine (ops/s); the full run's
+numbers are in the data types table above. Raw CSVs in
 `bench/compare/results/dev-lua/`:
 
 | | NameoKV `2d49110` | `602428c` | `da2fbcd` | Valkey io8 | Dragonfly |
@@ -239,7 +250,7 @@ single allocation: the hash is held in the key's value directly (16 bytes),
 without the box it had.
 
 1M hashes of 10 x 32 B fields, full run (3 runs), RSS bytes per key; the
-others are from the 2026-12-08 comparison above. Raw CSVs in
+others are from the 2026-12-08 first look. Raw CSVs in
 `bench/compare/results/dev-hash/`:
 
 | | NameoKV `2d49110` | NameoKV `fc42058` | Redis | Valkey | Dragonfly |
@@ -247,7 +258,7 @@ others are from the 2026-12-08 comparison above. Raw CSVs in
 | RSS bytes/key | 1,615 | **530-544** | 505 | 511 | 530 |
 | `used_memory` bytes/key | | 456 | | | |
 
-Speed, quick run, same settings as the tables above (ops/s):
+Speed, quick run (one 10 s run, 10k keys), same machine (ops/s):
 
 | HSET+HGET | NameoKV `2d49110` | NameoKV `fc42058` | Valkey io8 | Dragonfly |
 |---|---:|---:|---:|---:|
@@ -263,17 +274,21 @@ hashes. Other cases of the `types` workload didn't change (within noise).
 
 ### What it means for NameoKV
 
-- Pipelined traffic: NameoKV is now the fastest of the four for GET/SET,
-  lists, hashes and sorted sets (1.1-2x Valkey with 8 I/O threads, ahead of
-  Dragonfly), level with Valkey on sets.
-- Unpipelined traffic: 90-95% of Valkey io8 and Dragonfly for most
-  commands (the client's round trips set the pace there), ahead on MSET and
-  the single-key sorted set.
-- Lua scripts: no longer weak since `602428c` (see above): EVALSHA is
-  ahead of Valkey io8 unpipelined and level with Dragonfly pipelined.
-- Small hashes, sets and sorted sets: about as compact as the others since
-  `2db4366` (see above); integer sets still ~2x Redis per key.
-- Still weak: MULTI/EXEC pipelined (85% of Valkey).
+- GET/SET, lists, hashes, MSET, Lua and AOF writes: NameoKV is the fastest
+  of the four in the full run. Pipelined: 1.2-2x Dragonfly and 1.5-3.6x
+  Valkey with 8 I/O threads. Unpipelined, where the client's round trips
+  set the pace: level to 22% ahead. Its p99 is the lowest or level.
+- One hot key written by every connection: behind when pipelined (40% of
+  Valkey io8 on a single set, half of Redis io8 on a single sorted set).
+  Unpipelined, the single set is ahead and the single sorted set at 62% of
+  Redis io8.
+- MULTI/EXEC: 90% of Valkey io8 unpipelined, below single-threaded Redis
+  pipelined, because a transaction takes the whole keyspace.
+- Memory: small hashes, sets and sorted sets are about as compact as the
+  others since `2db4366`; strings cost ~20% more per key than Redis and
+  integer sets ~50% more.
+- Startup: loading a 20M-key RDB takes about as long as in Valkey, 20%
+  longer than Redis.
 
 ## Laptop measurements (M3 Max)
 

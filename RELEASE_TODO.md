@@ -40,7 +40,7 @@ current `main` and a first release we use ourselves, in order.
 
 ## 2. Documentation
 
-- [ ] **Full benchmark run** on hizir (whole matrix, 3 x 60 s; several
+- [x] **Full benchmark run** (done 2026-12-09 on `3f54edd`, page rewritten 2026-12-10) on hizir (whole matrix, 3 x 60 s; several
   hours) with Redis, Redis io8, Valkey, Valkey io8, Dragonfly and the
   release candidate; replace the 2026-12-08 "first look" in
   `docs/benchmarks.md` (written when NameoKV used 1-1.5 cores). Include

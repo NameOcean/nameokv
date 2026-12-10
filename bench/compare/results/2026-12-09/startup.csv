@@ -1,0 +1,55 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,1,,,,,,,,13.04,seconds
+startup,nameokv-dev,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,2,,,,,,,,11.77,seconds
+startup,nameokv-dev,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,3,,,,,,,,10.50,seconds
+startup,nameokv-dev,keys after load,3,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,1,,,,,,,,10.38,seconds
+startup,nameokv-dev,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,2,,,,,,,,10.38,seconds
+startup,nameokv-dev,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,3,,,,,,,,10.19,seconds
+startup,nameokv-dev,keys after load,3,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,1,,,,,,,,10.21,seconds
+startup,nameokv-dev,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,2,,,,,,,,10.23,seconds
+startup,nameokv-dev,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,3,,,,,,,,10.22,seconds
+startup,nameokv-dev,keys after load,3,,,,,,,,20000000,keys
+startup,redis,load 2388 MB RDB with 20000000 keys,1,,,,,,,,7.47,seconds
+startup,redis,keys after load,1,,,,,,,,20000000,keys
+startup,redis,load 2388 MB RDB with 20000000 keys,2,,,,,,,,11.43,seconds
+startup,redis,keys after load,2,,,,,,,,20000000,keys
+startup,redis,load 2388 MB RDB with 20000000 keys,3,,,,,,,,7.82,seconds
+startup,redis,keys after load,3,,,,,,,,20000000,keys
+startup,redis-io8,load 2388 MB RDB with 20000000 keys,1,,,,,,,,7.69,seconds
+startup,redis-io8,keys after load,1,,,,,,,,20000000,keys
+startup,redis-io8,load 2388 MB RDB with 20000000 keys,2,,,,,,,,9.88,seconds
+startup,redis-io8,keys after load,2,,,,,,,,20000000,keys
+startup,redis-io8,load 2388 MB RDB with 20000000 keys,3,,,,,,,,7.83,seconds
+startup,redis-io8,keys after load,3,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,1,,,,,,,,8.76,seconds
+startup,valkey,keys after load,1,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,2,,,,,,,,9.03,seconds
+startup,valkey,keys after load,2,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,3,,,,,,,,9.06,seconds
+startup,valkey,keys after load,3,,,,,,,,20000000,keys
+startup,valkey-io8,load 2388 MB RDB with 20000000 keys,1,,,,,,,,8.77,seconds
+startup,valkey-io8,keys after load,1,,,,,,,,20000000,keys
+startup,valkey-io8,load 2388 MB RDB with 20000000 keys,2,,,,,,,,9.47,seconds
+startup,valkey-io8,keys after load,2,,,,,,,,20000000,keys
+startup,valkey-io8,load 2388 MB RDB with 20000000 keys,3,,,,,,,,9.04,seconds
+startup,valkey-io8,keys after load,3,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,1,,,,,,,,6.63,seconds
+startup,dragonfly,keys after load,1,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,2,,,,,,,,6.73,seconds
+startup,dragonfly,keys after load,2,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,3,,,,,,,,6.37,seconds
+startup,dragonfly,keys after load,3,,,,,,,,20000000,keys
+startup,nameokv,load 2388 MB RDB with 20000000 keys,1,,,,,,,,9.40,seconds
+startup,nameokv,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv,load 2388 MB RDB with 20000000 keys,2,,,,,,,,9.23,seconds
+startup,nameokv,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv,load 2388 MB RDB with 20000000 keys,3,,,,,,,,10.35,seconds
+startup,nameokv,keys after load,3,,,,,,,,20000000,keys

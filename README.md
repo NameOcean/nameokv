@@ -177,7 +177,7 @@ Only the `default` user exists, as with `requirepass` upstream; ACL users are pl
 - Every key carries an LRU clock (100 ms resolution) or an LFU counter (logarithmic, decaying once a minute). Reads and writes update it; `OBJECT` doesn't.
 - `INFO` reports `used_memory`, `used_memory_peak`, `maxmemory`, `maxmemory_policy` and `evicted_keys`. `MEMORY USAGE key [SAMPLES n]` estimates one key; `MEMORY STATS|DOCTOR|PURGE|MALLOC-STATS|HELP` exist.
 
-Per string key, NameoKV uses somewhat more memory than the reference server (see [benchmarks](docs/benchmarks.md#memory-per-key)), so the same `maxmemory` holds a little fewer keys.
+Per string key, NameoKV uses somewhat more memory than the reference server (see [benchmarks](docs/benchmarks.md#memory-per-key-and-startup)), so the same `maxmemory` holds a little fewer keys.
 
 The keyspace, hashes and sets grow and shrink incrementally: a resize moves a few slots on each write instead of all at once, so there is no pause and no one-off memory spike when a table doubles at millions of keys.
 

@@ -1,0 +1,6 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+memory,nameokv-dev,strings 32 B rss,1,,,,,,,,505,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,1,,,,,,,,139,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,1,,,,,,,,2528,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,1,,,,,,,,484,bytes/key
+memory,nameokv-dev,hashes keys loaded,1,,,,,,,,10000,keys
