@@ -107,7 +107,8 @@ current `main` and a first release we use ourselves, in order.
 
 ## 5. Public launch (the user decides when)
 
-- [ ] Make the repository public (the release becomes public with it; the
+- [x] **Repository public since 2026-12-10** (before the soak and the tag, the user's call); https://nameocean.net/nameokv/ live the same day. Still open: set the ghcr package public after the first release, and the Show HN post.
+  Was: make the repository public (the release becomes public with it; the
   ghcr image needs its package set public by hand), and decide on announcing it.
   Prepared 2026-12-10: page https://nameocean.net/nameokv/ (website commit,
   deployed together with the visibility change), secret scan of the whole
