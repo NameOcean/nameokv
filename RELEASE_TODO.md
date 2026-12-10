@@ -63,6 +63,12 @@ current `main` and a first release we use ourselves, in order.
 
 ## 3. Tag v0.1.0
 
+Prepared 2026-12-10: branch `release-0.1.0` has the CHANGELOG move; the
+release dry run of `58ea6fb` (run 48573210074, macOS included) passed every
+job. The soak covers `241550c`, not `e7c1a3d` (connection buffers shrink
+back): tag HEAD on that soak plus `tests/buffers.rs`, or soak HEAD first.
+Steps: KB `runbooks/nameokv-launch.md`.
+
 - [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
   push the tag; `.github/workflows/release.yml` publishes the Linux
   (x86_64, aarch64) and macOS binaries with SHA256SUMS and the image on
