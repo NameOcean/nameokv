@@ -76,6 +76,16 @@ UTC, log `/opt/kvbench/logs/soak-2026-12-10-164354.log`: **passed**.
 Tag only if no server code changed after `58ea6fb`.
 Steps: KB `runbooks/nameokv-launch.md`.
 
+- **2026-12-12:** CHANGELOG dated 2026-12-12 and merged into main, `v0.1.0`
+  tagged on `09f0502` (moved once: the first tag's run failed on the
+  uppercase image name `ghcr.io/NameOcean/...`, fixed in `09f0502`; nothing
+  had been published). Release run 48883508654: every build job green, the
+  **image push denied** (`permission_denied: write_package`): the package
+  `ghcr.io/nameocean/nameokv` already exists (public, no tags) and this
+  repository's Actions may not write to it. Fix in the package settings
+  (github.com/orgs/NameOcean/packages/container/nameokv/settings →
+  Manage Actions access → add `NameOcean/nameokv`, role Write), then
+  `gh run rerun 48883508654 --failed`; the release job runs after the image.
 - [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
   push the tag; `.github/workflows/release.yml` publishes the Linux
   (x86_64, aarch64) and macOS binaries with SHA256SUMS and the image on
