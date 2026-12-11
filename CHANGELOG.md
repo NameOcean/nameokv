@@ -7,7 +7,7 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-11
+## [0.1.0] - 2026-12-12
 
 The first release. Everything below is new.
 
