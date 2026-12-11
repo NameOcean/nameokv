@@ -161,6 +161,19 @@ def bench_run(ctx, workload, servers="", quick=False, allow_busy=False, env=""):
     print(f"started {workload} (scripts {commit[:12]}); follow with: fab bench-status")
 
 
+@task(help={"servers": "space-separated: redis valkey nameokv (default all three)",
+            "runs": "fresh server per run"})
+def bench_grow(ctx, servers="", runs=4):
+    """Latency while the keyspace grows to ~4M keys (bench/compare/grow.sh), one
+    client; results in results/<date>/grow.csv. A few minutes; waits for it."""
+    c = _conn()
+    if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
+        raise SystemExit("a benchmark is already running: fab bench-status")
+    commit = _ship_scripts(c)
+    print(f"scripts {commit[:12]}")
+    c.run(f"cd {ROOT} && RUNS={int(runs)} bash -c 'exec -a kvbench-run bash {SCRIPTS}/grow.sh {servers}'")
+
+
 @task
 def bench_status(ctx):
     c = _conn()
