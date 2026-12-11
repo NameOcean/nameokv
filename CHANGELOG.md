@@ -80,8 +80,12 @@ The first release. Everything below is new.
   stops startup instead of being ignored. See `docs/commands.md`.
 - Many clients pipelining commands on one single key are slower than on
   Redis with I/O threads: the key's data passes between cores.
+- Pipelined `MULTI`/`EXEC` is slower than on single-threaded Redis: a
+  transaction takes the whole keyspace.
 - A string key takes more memory than in Redis or Valkey, and loading a
-  large RDB at startup takes longer (see docs/benchmarks.md).
+  large RDB at startup takes longer. While the keyspace grows, the rare
+  slowest request can take a few milliseconds longer than on Redis (p99
+  is the same). See docs/benchmarks.md.
 
 [Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/NameOcean/nameokv/releases/tag/v0.1.0
