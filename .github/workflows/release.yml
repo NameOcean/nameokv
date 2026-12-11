@@ -227,7 +227,8 @@ jobs:
       - if: env.PUBLISH == 'true'
         name: Push the multi-arch image
         run: |
-          image=ghcr.io/${{ github.repository }}
+          # ghcr wants a lowercase name; the repository is NameOcean/nameokv.
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
           docker buildx build --build-arg BINARY=dist --platform linux/amd64,linux/arm64 \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.version=${{ needs.version.outputs.version }} \
