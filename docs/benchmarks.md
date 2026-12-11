@@ -46,8 +46,10 @@ level or ahead of the multi-threaded servers on the set unpipelined (see
 Lua, AOF writes) NameoKV was the fastest of the four: up to 22% ahead of
 the next one unpipelined (level on AOF writes), 1.2-2x pipelined, and 2-8x
 single-threaded Redis. It is behind on pipelined `MULTI`/`EXEC` (below single-threaded Redis), on
-one hot key pipelined, in memory per string key (~20% more than Redis)
-and in loading a large RDB at startup (~20% longer than Redis).
+one hot key pipelined, in memory per string key (~20% more than Redis),
+in loading a large RDB at startup (~20% longer than Redis), and in its
+rarest slow requests while the keyspace grows (worst single request 3-13
+ms in most runs, against under 3 ms; p99 is the same).
 
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
@@ -161,6 +163,28 @@ Strings and integer sets, whose values are small, show the per-key
 overhead most: about 13 bytes more than Redis per string key by
 `used_memory`, 20 more in RSS. The RDB was written by NameoKV (RDB 11):
 Redis 8.12 writes RDB 17, which neither Valkey 9.2 nor NameoKV loads.
+
+### Latency while the keyspace grows (2026-12-11)
+
+One client (no pipelining) sets 4M new keys back to back with
+`redis-benchmark`, so each server's main table resizes several times
+underneath it; a fresh server per run, 4 runs each, same pinning as above,
+machine otherwise idle (load 0.8). NameoKV `58ea6fb`. Made with
+`fab bench-grow` (`bench/compare/grow.sh`); raw CSV
+`bench/compare/results/2026-12-11/grow.csv`:
+
+| | p50 ms | p99 ms | max ms, per run |
+|---|---:|---:|---|
+| Redis 8.12 | 0.015 | 0.023 | 1.95, 2.85, 2.42, 2.49 |
+| Valkey 9.2 | 0.015 | 0.023 | 1.56, 2.80, 1.94, 1.77 |
+| NameoKV | 0.015 | 0.023 | 9.91, 13.39, 3.82, 2.82 |
+
+The median and the 99th percentile are the same for all three. The single
+slowest request is not: NameoKV's was 3-13 ms in three runs of four,
+against under 3 ms for the others. NameoKV resizes its tables a few slots
+per write, so this is not a whole-table copy; the cause (allocator,
+a stripe's array growing, the OS) is not known yet. Earlier
+measurements on a laptop (below) were too noisy to show it.
 
 ### Since the first look (2026-12-08)
 
@@ -391,10 +415,11 @@ write), so no single write pays for a whole resize:
 | NameoKV | 0.039 | 0.055–0.063 | 2.5–6.4 |
 | Reference | 0.039 | 0.047–0.055 | 3.5–10.6 |
 
-The maxima are similar for both servers and change from run to run: on a
-busy laptop they're scheduler noise rather than resize pauses. On a quieter
-run earlier in development, NameoKV's maximum was 0.25 ms against the
-reference server's 1.1 ms.
+The maxima change from run to run: on a busy laptop they're mostly
+scheduler noise. On a quieter run earlier in development, NameoKV's maximum
+was 0.25 ms against the reference server's 1.1 ms, but that didn't
+reproduce; on the idle benchmark machine (2026-12-11, see "Latency while
+the keyspace grows" above) NameoKV's maximum was the higher one.
 
 ### Memory per key
 

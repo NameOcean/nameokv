@@ -40,7 +40,7 @@ current `main` and a first release we use ourselves, in order.
   build of `241550c` (release run 48422357273; log
   `/opt/kvbench/logs/soak-2026-12-09-224559.log`; expected to end around
   2026-12-11 morning); the `dc22805` run queued before was dropped.
-- [ ] **Remeasure the growth latency** (TODO.md item 11: 0.25 ms worst-case
+- [x] **Remeasure the growth latency** (done 2026-12-11, `fab bench-grow`, docs/benchmarks.md: p50/p99 equal to Redis and Valkey, but NameoKV's worst single request was 3-13 ms in three runs of four against under 3 ms; cause open in TODO.md, not a release blocker) (TODO.md item 11: 0.25 ms worst-case
   `SET` while growing to 4M keys) on hizir instead of a busy laptop.
 
 ## 2. Documentation

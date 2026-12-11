@@ -1,0 +1,13 @@
+workload,server,case,run,p50_ms,p99_ms,max_ms
+grow,redis,SET 1 client to 3991718 keys,1,0.015,0.023,1.951
+grow,redis,SET 1 client to 3991834 keys,2,0.015,0.023,2.847
+grow,redis,SET 1 client to 3991707 keys,3,0.015,0.023,2.423
+grow,redis,SET 1 client to 3991669 keys,4,0.015,0.023,2.487
+grow,valkey,SET 1 client to 3991746 keys,1,0.015,0.023,1.559
+grow,valkey,SET 1 client to 3991808 keys,2,0.015,0.023,2.799
+grow,valkey,SET 1 client to 3991830 keys,3,0.015,0.023,1.935
+grow,valkey,SET 1 client to 3991694 keys,4,0.015,0.023,1.767
+grow,nameokv,SET 1 client to 3991824 keys,1,0.015,0.023,9.911
+grow,nameokv,SET 1 client to 3991883 keys,2,0.015,0.023,13.391
+grow,nameokv,SET 1 client to 3991797 keys,3,0.015,0.023,3.823
+grow,nameokv,SET 1 client to 3991720 keys,4,0.015,0.023,2.815

@@ -1,0 +1,4 @@
+NameoKV 0.1.0 (58ea6fb4, x86_64-unknown-linux-musl) by NameOcean, listening on 127.0.0.1:6499
+serving clients on 8 threads
+snapshots: ./dump.rdb (save disabled)
+NameoKV is now ready to exit, bye bye...

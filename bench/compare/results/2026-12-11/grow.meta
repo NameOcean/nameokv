@@ -1,0 +1,6 @@
+== start 2026-12-11T21:30:15Z
+nameokv: nameokv-server 0.1.0 (58ea6fb4, x86_64-unknown-linux-musl) commit 58ea6fb4a9c947d703becc0db6c2b6d5af6683eb
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc
+env: RUNS=4 N=4000000 SERVER_CPUS=0-7 CLIENT_CPU=8
+loadavg: 0.79 0.85 0.84 1/3006 980366

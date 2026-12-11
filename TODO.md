@@ -914,5 +914,10 @@ reference server, `docs/commands.md` regenerated.
   runner capacity, 2026-12-08); it passed once. If it keeps happening,
   rerun with `gh run rerun --failed` or move to `macos-15` explicitly.
 - 24-hour soak on our own machine (GitHub-hosted jobs stop at 6 hours).
-- The growth-latency maximum (0.25 ms in item 11) wasn't reproducible on a
-  busy laptop; remeasure on the benchmark machine.
+- Growth-latency maximum: remeasured on hizir 2026-12-11 (`fab bench-grow`,
+  `58ea6fb`): p50 0.015 / p99 0.023 ms like Redis and Valkey, but the
+  slowest single SET while growing to 4M keys was 9.9, 13.4, 3.8 and
+  2.8 ms (Redis 1.9-2.8, Valkey 1.6-2.8). Find the cause: count requests
+  over 1 ms and when they happen (stripe array growth? mimalloc returning
+  or committing pages? a table resize step that does more than a few
+  slots?), e.g. with `perf trace`/`bpftrace` on the server while it runs.
