@@ -15,7 +15,12 @@ current `main` and a first release we use ourselves, in order.
   wait for the count in the test instead of checking it once. If it is a
   server bug, fix that instead. CI must be green (BullMQ included since
   streams landed on 2026-12-09).
-- [ ] **24-hour soak on hizir** (`scripts/soak.py`, AOF on, 8 workers).
+- [x] **24-hour soak on hizir** (`scripts/soak.py`, AOF on, 8 workers).
+  **Passed 2026-12-11 16:44 UTC** on the release build of `58ea6fb` (run
+  48573210074): 629M operations in 24 h, `used_memory` flat at ~47 MB from
+  the first hour, RSS 165-232 MB with no upward trend, control keys,
+  stream and consumer group intact after restarting from the AOF and from
+  the RDB, no errors. Log `/opt/kvbench/logs/soak-2026-12-10-164354.log`.
   Never run for 24 hours; the 12-minute local run is from 2026-12-08,
   before the striped keyspace, thread-per-core connections, the sharded
   keyspace lock, the TSC command timer and per-thread counters. Pass:
@@ -67,8 +72,8 @@ Prepared 2026-12-10: branch `release-0.1.0` has the CHANGELOG move; the
 release dry run of `58ea6fb` (run 48573210074, macOS included) passed every
 job. The soak was requeued on `58ea6fb` (includes `e7c1a3d`, connection
 buffers shrink back): started 2026-12-10 16:44 UTC, ends 2026-12-11 ~16:44
-UTC, log `/opt/kvbench/logs/soak-2026-12-10-164354.log`. Tag only if no
-server code changed after `58ea6fb`.
+UTC, log `/opt/kvbench/logs/soak-2026-12-10-164354.log`: **passed**.
+Tag only if no server code changed after `58ea6fb`.
 Steps: KB `runbooks/nameokv-launch.md`.
 
 - [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
@@ -97,6 +102,8 @@ Steps: KB `runbooks/nameokv-launch.md`.
   (keys without a TTL compared per database; rolls back on a mismatch).
   A probe job through every live queue finished. KB:
   `runbooks/nameokv-in-projects.md`. Six projects on NameoKV now.
+- [x] All six on the release build of `58ea6fb` (2026-12-11, after the
+  soak): connection buffers shrink back, ipaddress.world back to 256 MB.
 - [x] **A deploy path that follows our rule** (2026-12-09: `fab dist` here,
   then `fab setup-redis` in the project with `engine="nameokv"` in the shared
   `redis_local.py`; `engine="redis"` is the way back) (edit locally, commit, push,
