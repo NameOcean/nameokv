@@ -86,6 +86,12 @@ Steps: KB `runbooks/nameokv-launch.md`.
   (github.com/orgs/NameOcean/packages/container/nameokv/settings →
   Manage Actions access → add `NameOcean/nameokv`, role Write), then
   `gh run rerun 48883508654 --failed`; the release job runs after the image.
+- [x] **v0.1.0 released 2026-12-12 09:13 UTC** after the package access
+  was granted and the failed jobs rerun: four tarballs (Linux x86_64 and
+  aarch64 musl, macOS arm64 and x86_64) with SHA256SUMS (checked), image
+  `ghcr.io/nameocean/nameokv:0.1.0` and `:latest` for amd64 and arm64
+  (pulled and run logged out: `nameokv-server 0.1.0 (09f05024)`, same server
+  code as the soaked `58ea6fb`). Branch `release-0.1.0` deleted.
 - [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
   push the tag; `.github/workflows/release.yml` publishes the Linux
   (x86_64, aarch64) and macOS binaries with SHA256SUMS and the image on
