@@ -614,6 +614,14 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   every case here (`-P 16` 32 B 4.5-6.5M vs 9.2-10.1M); the hop to the
   owner thread costs more than the shared cache lines. It would win only
   the one-hot-key case. Neither pays for itself now.
+- Profile of `54c0298` (2026-12-12, `nameokv-dev-2026-12-12-231254`,
+  GET/SET 1:10 `-P 16`, `-t 8 -c 25`), self time: `execute_command` 17%
+  (with `execute_args`, `run_shared` and `dispatch` inlined; no single hot
+  instruction, the biggest 0.5%), stripe unlock 7.5% + 3.8% (the `xchg`
+  studied above), `Table::find` 5%, `Part::get` 3.8%, memcmp 2.9%, parsing
+  ~4%, mimalloc ~6%; kernel send path ~27% inclusive (half of it loopback
+  delivery to memtier). Item 2's pieces below would each take a percent or
+  two of that; estimated 5-10% pipelined together, ~0 unpipelined.
 - Item 2, still open: hot replies written straight to the output buffer
   (GET clones the value), one hash per key instead of three (stripe mask,
   stripe pick, table; ~1% at most with foldhash), name dispatch by index.
