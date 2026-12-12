@@ -31,7 +31,7 @@ loaded cache won't feel faster; one NameoKV server carries more (1.2M
 requests/s unpipelined, 7.6M pipelined) and keeps its tail latency lower
 with many connections. It is behind on one
 hot key with pipelining, in memory per string key (~20% more than Redis),
-in startup time with a large RDB, and in its rare slowest requests while
+and in its rare slowest requests while
 the keyspace grows (p99 is the same).
 
 ## Documentation

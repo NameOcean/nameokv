@@ -17,6 +17,11 @@ All notable changes to NameoKV. The format follows
   I/O threads 2.56M); see docs/benchmarks.md. Transactions with
   keyspace-wide commands, scripts, blocking commands or `SELECT` still run
   alone. `EXEC`'s time now shows in `INFO commandstats`.
+- **Large RDB files load in parallel.** Keys are decoded on one thread
+  and inserted by up to 8 workers, and the checksum is computed meanwhile
+  (eight bytes per step, which speeds up `SAVE` too). A 2.4 GB RDB with
+  20M keys loads in 1.45 s instead of 9.8 s (Redis 7.9 s, Dragonfly
+  6.6 s).
 
 ## [0.1.0] - 2026-12-12
 

@@ -738,7 +738,11 @@ Ordered by expected gain for the effort:
    checked against the entry on expiry). Goal: at or below Redis (106),
    ideally near Valkey. This replaces the "Lower memory per key" item in
    "After MVP"; task B does the hashes.
-8. **Startup** (2.4 GB RDB, 20M keys: NameoKV 9.4 s, Dragonfly 6.4,
+8. **Done 2026-12-12** (`0c900f4`): decoding thread + up to 8 insert
+   workers by stripe, checksum on its own thread (slice-by-8). hizir
+   startup workload: 9.77 s -> 1.45 s (Redis 7.94, Valkey 9.05, Dragonfly
+   6.64). Not done (not needed now): presizing from `RESIZEDB`; `SAVE`
+   took 18 s for 3.0 GB on the laptop, worth a look. Was: **Startup** (2.4 GB RDB, 20M keys: NameoKV 9.4 s, Dragonfly 6.4,
    Redis 7.3, Valkey 8.7). Decode in one thread and insert per stripe in
    parallel (the stripes make that natural), presize the tables from the
    RDB's `RESIZEDB` sizes, avoid per-key `Vec` growth.

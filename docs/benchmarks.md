@@ -47,9 +47,10 @@ Lua, AOF writes) NameoKV was the fastest of the four: up to 22% ahead of
 the next one unpipelined (level on AOF writes), 1.2-2x pipelined, and 2-8x
 single-threaded Redis. Pipelined `MULTI`/`EXEC`, behind in that run, leads
 since 2026-12-12 (`f581380`, not released yet: 5.8M ops/s against 3.6M for
-Dragonfly; see "Transactions in parallel" below). It is behind on
-one hot key pipelined, in memory per string key (~20% more than Redis),
-in loading a large RDB at startup (~20% longer than Redis), and in its
+Dragonfly; see "Transactions in parallel" below). Loading a large RDB,
+also behind then, takes a sixth of the time since `0c900f4` (1.45 s
+against 6.6-9.1 s; "Loading an RDB in parallel"). It is behind on
+one hot key pipelined, in memory per string key (~20% more than Redis), and in its
 rarest slow requests while the keyspace grows (worst single request 3-13
 ms in most runs, against under 3 ms; p99 is the same).
 
@@ -189,6 +190,28 @@ against under 3 ms for the others. NameoKV resizes its tables a few slots
 per write, so this is not a whole-table copy; the cause (allocator,
 a stripe's array growing, the OS) is not known yet. Earlier
 measurements on a laptop (below) were too noisy to show it.
+
+### Loading an RDB in parallel (2026-12-12)
+
+Loading was one thread: decode a key, insert it, next; then the checksum
+over the whole file, one byte at a time. Since `0c900f4` the decoding
+thread (the format can only be read in order) hands each key to one of up
+to 8 workers by its stripe, so the table inserts and allocations, most of
+the work, run in parallel, and the checksum runs on another thread
+meanwhile, eight bytes per step. Files under 4 MB still load on one
+thread.
+
+`--workload startup` (the same 2.4 GB RDB written by NameoKV, 20M keys of
+100 B, warm page cache; time from start to the first PONG), 3 runs each;
+raw CSV `bench/compare/results/dev-perf/startup-rivals-0c900f4.csv`:
+
+| | NameoKV 0.1.0 | NameoKV `0c900f4` | Redis | Valkey | Dragonfly |
+|---|---:|---:|---:|---:|---:|
+| seconds, median | 9.77 | **1.45** | 7.94 | 9.05 | 6.64 |
+| runs | 11.80, 9.77, 9.00 | 1.45, 1.37, 1.46 | 7.60, 8.08, 7.94 | 8.84, 9.05, 9.08 | 6.37, 6.64, 6.72 |
+
+6.7x the release, 4.6x Dragonfly. On a laptop (M3 Max, 3.0 GB, 25.3M
+keys) 15-19 s became 2.3-2.5 s.
 
 ### Transactions in parallel (2026-12-12)
 
@@ -389,8 +412,9 @@ hashes. Other cases of the `types` workload didn't change (within noise).
 - Memory: small hashes, sets and sorted sets are about as compact as the
   others since `2db4366`; strings cost ~20% more per key than Redis and
   integer sets ~50% more.
-- Startup: loading a 20M-key RDB takes about as long as in Valkey, 20%
-  longer than Redis.
+- Startup: in this run (0.1.0) loading a 20M-key RDB took about as long
+  as in Valkey, 20% longer than Redis. Since `0c900f4` it is the fastest
+  of the four: 1.45 s against 6.6-9.1 ("Loading an RDB in parallel").
 
 ## Laptop measurements (M3 Max)
 
