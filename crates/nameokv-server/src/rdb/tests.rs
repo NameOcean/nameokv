@@ -299,3 +299,48 @@ fn roundtrips_several_databases() {
     assert_eq!(loaded.set_databases(8), Err(15));
     assert!(loaded.set_databases(16).is_ok());
 }
+
+/// A file large enough to load with worker threads: every key arrives,
+/// in its own database (one past the default 16 included, which pauses the
+/// workers to add it), with its TTL, and a corrupt file is still refused.
+#[test]
+fn large_files_load_in_parallel() {
+    let mut ks = Keyspace::default();
+    ks.db_growing(20);
+    let value = vec![b'v'; 40];
+    for i in 0..60_000u32 {
+        let db = [0, 3, 20][i as usize % 3];
+        let entry = if i % 7 == 0 {
+            Entry::with_expiry(
+                Value::Str(value.clone()),
+                Some(Instant::now() + Duration::from_secs(3600)),
+            )
+        } else {
+            Entry::new(Value::Str(format!("{i}").into_bytes()))
+        };
+        ks.db(db).set(format!("key:{i}").into_bytes(), entry);
+    }
+    ks.db(3)
+        .set(b("big"), Entry::new(Value::Str(vec![b'x'; 4 << 20])));
+    let mut bytes = Vec::new();
+    write(&ks, &mut bytes).unwrap();
+    assert!(
+        bytes.len() > 4 << 20,
+        "{} bytes: not the parallel path",
+        bytes.len()
+    );
+
+    let (mut loaded, stats) = read(&bytes).unwrap();
+    assert_eq!((stats.keys, stats.max_db), (60_001, 20));
+    for db in [0, 3, 20] {
+        assert_eq!(dump(loaded.db(db)), dump(ks.db(db)), "database {db}");
+    }
+    assert!(loaded.db(0).get(b"key:0").unwrap().expires_at().is_some());
+
+    let mut flipped = bytes.clone();
+    let at = bytes.len() / 2;
+    flipped[at] ^= 0x01;
+    assert!(read(&flipped).is_err());
+    // A file cut short is refused too.
+    assert!(read(&bytes[..bytes.len() - 100]).is_err());
+}

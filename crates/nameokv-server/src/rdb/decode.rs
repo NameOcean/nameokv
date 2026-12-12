@@ -466,6 +466,11 @@ pub fn read(buf: &[u8]) -> Result<(Keyspace, LoadStats), RdbError> {
 
 /// Parses an RDB image at the start of `buf` and also returns how many
 /// bytes it used (an AOF file may continue with commands after it).
+///
+/// Large files load in parallel: this thread decodes (the format can only
+/// be read in order) and hands each key to the worker that owns its
+/// stripe, so table inserts and allocations, most of the time, run on
+/// several cores; the checksum is computed on another thread meanwhile.
 pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError> {
     let mut r = Reader { buf, pos: 0 };
     if r.take(5)? != b"REDIS" {
@@ -480,78 +485,208 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError>
     }
 
     let mut ks = Keyspace::default();
-    let mut stats = LoadStats {
-        version,
-        ..LoadStats::default()
+    let mut d = Decoder {
+        stats: LoadStats {
+            version,
+            ..LoadStats::default()
+        },
+        now_unix: unix_now(),
+        db: 0,
+        expire_ms: None,
     };
-    let now_unix = unix_now();
-    let mut db = 0u64;
-    let mut expire_ms: Option<u64> = None;
-
-    loop {
-        let op = r.u8()?;
-        match op {
-            OP_EOF => break,
-            OP_SELECTDB => {
-                db = r.len()?;
-                if db >= MAX_DATABASES as u64 {
-                    return Err(RdbError::Corrupt("database number out of range"));
+    let workers = if buf.len() >= PARALLEL_FROM {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, MAX_WORKERS)
+    } else {
+        0
+    };
+    // A plain RDB file ends with its checksum: compute it meanwhile, over
+    // what the body will be if the file is whole. (The check below falls
+    // back to computing it here when the body ends elsewhere.)
+    let guessed_end = buf.len().saturating_sub(8);
+    std::thread::scope(|s| {
+        let crc = (workers > 0 && version >= 5)
+            .then(|| s.spawn(|| crc64::update(0, &buf[..guessed_end])));
+        loop {
+            // Inserting into databases that don't exist yet means adding
+            // them, which needs the keyspace to itself: the workers stop
+            // for that (rare: a database past the configured count).
+            let grow = if workers == 0 {
+                d.run(&mut r, ks.databases(), |db, key, entry| {
+                    ks.db(db).set(key, entry);
+                })?
+            } else {
+                d.run_parallel(&mut r, &ks, workers)?
+            };
+            match grow {
+                Some(db) => {
+                    ks.db_growing(db);
                 }
+                None => break,
             }
-            OP_RESIZEDB => {
-                r.len()?;
-                r.len()?;
+        }
+
+        // Version 5+ ends with a CRC64 of everything before it (0 = disabled).
+        if version >= 5 {
+            let body_end = r.pos;
+            let expected = u64::from_le_bytes(r.array()?);
+            let actual = match crc.map(|h| h.join().expect("checksum thread")) {
+                Some(crc) if body_end == guessed_end => crc,
+                _ => crc64::update(0, &buf[..body_end]),
+            };
+            if expected != 0 && expected != actual {
+                return Err(RdbError::BadChecksum { expected, actual });
             }
-            OP_EXPIRETIME_MS => expire_ms = Some(u64::from_le_bytes(r.array()?)),
-            OP_EXPIRETIME => {
-                expire_ms = Some(u32::from_le_bytes(r.array()?) as u64 * 1000);
-            }
-            OP_AUX => {
-                r.string()?;
-                r.string()?;
-            }
-            OP_FREQ => {
-                r.u8()?;
-            }
-            OP_IDLE => {
-                r.len()?;
-            }
-            OP_SLOT_INFO => {
-                for _ in 0..3 {
+        }
+        Ok(())
+    })?;
+    Ok((ks, d.stats, r.pos))
+}
+
+/// Files from this size load with worker threads; smaller ones (tests,
+/// `DEBUG RELOAD` of a small keyspace) aren't worth starting them.
+const PARALLEL_FROM: usize = 4 << 20;
+/// Workers for a parallel load: past this, the decoding thread is the limit.
+const MAX_WORKERS: usize = 8;
+/// Keys handed to a worker at a time.
+const BATCH: usize = 256;
+
+type Batch = Vec<(usize, Vec<u8>, Entry)>;
+
+/// The state of the main loop of [`read_prefix`], kept across its pauses.
+struct Decoder {
+    stats: LoadStats,
+    now_unix: Duration,
+    /// Database the next keys go to.
+    db: u64,
+    /// TTL of the next key.
+    expire_ms: Option<u64>,
+}
+
+impl Decoder {
+    /// Reads opcodes and keys, giving each key to load to `insert`, until
+    /// the end (`None`) or until a key would go to a database at or past
+    /// `databases` (`Some(that database)`; the caller adds it and calls
+    /// again).
+    fn run(
+        &mut self,
+        r: &mut Reader<'_>,
+        databases: usize,
+        mut insert: impl FnMut(usize, Vec<u8>, Entry),
+    ) -> R<Option<usize>> {
+        loop {
+            let op = r.u8()?;
+            match op {
+                OP_EOF => return Ok(None),
+                OP_SELECTDB => {
+                    self.db = r.len()?;
+                    if self.db >= MAX_DATABASES as u64 {
+                        return Err(RdbError::Corrupt("database number out of range"));
+                    }
+                }
+                OP_RESIZEDB => {
+                    r.len()?;
                     r.len()?;
                 }
-            }
-            OP_MODULE_AUX => return Err(RdbError::Unsupported("module data".into())),
-            OP_FUNCTION2 | OP_FUNCTION_PRE_GA => {
-                return Err(RdbError::Unsupported("server-side functions".into()));
-            }
-            kind => {
-                let key = r.string()?;
-                let value = r.value(kind)?;
-                let expires = expire_ms.take().map(Duration::from_millis);
-                if expires.is_some_and(|at| at <= now_unix) {
-                    stats.expired += 1;
-                } else if !value.is_empty_collection() {
-                    let at = expires.map(instant_from_unix);
-                    ks.db_growing(db as usize)
-                        .set(key, Entry::with_expiry(value, at));
-                    stats.keys += 1;
-                    stats.max_db = stats.max_db.max(db as usize);
+                OP_EXPIRETIME_MS => self.expire_ms = Some(u64::from_le_bytes(r.array()?)),
+                OP_EXPIRETIME => {
+                    self.expire_ms = Some(u32::from_le_bytes(r.array()?) as u64 * 1000);
+                }
+                OP_AUX => {
+                    r.string()?;
+                    r.string()?;
+                }
+                OP_FREQ => {
+                    r.u8()?;
+                }
+                OP_IDLE => {
+                    r.len()?;
+                }
+                OP_SLOT_INFO => {
+                    for _ in 0..3 {
+                        r.len()?;
+                    }
+                }
+                OP_MODULE_AUX => return Err(RdbError::Unsupported("module data".into())),
+                OP_FUNCTION2 | OP_FUNCTION_PRE_GA => {
+                    return Err(RdbError::Unsupported("server-side functions".into()));
+                }
+                kind => {
+                    let db = self.db as usize;
+                    if db >= databases {
+                        // Read the key again once the database exists.
+                        r.pos -= 1;
+                        return Ok(Some(db));
+                    }
+                    let key = r.string()?;
+                    let value = r.value(kind)?;
+                    let expires = self.expire_ms.take().map(Duration::from_millis);
+                    if expires.is_some_and(|at| at <= self.now_unix) {
+                        self.stats.expired += 1;
+                    } else if !value.is_empty_collection() {
+                        let at = expires.map(instant_from_unix);
+                        insert(db, key, Entry::with_expiry(value, at));
+                        self.stats.keys += 1;
+                        self.stats.max_db = self.stats.max_db.max(db);
+                    }
                 }
             }
         }
     }
 
-    // Version 5+ ends with a CRC64 of everything before it (0 = disabled).
-    if version >= 5 {
-        let body_end = r.pos;
-        let expected = u64::from_le_bytes(r.array()?);
-        let actual = crc64::update(0, &buf[..body_end]);
-        if expected != 0 && expected != actual {
-            return Err(RdbError::BadChecksum { expected, actual });
-        }
+    /// [`Decoder::run`] with `workers` threads inserting into `ks`, each
+    /// into its own share of the stripes (so they never wait for each
+    /// other's locks).
+    fn run_parallel(
+        &mut self,
+        r: &mut Reader<'_>,
+        ks: &Keyspace,
+        workers: usize,
+    ) -> R<Option<usize>> {
+        use crate::db::{Keys, StripeMask, stripe_of};
+        std::thread::scope(|s| {
+            let mut senders = Vec::with_capacity(workers);
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                // Bounded: decoding can't run far ahead of the inserts and
+                // hold the file's contents twice.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(64);
+                senders.push(tx);
+                handles.push(s.spawn(move || {
+                    for batch in rx {
+                        for (db, key, entry) in batch {
+                            let store = ks.store(db);
+                            let mut view = store.lock_stripes(StripeMask::of(stripe_of(&key)));
+                            view.set(key, entry);
+                        }
+                    }
+                }));
+            }
+            let mut batches: Vec<Batch> = (0..workers).map(|_| Vec::with_capacity(BATCH)).collect();
+            let result = self.run(r, ks.databases(), |db, key, entry| {
+                let w = stripe_of(&key) % workers;
+                batches[w].push((db, key, entry));
+                if batches[w].len() == BATCH {
+                    let full = std::mem::replace(&mut batches[w], Vec::with_capacity(BATCH));
+                    // A worker only stops by panicking: that surfaces at join.
+                    let _ = senders[w].send(full);
+                }
+            });
+            for (tx, batch) in senders.iter().zip(batches) {
+                if !batch.is_empty() {
+                    let _ = tx.send(batch);
+                }
+            }
+            drop(senders);
+            for h in handles {
+                if let Err(panic) = h.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            result
+        })
     }
-    Ok((ks, stats, r.pos))
 }
 
 /// Why a `RESTORE` payload was refused.

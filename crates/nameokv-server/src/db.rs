@@ -1396,6 +1396,12 @@ impl Keyspace {
         &mut self.dbs[index]
     }
 
+    /// Database `index` for locking its stripes from several threads
+    /// (loading a file in parallel). Panics if it doesn't exist.
+    pub fn store(&self, index: usize) -> &Store {
+        &self.dbs[index]
+    }
+
     /// Database `index`, adding databases if needed (used when loading
     /// files that may come from a server with more databases).
     pub fn db_growing(&mut self, index: usize) -> &mut Store {
