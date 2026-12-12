@@ -829,6 +829,14 @@ Roughly in order of how many users each one unblocks. Every item follows the
 MVP rules: unit tests, TCP test, RDB/AOF round trip, interop against the
 reference server, `docs/commands.md` regenerated.
 
+- **apt and dnf packages** (decided 2026-12-12, not started): `.deb`/`.rpm`
+  built with nfpm from the static release tarballs by a new
+  `packages.yml` (also backfills v0.1.0), published as signed repositories
+  at `https://pkg.nameocean.net` (GitHub Pages of a new `NameOcean/packages`
+  repo). The full plan, the operator's decisions to get first (hosting,
+  signing key, dispatch token) and the checklist are in the KB:
+  `designs/nameokv-packages.md`.
+
 - **Streams** (biggest gap; BullMQ needs them; 19 commands). Store a stream
   as a radix tree / B-tree of chunks keyed by the master ID, each chunk a
   packed run of entries (delta-encoded IDs and fields), plus last ID,
