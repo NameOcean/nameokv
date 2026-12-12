@@ -6,8 +6,8 @@ use nameokv_protocol::Frame;
 
 use super::{
     Args, SHARED, aof_entries, command_flags, dispatch, introspect, is_plain_read, is_write,
-    may_write, normalize_relative_expiry, run_locked, stream, table, touched_keys,
-    unknown_command, wrong_args,
+    may_write, normalize_relative_expiry, run_locked, stream, table, touched_keys, unknown_command,
+    wrong_args,
 };
 use crate::db::{Db, Keys, Keyspace, StripeMask, stripe_of};
 use crate::pubsub::Client;
@@ -198,8 +198,7 @@ fn exec_shared(
                 name = renamed.to_vec();
             }
             let reply = dispatch(&name, args, &mut keys, p);
-            if is_write(&name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(&name, args)
-            {
+            if is_write(&name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(&name, args) {
                 writes += 1;
                 touched_keys(&name, args, |k| signals.touch(current, k));
                 if aof.is_some() {
@@ -249,9 +248,7 @@ pub(super) fn watch(db: &Db, client: &mut Client, a: &Args) -> Frame {
     }
     let current = client.db;
     let shared = db.shared();
-    let store = shared
-        .store(current)
-        .expect("the selected database exists");
+    let store = shared.store(current).expect("the selected database exists");
     for key in &a[1..] {
         if client
             .tx

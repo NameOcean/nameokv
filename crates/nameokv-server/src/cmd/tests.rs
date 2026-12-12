@@ -1085,7 +1085,10 @@ fn exec_falls_back_to_the_exclusive_path() {
     run_as(&db, &mut c, &["MULTI"]);
     run_as(&db, &mut c, &["SET", "a", "3"]);
     assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
-    assert!(db.lock().watch_version(0, b"w0").is_none(), "watch released");
+    assert!(
+        db.lock().watch_version(0, b"w0").is_none(),
+        "watch released"
+    );
     run_as(&db, &mut c, &["MULTI"]);
     run_as(&db, &mut c, &["SETEX", "a", "50", "4"]);
     run_as(&db, &mut c, &["UNWATCH"]);
