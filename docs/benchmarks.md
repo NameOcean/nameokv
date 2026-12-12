@@ -45,7 +45,9 @@ level or ahead of the multi-threaded servers on the set unpipelined (see
 **Overall.** For commands on many keys (strings, lists, hashes, `MSET`,
 Lua, AOF writes) NameoKV was the fastest of the four: up to 22% ahead of
 the next one unpipelined (level on AOF writes), 1.2-2x pipelined, and 2-8x
-single-threaded Redis. It is behind on pipelined `MULTI`/`EXEC` (below single-threaded Redis), on
+single-threaded Redis. Pipelined `MULTI`/`EXEC`, behind in that run, leads
+since 2026-12-12 (`f581380`, not released yet: 5.8M ops/s against 3.6M for
+Dragonfly; see "Transactions in parallel" below). It is behind on
 one hot key pipelined, in memory per string key (~20% more than Redis),
 in loading a large RDB at startup (~20% longer than Redis), and in its
 rarest slow requests while the keyspace grows (worst single request 3-13
@@ -124,9 +126,11 @@ Ops/s counts commands (a MULTI/EXEC transaction is 7).
 #### Where NameoKV is behind
 
 
-- **MULTI/EXEC, pipelined**: below even single-threaded Redis. A
-  transaction still takes the whole keyspace exclusively, so the 8 threads
-  take turns (1.75 cores used). Unpipelined it is 90% of Valkey io8.
+- **MULTI/EXEC, pipelined** (in this run, release 0.1.0): below even
+  single-threaded Redis. A transaction took the whole keyspace
+  exclusively, so the 8 threads took turns (1.75 cores used). Unpipelined
+  it was 90% of Valkey io8. Fixed after the release: see "Transactions in
+  parallel (2026-12-12)".
 - **One hot key, pipelined** (the single set or sorted set every
   connection writes to): all traffic goes through that key's lock, and the
   threads spend their time handing it over (about 2 cores used). Valkey
@@ -185,6 +189,37 @@ against under 3 ms for the others. NameoKV resizes its tables a few slots
 per write, so this is not a whole-table copy; the cause (allocator,
 a stripe's array growing, the OS) is not known yet. Earlier
 measurements on a laptop (below) were too noisy to show it.
+
+### Transactions in parallel (2026-12-12)
+
+`EXEC` used to take the whole keyspace. Since `f581380` a transaction whose
+commands all name their keys in their arguments (nearly all of them; not
+keyspace-wide commands, scripts, blocking commands or `SELECT`) locks the
+stripes of those keys and of its watched keys up front, lowest first, with
+the keyspace held shared, runs, and writes its AOF entries as one
+`MULTI ... EXEC` batch before letting go. Other transactions and commands
+on other keys run at the same time; nothing sees one half done. `WATCH`
+no longer takes the keyspace either.
+
+`--workload multi` (MULTI, INCR, INCR, SET, GET, EXPIRE, EXEC on random
+keys out of 1M, 200 connections), median of 3 x 20 s; ops/s counts all
+seven commands. NameoKV 0.1.0 (`09f0502`) against `f581380`, the others as
+in the full run; raw CSV
+`bench/compare/results/dev-perf/multi-rivals-f581380.csv`:
+
+| | NameoKV 0.1.0 | NameoKV `f581380` | Valkey io8 | Redis io8 | Dragonfly |
+|---|---:|---:|---:|---:|---:|
+| ops/s | 1.00M | **1.11M** | 1.03M | 1.02M | 1.02M |
+| p99 ms | 0.34 | 0.30 | 0.30 | 0.42 | 0.59 |
+| ops/s, `-P 16` | 1.33M | **5.80M** | 2.56M | 2.99M | 3.64M |
+| p99 ms | 4.32 | **1.00** | 1.51 | 1.27 | 1.44 |
+| server cores used, `-P 16` | 1.7 | 7.7 | 7.9 | 2.5 | 7.9 |
+
+Pipelined, 4.4x the release and 1.6x Dragonfly; unpipelined, level with or
+ahead of every server. One of the three pipelined `f581380` runs had a
+single 220 ms request (max; p99.9 1.6 ms, the other runs' max 4.7 and
+5.7 ms); Valkey io8 had 403 ms and 89 ms ones in this run. `EXEC` now also
+shows up in `INFO commandstats` with its time.
 
 ### Since the first look (2026-12-08)
 
@@ -347,8 +382,10 @@ hashes. Other cases of the `types` workload didn't change (within noise).
   Valkey io8 on a single set, half of Redis io8 on a single sorted set).
   Unpipelined, the single set is ahead and the single sorted set at 62% of
   Redis io8.
-- MULTI/EXEC: 90% of Valkey io8 unpipelined, below single-threaded Redis
-  pipelined, because a transaction takes the whole keyspace.
+- MULTI/EXEC: in this run (0.1.0) 90% of Valkey io8 unpipelined and below
+  single-threaded Redis pipelined, because a transaction took the whole
+  keyspace. Since `f581380` the fastest of the four in both (1.11M and
+  5.80M; "Transactions in parallel" above).
 - Memory: small hashes, sets and sorted sets are about as compact as the
   others since `2db4366`; strings cost ~20% more per key than Redis and
   integer sets ~50% more.

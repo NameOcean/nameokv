@@ -688,7 +688,11 @@ Ordered by expected gain for the effort:
    unpipelined throughput on a real network matters more than now. Note: on hizir part of the kernel time is netfilter on
    loopback (`nft_do_chain`, Docker's rules); it costs every server the
    same, don't optimize for it.
-4. **MULTI/EXEC on the parallel path** (pipelined MULTI: 2.60M vs Valkey
+4. **Done 2026-12-12** (`f581380`): EXEC locks the union of its commands'
+   and watched keys' stripes with the keyspace shared, AOF as one batch;
+   WATCH/UNWATCH shared too. hizir, `-P 16`: 1.33M -> 5.80M (Dragonfly
+   3.64M, Valkey io8 2.56M); unpipelined 1.00M -> 1.11M. docs/benchmarks.md
+   "Transactions in parallel". Was: **MULTI/EXEC on the parallel path** (pipelined MULTI: 2.60M vs Valkey
    io8 3.06M). `EXEC` takes the keyspace exclusively. When every queued
    command runs on the shared path (`command_flags`), take the union of
    their stripe masks, lock them all up front (lowest first), check the

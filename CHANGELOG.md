@@ -7,6 +7,17 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Transactions run in parallel.** `EXEC` locks only the stripes of the
+  transaction's keys and watched keys instead of the whole keyspace, when
+  every queued command names its keys in its arguments; `WATCH` and
+  `UNWATCH` no longer take the keyspace. Pipelined `MULTI`/`EXEC` went
+  from 1.33M to 5.80M ops/s on 8 cores (Dragonfly 3.64M, Valkey with 8
+  I/O threads 2.56M); see docs/benchmarks.md. Transactions with
+  keyspace-wide commands, scripts, blocking commands or `SELECT` still run
+  alone. `EXEC`'s time now shows in `INFO commandstats`.
+
 ## [0.1.0] - 2026-12-12
 
 The first release. Everything below is new.
