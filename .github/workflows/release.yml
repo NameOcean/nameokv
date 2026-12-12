@@ -5,6 +5,8 @@ name: Release
 # on ghcr.io, and a GitHub release with checksums and the changelog entry.
 # Run it by hand (workflow_dispatch) to build and test everything without
 # publishing anything.
+# After a release, run `fab homebrew` here to point the Homebrew tap
+# (NameOcean/homebrew-tap) at it; CI has no token for that repository.
 on:
   push:
     tags: ["v*"]
