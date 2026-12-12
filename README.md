@@ -54,6 +54,16 @@ tar xzf nameokv-0.1.0-x86_64-unknown-linux-musl.tar.gz
 ./nameokv-0.1.0-x86_64-unknown-linux-musl/nameokv-server --version
 ```
 
+**Homebrew** (macOS and Linux; Homebrew 7 asks you to trust a tap's formula
+once; config in `$(brew --prefix)/etc/nameokv.conf`, data in
+`$(brew --prefix)/var/db/nameokv`):
+
+```bash
+brew trust --formula nameocean/tap/nameokv
+brew install nameocean/tap/nameokv
+brew services start nameokv
+```
+
 **Container image** (distroless, non-root, data in `/data`; flags after the
 image name are passed to the server):
 

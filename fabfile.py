@@ -17,6 +17,7 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
     fab dist [--run-id ID]             the release build of HEAD's server code into dist/, for
                                        the projects' `fab setup-redis` (redis_local.py)
     fab bench-uninstall                remove /opt/kvbench and the memtier image
+    fab homebrew [--tag vX.Y.Z] [--dry] Formula/nameokv.rb in NameOcean/homebrew-tap for a release
 
 The scripts are shipped from the committed tree (`git archive HEAD`), so a run
 always matches a commit. The NameoKV binary is the x86_64 musl artifact of a
@@ -119,6 +120,43 @@ def dist(ctx, run_id=None):
     with open(os.path.join(out, "COMMIT"), "w") as f:
         f.write(f"{commit}\nrelease run {run_id}\n")
     print(f"{dest}: release run {run_id}, server code of {commit[:12]}")
+
+
+TAP = "NameOcean/homebrew-tap"
+
+
+@task(help={"tag": "the release to point the formula at (default: the newest release)",
+            "dry": "print the formula instead of pushing it"})
+def homebrew(ctx, tag=None, dry=False):
+    """Formula/nameokv.rb in NameOcean/homebrew-tap, from packaging/homebrew/nameokv.rb.in and the
+    release's SHA256SUMS. Run it after every release; it uses your `gh` login, no CI secret."""
+    tag = tag or _local("gh", "release", "view", "--json", "tagName", "-q", ".tagName")
+    version = tag.removeprefix("v")
+    sums = _local("gh", "release", "download", tag, "-p", "SHA256SUMS", "-O", "-")
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "packaging", "homebrew", "nameokv.rb.in")) as f:
+        formula = f.read().replace("@VERSION@", version)
+    for line in sums.splitlines():
+        sha, name = line.split()
+        target = name.removeprefix(f"nameokv-{version}-").removesuffix(".tar.gz")
+        formula = formula.replace(f"@SHA_{target}@", sha)
+    if "@SHA_" in formula or "@VERSION@" in formula:
+        raise SystemExit(f"SHA256SUMS of {tag} misses a target the template needs:\n{sums}")
+    if dry:
+        print(formula, end="")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run(["gh", "repo", "clone", TAP, d, "--", "-q"], check=True)
+        path = os.path.join(d, "Formula", "nameokv.rb")
+        with open(path, "w") as f:
+            f.write(formula)
+        subprocess.run(["git", "-C", d, "add", "Formula/nameokv.rb"], check=True)
+        if subprocess.run(["git", "-C", d, "diff", "--cached", "--quiet"]).returncode == 0:
+            print(f"{TAP}: Formula/nameokv.rb already at {version}")
+            return
+        subprocess.run(["git", "-C", d, "commit", "-q", "-m", f"nameokv {version}"], check=True)
+        subprocess.run(["git", "-C", d, "push", "-q"], check=True)
+    print(f"{TAP}: Formula/nameokv.rb now {version}. Check: brew install nameocean/tap/nameokv")
 
 
 @task(help={"run-id": "release workflow run to take the NameoKV binary from (default: newest for HEAD)"})
