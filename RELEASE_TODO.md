@@ -92,15 +92,15 @@ Steps: KB `runbooks/nameokv-launch.md`.
   `ghcr.io/nameocean/nameokv:0.1.0` and `:latest` for amd64 and arm64
   (pulled and run logged out: `nameokv-server 0.1.0 (09f05024)`, same server
   code as the soaked `58ea6fb`). Branch `release-0.1.0` deleted.
-- [ ] Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
+- [x] (done 2026-12-12, see above) Move the Unreleased section to `## [0.1.0] - <date>`, tag `v0.1.0`,
   push the tag; `.github/workflows/release.yml` publishes the Linux
   (x86_64, aarch64) and macOS binaries with SHA256SUMS and the image on
   `ghcr.io/nameocean/nameokv`. Private while the repository is.
-- [ ] If the macOS job isn't picked up again (runner capacity, seen
+- [x] (not needed: the macOS jobs ran in the release run) If the macOS job isn't picked up again (runner capacity, seen
   2026-12-08): `gh run rerun --failed`, or pin `macos-15`.
   (2026-12-09 22:38: run 48422357273 of `241550c` built every job, macOS
   included, so the job works when a runner is free.)
-- [ ] Check the published artifacts: download, verify the checksums,
+- [x] (done 2026-12-12: checksums verified, binary and image report 0.1.0 / `09f05024`) Check the published artifacts: download, verify the checksums,
   start the binary and the image, `INFO server` shows the version and the
   commit.
 
@@ -138,7 +138,7 @@ Steps: KB `runbooks/nameokv-launch.md`.
 
 ## 5. Public launch (the user decides when)
 
-- [x] **Repository public since 2026-12-10** (before the soak and the tag, the user's call); https://nameocean.net/nameokv/ live the same day. Still open: set the ghcr package public after the first release, and the Show HN post.
+- [x] **Repository public since 2026-12-10** (before the soak and the tag, the user's call); https://nameocean.net/nameokv/ live the same day. The ghcr package is public (pulled logged out 2026-12-12) and the Show HN went up 2026-12-12 09:25 UTC (https://news.ycombinator.com/item?id=50864065); details in the KB `runbooks/nameokv-launch.md`.
   Was: make the repository public (the release becomes public with it; the
   ghcr image needs its package set public by hand), and decide on announcing it.
   Prepared 2026-12-10: page https://nameocean.net/nameokv/ (website commit,
