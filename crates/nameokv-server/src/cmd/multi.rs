@@ -5,9 +5,11 @@ use std::time::Instant;
 use nameokv_protocol::Frame;
 
 use super::{
-    Args, may_write, normalize_relative_expiry, run_locked, table, unknown_command, wrong_args,
+    Args, SHARED, aof_entries, command_flags, dispatch, introspect, is_plain_read, is_write,
+    may_write, normalize_relative_expiry, run_locked, stream, table, touched_keys,
+    unknown_command, wrong_args,
 };
-use crate::db::{Db, Keyspace};
+use crate::db::{Db, Keys, Keyspace, StripeMask, stripe_of};
 use crate::pubsub::Client;
 use crate::tx::Watch;
 
@@ -58,6 +60,14 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     };
     let failed = std::mem::take(&mut client.tx.failed);
     let watched = std::mem::take(&mut client.tx.watched);
+    if failed {
+        release_shared(db, &watched);
+        return Frame::error("EXECABORT Transaction discarded because of previous errors.");
+    }
+    let mut queued = queued;
+    if let Some(reply) = exec_shared(db, client, &mut queued, &watched) {
+        return reply;
+    }
 
     let mut ks = db.lock();
     let now = Instant::now();
@@ -65,9 +75,6 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
         ks.watch_version(w.db, &w.key) != Some(w.version) || w.deadline.is_some_and(|t| t <= now)
     });
     release(&mut ks, &watched);
-    if failed {
-        return Frame::error("EXECABORT Transaction discarded because of previous errors.");
-    }
     if changed {
         return Frame::NullArray;
     }
@@ -111,6 +118,123 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     Frame::Array(replies)
 }
 
+/// `EXEC` with the keyspace held shared, when every queued command can run
+/// on the keys named in its arguments (see `run_shared`): the stripes of
+/// all their keys, and of the watched keys, are locked up front, lowest
+/// first, and held until the last command ran, so nothing sees the
+/// transaction half done. `None` (nothing done yet) when the transaction
+/// needs the keyspace exclusively: a keyspace-wide command, a script, a
+/// blocking command, `SELECT`, or a watch in another database.
+fn exec_shared(
+    db: &Db,
+    client: &mut Client,
+    queued: &mut [Vec<Vec<u8>>],
+    watched: &[Watch],
+) -> Option<Frame> {
+    let current = client.db;
+    if watched.iter().any(|w| w.db != current) {
+        return None;
+    }
+    let mut mask = StripeMask::EMPTY;
+    let mut names = Vec::with_capacity(queued.len());
+    for args in queued.iter() {
+        let name = args[0].to_ascii_uppercase();
+        if name != b"UNWATCH" {
+            let index = introspect::command_index(&name)?;
+            if command_flags(index) & SHARED == 0
+                || (matches!(name.as_slice(), b"XREAD" | b"XREADGROUP")
+                    && stream::read_blocks(args))
+            {
+                return None;
+            }
+            mask.add(&introspect::stripe_mask(index, args)?);
+        }
+        names.push(name);
+    }
+    for w in watched {
+        mask.insert(stripe_of(&w.key));
+    }
+
+    let p = db.persistence();
+    let shared = db.shared();
+    let store = shared.store(current)?;
+    let signals = shared.signals();
+    let start = crate::clock::mono_ns();
+    let mut keys = store.lock_stripes(mask);
+    let now = Instant::now();
+    let changed = watched.iter().any(|w| {
+        signals.watch_version(w.db, &w.key) != Some(w.version)
+            || w.deadline.is_some_and(|t| t <= now)
+    });
+    for w in watched {
+        signals.unwatch(w.db, &w.key);
+    }
+    if changed {
+        return Some(Frame::NullArray);
+    }
+    let aof = if names.iter().any(|n| may_write(n)) {
+        p.aof()
+    } else {
+        None
+    };
+    if aof.is_some_and(|aof| aof.is_write_failing()) {
+        return Some(Frame::error(
+            "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
+        ));
+    }
+
+    // The transaction sees one time throughout, as in Redis.
+    crate::clock::begin_command();
+    let mut writes = 0;
+    let mut log = Vec::new();
+    let replies = queued
+        .iter_mut()
+        .zip(names)
+        .map(|(args, mut name)| {
+            if name == b"UNWATCH" {
+                return Frame::ok(); // the watches already ended with this EXEC
+            }
+            if let Some(renamed) = normalize_relative_expiry(args, &name) {
+                name = renamed.to_vec();
+            }
+            let reply = dispatch(&name, args, &mut keys, p);
+            if is_write(&name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(&name, args)
+            {
+                writes += 1;
+                touched_keys(&name, args, |k| signals.touch(current, k));
+                if aof.is_some() {
+                    log.extend(aof_entries(&name, args, &reply));
+                }
+            }
+            reply
+        })
+        .collect();
+    crate::clock::end_command();
+    if writes > 0 {
+        p.record_writes(writes);
+    }
+    // One batch, still holding the stripes: nothing from other clients
+    // lands inside the MULTI ... EXEC, and writes to a key are logged in
+    // the order they ran.
+    if let Some(aof) = aof {
+        if !log.is_empty() {
+            let mut batch = Vec::with_capacity(log.len() + 2);
+            batch.push(vec![b"MULTI".to_vec()]);
+            batch.append(&mut log);
+            batch.push(vec![b"EXEC".to_vec()]);
+            aof.feed_batch(current, &batch);
+        }
+    }
+    drop(keys);
+    let pending = signals.pending();
+    drop(shared);
+    if pending {
+        super::blocking::serve_ready(&mut db.lock(), db);
+    }
+    crate::stats::note_ran(start);
+    Some(Frame::Array(replies))
+}
+
 pub(super) fn discard(db: &Db, client: &mut Client) -> Frame {
     if client.tx.queued.is_none() {
         return Frame::error("ERR DISCARD without MULTI");
@@ -123,8 +247,11 @@ pub(super) fn watch(db: &Db, client: &mut Client, a: &Args) -> Frame {
     if client.tx.queued.is_some() {
         return Frame::error("ERR WATCH inside MULTI is not allowed");
     }
-    let mut ks = db.lock();
     let current = client.db;
+    let shared = db.shared();
+    let store = shared
+        .store(current)
+        .expect("the selected database exists");
     for key in &a[1..] {
         if client
             .tx
@@ -134,8 +261,11 @@ pub(super) fn watch(db: &Db, client: &mut Client, a: &Args) -> Frame {
         {
             continue;
         }
-        let version = ks.watch(current, key);
-        let deadline = ks.db(current).get(key).and_then(|e| e.expires_at());
+        // Holding the key's stripe: no write to it is half done.
+        let mut view = store.lock_stripes(StripeMask::of(stripe_of(key)));
+        let version = shared.signals().watch(current, key);
+        let deadline = view.get(key).and_then(|e| e.expires_at());
+        drop(view);
         client.tx.watched.push(Watch {
             db: current,
             key: key.clone(),
@@ -148,9 +278,7 @@ pub(super) fn watch(db: &Db, client: &mut Client, a: &Args) -> Frame {
 
 pub(super) fn unwatch(db: &Db, client: &mut Client) -> Frame {
     let watched = std::mem::take(&mut client.tx.watched);
-    if !watched.is_empty() {
-        release(&mut db.lock(), &watched);
-    }
+    release_shared(db, &watched);
     Frame::ok()
 }
 
@@ -159,6 +287,17 @@ pub(super) fn clear(db: &Db, client: &mut Client) {
     client.tx.queued = None;
     client.tx.failed = false;
     unwatch(db, client);
+}
+
+/// Ends `watched` without taking the keyspace exclusively.
+fn release_shared(db: &Db, watched: &[Watch]) {
+    if watched.is_empty() {
+        return;
+    }
+    let shared = db.shared();
+    for w in watched {
+        shared.signals().unwatch(w.db, &w.key);
+    }
 }
 
 fn release(ks: &mut Keyspace, watched: &[Watch]) {

@@ -999,6 +999,104 @@ fn transactions() {
     assert!(db.lock().watch_version(2, b"a").is_none());
 }
 
+/// EXEC on the shared path holds every stripe of the transaction until it
+/// ends: readers running in parallel never see half of it.
+#[test]
+fn shared_exec_is_atomic_under_load() {
+    let db = Db::new();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let db = db.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Frame::Array(v) = run(&db, &["MGET", "ta", "tb", "tc"]) else {
+                        panic!("MGET")
+                    };
+                    assert!(v[0] == v[1] && v[1] == v[2], "half a transaction: {v:?}");
+                    seen += 1;
+                }
+                seen
+            })
+        })
+        .collect();
+    let writers: Vec<_> = (0..3)
+        .map(|_| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let (mut c, _inbox) = Client::new(db.hub().clone());
+                for _ in 0..2000 {
+                    run_as(&db, &mut c, &["MULTI"]);
+                    for k in ["ta", "tb", "tc"] {
+                        run_as(&db, &mut c, &["INCR", k]);
+                    }
+                    let Frame::Array(r) = run_as(&db, &mut c, &["EXEC"]) else {
+                        panic!("EXEC")
+                    };
+                    assert!(r[0] == r[1] && r[1] == r[2], "{r:?}");
+                }
+            })
+        })
+        .collect();
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        assert!(r.join().unwrap() > 0);
+    }
+    assert_eq!(run(&db, &["GET", "tc"]), bulk("6000"));
+}
+
+/// Transactions the shared path can't take still run, exclusively: a
+/// keyspace-wide command inside, or a watch in another database.
+#[test]
+fn exec_falls_back_to_the_exclusive_path() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "a", "1"]);
+    run_as(&db, &mut c, &["DBSIZE"]);
+    run_as(&db, &mut c, &["EXPIRE", "a", "100"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::ok(), Frame::Integer(1), Frame::Integer(1)])
+    );
+    assert_eq!(run(&db, &["TTL", "a"]), Frame::Integer(100));
+
+    // Watching in database 1, then running the transaction in 0.
+    run_as(&db, &mut c, &["SELECT", "1"]);
+    run_as(&db, &mut c, &["WATCH", "w"]);
+    run_as(&db, &mut c, &["SELECT", "0"]);
+    let (mut other, _inbox2) = Client::new(db.hub().clone());
+    run_as(&db, &mut other, &["SELECT", "1"]);
+    run_as(&db, &mut other, &["SET", "w", "x"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "a", "2"]);
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
+    assert_eq!(run(&db, &["GET", "a"]), bulk("1"));
+    assert!(db.lock().watch_version(1, b"w").is_none(), "watch released");
+
+    // On the shared path: a watched key that isn't in the transaction,
+    // and relative expiries resolved when EXEC runs.
+    run_as(&db, &mut c, &["WATCH", "w0"]);
+    run_as(&db, &mut other, &["SELECT", "0"]);
+    run_as(&db, &mut other, &["INCR", "w0"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SET", "a", "3"]);
+    assert_eq!(run_as(&db, &mut c, &["EXEC"]), Frame::NullArray);
+    assert!(db.lock().watch_version(0, b"w0").is_none(), "watch released");
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["SETEX", "a", "50", "4"]);
+    run_as(&db, &mut c, &["UNWATCH"]);
+    run_as(&db, &mut c, &["GET", "a"]);
+    assert_eq!(
+        run_as(&db, &mut c, &["EXEC"]),
+        Frame::Array(vec![Frame::ok(), Frame::ok(), bulk("4")])
+    );
+    assert_eq!(run(&db, &["TTL", "a"]), Frame::Integer(50));
+}
+
 /// Runs a SCAN-style command to completion; returns every item and the
 /// number of calls it took.
 fn scan_all(db: &Db, prefix: &[&str], extra: &[&str]) -> (Vec<Vec<u8>>, usize) {

@@ -552,6 +552,11 @@ impl StripeMask {
         m
     }
 
+    /// Adds the stripes of `other`.
+    pub fn add(&mut self, other: &StripeMask) {
+        other.iter().for_each(|i| self.insert(i));
+    }
+
     /// The stripes below `top`.
     pub fn below(&self, top: usize) -> StripeMask {
         let mut m = StripeMask::EMPTY;
@@ -1106,9 +1111,58 @@ impl Signals {
     pub fn pending(&self) -> bool {
         self.pending.load(Ordering::Acquire)
     }
+
+    /// [`Keyspace::watch`] with the keyspace held shared. Call it holding
+    /// the key's stripe, so no write to the key is half done.
+    pub fn watch(&self, db: usize, key: &[u8]) -> u64 {
+        let mut d = self.data();
+        let version = d.watch(db, key);
+        self.publish(&d);
+        version
+    }
+
+    /// [`Keyspace::unwatch`] with the keyspace held shared.
+    pub fn unwatch(&self, db: usize, key: &[u8]) {
+        let mut d = self.data();
+        d.unwatch(db, key);
+        self.publish(&d);
+    }
+
+    /// [`Keyspace::watch_version`] with the keyspace held shared. Writers
+    /// bump the version while holding the key's stripe, so with that
+    /// stripe held the answer covers every write to the key so far.
+    pub fn watch_version(&self, db: usize, key: &[u8]) -> Option<u64> {
+        self.data().version(db, key)
+    }
 }
 
 impl SignalData {
+    fn watch(&mut self, db: usize, key: &[u8]) -> u64 {
+        let w = self.watches.entry((db, key.to_vec())).or_insert(Watched {
+            watchers: 0,
+            version: 0,
+        });
+        w.watchers += 1;
+        w.version
+    }
+
+    fn unwatch(&mut self, db: usize, key: &[u8]) {
+        let id = (db, key.to_vec());
+        if let Some(w) = self.watches.get_mut(&id) {
+            w.watchers -= 1;
+            if w.watchers == 0 {
+                self.watches.remove(&id);
+            }
+        }
+    }
+
+    fn version(&self, db: usize, key: &[u8]) -> Option<u64> {
+        if self.watches.is_empty() {
+            return None;
+        }
+        self.watches.get(&(db, key.to_vec())).map(|w| w.version)
+    }
+
     fn touch(&mut self, db: usize, key: &[u8]) {
         if !self.blocked_on.is_empty() && self.blocked_on.contains_key(&(db, key.to_vec())) {
             self.ready.push_back((db, key.to_vec()));
@@ -1289,35 +1343,17 @@ impl Keyspace {
 
     /// Starts watching `key` in database `db`; returns its current version.
     pub fn watch(&mut self, db: usize, key: &[u8]) -> u64 {
-        self.with_signals(|d| {
-            let w = d.watches.entry((db, key.to_vec())).or_insert(Watched {
-                watchers: 0,
-                version: 0,
-            });
-            w.watchers += 1;
-            w.version
-        })
+        self.with_signals(|d| d.watch(db, key))
     }
 
     /// Stops one watcher of `key`.
     pub fn unwatch(&mut self, db: usize, key: &[u8]) {
-        self.with_signals(|d| {
-            let id = (db, key.to_vec());
-            if let Some(w) = d.watches.get_mut(&id) {
-                w.watchers -= 1;
-                if w.watchers == 0 {
-                    d.watches.remove(&id);
-                }
-            }
-        })
+        self.with_signals(|d| d.unwatch(db, key))
     }
 
     /// Current version of a watched key (`None` if nobody watches it).
     pub fn watch_version(&mut self, db: usize, key: &[u8]) -> Option<u64> {
-        self.signal_data()
-            .watches
-            .get(&(db, key.to_vec()))
-            .map(|w| w.version)
+        self.signal_data().version(db, key)
     }
 
     /// Records that `key` in `db` may have changed: for `WATCH`, and so
