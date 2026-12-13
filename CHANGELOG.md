@@ -23,6 +23,23 @@ All notable changes to NameoKV. The format follows
   20M keys loads in 1.45 s instead of 9.8 s (Redis 7.9 s, Dragonfly
   6.6 s).
 
+### Fixed
+
+- **Numbers passed from Lua to `redis.call` keep their precision.** They
+  were converted with Lua's `%.14g`, so `1797122799835123` became
+  `1.7971227998351e+15`; now a whole number is written as an integer and
+  any other as the shortest text that reads back the same, as the
+  reference server does. BullMQ's delayed jobs, deduplication and relay
+  store such numbers.
+- **`HSCAN`, `SSCAN` and `ZSCAN` page every non-packed collection.** A
+  hash, set or sorted set under 128 entries whose values were too long to
+  pack came back whole whatever the `COUNT`; it now pages like the
+  reference server's hashtable encoding (BullMQ's `getDependencies`
+  relies on it). Packed collections still come back whole.
+
+BullMQ's own test suite (1134 tests) passes against NameoKV with both
+fixes; before them 13 failed.
+
 ## [0.1.0] - 2026-12-12
 
 The first release. Everything below is new.
