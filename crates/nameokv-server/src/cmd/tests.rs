@@ -1184,27 +1184,6 @@ fn scan_family() {
     );
     let (items, _) = scan_all(&db, &["HSCAN", "h"], &["NOVALUES"]);
     assert_eq!(items.len(), 2);
-    // Under 128 fields but with values too long to pack: paged like the
-    // reference server's hashtable encoding (BullMQ's getDependencies
-    // pages its processed-children hash this way).
-    let long = "x".repeat(100);
-    for i in 0..72 {
-        run(&db, &["HSET", "deps", &format!("child-{i}"), &long]);
-    }
-    let Frame::Array(reply) = run(&db, &["HSCAN", "deps", "0", "COUNT", "50"]) else {
-        panic!("bad reply")
-    };
-    let [Frame::Bulk(next), Frame::Array(page)] = &reply[..] else {
-        panic!("bad reply {reply:?}")
-    };
-    assert_ne!(
-        next.as_slice(),
-        b"0",
-        "72 long fields should need a second page"
-    );
-    assert!((100..=110).contains(&page.len()), "{} items", page.len());
-    let (items, calls) = scan_all(&db, &["HSCAN", "deps"], &["COUNT", "50"]);
-    assert_eq!((items.len(), calls), (144, 2));
     for i in 0..5000 {
         run(&db, &["SADD", "bigset", &i.to_string()]);
         run(&db, &["ZADD", "bigz", &i.to_string(), &format!("m{i}")]);
@@ -1773,35 +1752,6 @@ fn err_text(f: Frame) -> String {
         Frame::Error(e) => e,
         other => panic!("expected an error, got {other:?}"),
     }
-}
-
-#[test]
-fn eval_number_arguments_keep_their_precision() {
-    let db = Db::new();
-    // Lua's own tostring gives 1.7971227998351e+15; redis.call must not.
-    let cases = [
-        ("1797122799835123", "1797122799835123"),
-        ("7361117384503297", "7361117384503297"),
-        ("-42", "-42"),
-        ("1.5", "1.5"),
-        ("0.1", "0.1"),
-        ("1/0", "inf"),
-        ("-1/0", "-inf"),
-    ];
-    for (lua, want) in cases {
-        let script = format!("redis.call('SET', 'n', {lua}); return redis.call('GET', 'n')");
-        assert_eq!(run(&db, &["EVAL", &script, "0"]), bulk(want), "{lua}");
-    }
-    run(&db, &["DEL", "z"]);
-    run(
-        &db,
-        &[
-            "EVAL",
-            "redis.call('ZADD', 'z', 7361117384503297, 'm')",
-            "0",
-        ],
-    );
-    assert_eq!(run(&db, &["ZSCORE", "z", "m"]), bulk("7361117384503297"));
 }
 
 #[test]

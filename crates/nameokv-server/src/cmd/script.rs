@@ -427,19 +427,6 @@ fn moved_error() -> mlua::Error {
 
 /// Runs one command for `redis.call` / `redis.pcall`: the reply, or the
 /// error message (`Ok(Err(..))`) for the caller to raise or return.
-/// A Lua number passed to `redis.call` as an argument, as the reference
-/// server writes it: `%lld` when it is a whole number in range, else the
-/// shortest round-trip text (`inf`, `-inf`, `nan` included).
-fn number_arg(n: f64) -> String {
-    // 2^63 is exact as a double; whole numbers below it fit an i64.
-    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
-    if n.fract() == 0.0 && (-LIMIT..LIMIT).contains(&n) {
-        (n as i64).to_string()
-    } else {
-        nameokv_protocol::format_double(n)
-    }
-}
-
 fn call(lua: &Lua, args: MultiValue, ctx: &mut CallCtx) -> mlua::Result<Result<Value, String>> {
     let fail = |msg: &str| Ok(Err(msg.to_string()));
     if let Target::Shared(run) = &ctx.target {
@@ -456,12 +443,13 @@ fn call(lua: &Lua, args: MultiValue, ctx: &mut CallCtx) -> mlua::Result<Result<V
     for (i, v) in args.into_iter().enumerate() {
         let s = match v {
             Value::String(s) => s,
-            // Not Lua's own %.14g: the reference server writes a whole number
-            // as an integer and any other as the shortest text that reads back
-            // the same, so 1797122799835123 stays exact (BullMQ's delayed-job
-            // scores are numbers like that).
-            Value::Integer(i) => lua.create_string(i.to_string())?,
-            Value::Number(n) => lua.create_string(number_arg(n))?,
+            Value::Number(_) | Value::Integer(_) => match lua.coerce_string(v)? {
+                Some(s) => s,
+                None => {
+                    ctx.argv = argv;
+                    return fail("ERR Lua redis lib command arguments must be strings or integers");
+                }
+            },
             _ => {
                 ctx.argv = argv;
                 return fail("ERR Lua redis lib command arguments must be strings or integers");
