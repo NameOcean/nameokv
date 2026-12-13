@@ -938,7 +938,12 @@ reference server, `docs/commands.md` regenerated.
   runner capacity, 2026-12-08); it passed once. If it keeps happening,
   rerun with `gh run rerun --failed` or move to `macos-15` explicitly.
 - 24-hour soak on our own machine (GitHub-hosted jobs stop at 6 hours).
-- Growth-latency maximum: remeasured on hizir 2026-12-11 (`fab bench-grow`,
+- ~~Growth-latency maximum~~ Done 2026-12-13: not the server.
+  `bench/compare/grow-probe.py` times every request: 4M SETs on hizir gave
+  NameoKV 16-18 over 0.5 ms (max 1.2-1.4 ms, 0.1.0 and `0c900f4` alike),
+  Redis 333 (~1 ms every 100 ms, max 2.2). redis-benchmark's single max
+  for the same 0.1.0 build that day: 5.1, 1.8, 1.8 ms, so the earlier
+  3-13 ms were the client/machine. Old note: remeasured on hizir 2026-12-11 (`fab bench-grow`,
   `58ea6fb`): p50 0.015 / p99 0.023 ms like Redis and Valkey, but the
   slowest single SET while growing to 4M keys was 9.9, 13.4, 3.8 and
   2.8 ms (Redis 1.9-2.8, Valkey 1.6-2.8). Find the cause: count requests

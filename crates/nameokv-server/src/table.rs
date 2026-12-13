@@ -594,16 +594,15 @@ impl<T: Keyed> Table<T> {
 
     /// One SCAN call: entries with hash at least `cursor`, in hash order,
     /// about `count` of them, and the cursor to continue from (0 when
-    /// done). Small collections come back whole.
+    /// done). Pages a table of any size, as the reference server pages its
+    /// hashtable encoding; only the packed encodings (handled by the
+    /// callers before a table is reached) come back whole. A tiny linear
+    /// table still comes back whole.
     pub fn scan(&self, cursor: u64, count: usize) -> (Vec<&T>, u64) {
-        if self.len() <= SCAN_ALL {
-            return (self.iter().collect(), 0);
-        }
         self.scan_paged(cursor, count)
     }
 
-    /// [`scan`](Self::scan) that pages small tables too (the keyspace's
-    /// SCAN does, as upstream).
+    /// [`scan`](Self::scan); the name the keyspace's SCAN uses.
     pub fn scan_paged(&self, cursor: u64, count: usize) -> (Vec<&T>, u64) {
         if self.linear() {
             return (self.iter().collect(), 0);

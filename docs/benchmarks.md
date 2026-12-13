@@ -50,9 +50,9 @@ since 2026-12-12 (`f581380`, not released yet: 5.8M ops/s against 3.6M for
 Dragonfly; see "Transactions in parallel" below). Loading a large RDB,
 also behind then, takes a sixth of the time since `0c900f4` (1.45 s
 against 6.6-9.1 s; "Loading an RDB in parallel"). It is behind on
-one hot key pipelined, in memory per string key (~20% more than Redis), and in its
-rarest slow requests while the keyspace grows (worst single request 3-13
-ms in most runs, against under 3 ms; p99 is the same).
+one hot key pipelined and in memory per string key (~20% more than Redis).
+The slow single requests it seemed to have while the keyspace grows were
+the client's, not the server's (see "Latency while the keyspace grows").
 
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
@@ -185,11 +185,23 @@ machine otherwise idle (load 0.8). NameoKV `58ea6fb`. Made with
 | NameoKV | 0.015 | 0.023 | 9.91, 13.39, 3.82, 2.82 |
 
 The median and the 99th percentile are the same for all three. The single
-slowest request is not: NameoKV's was 3-13 ms in three runs of four,
-against under 3 ms for the others. NameoKV resizes its tables a few slots
-per write, so this is not a whole-table copy; the cause (allocator,
-a stripe's array growing, the OS) is not known yet. Earlier
-measurements on a laptop (below) were too noisy to show it.
+slowest request looked worse for NameoKV, but a closer look (2026-12-13)
+puts that on the client: rerun the same way, the same build's maximum was
+5.1, 1.8 and 1.8 ms (`0c900f4`: 1.6, 1.4, 2.4; Redis 2.2, 1.8, 2.7), and
+`bench/compare/grow-probe.py`, a client that times every request and
+counts the slow ones, found no stall in the server:
+
+| 4M SETs, one client | over 0.5 ms | over 1 ms | max ms |
+|---|---:|---:|---:|
+| Redis 8.12 | 333 | 311 | 2.21 |
+| NameoKV `58ea6fb` (0.1.0) | 16 | 4 | 1.44 |
+| NameoKV `0c900f4` | 18 | 5 | 1.21 |
+
+Redis's slow requests come every ~100 ms at ~1.05 ms each, while its
+table rehashes in the background; NameoKV's are scattered, with no
+pattern in time or key count. Raw output:
+`bench/compare/results/dev-perf/grow-probe-0c900f4.txt`. NameoKV resizes
+its tables a few slots per write, so no write waits for a whole table.
 
 ### Loading an RDB in parallel (2026-12-12)
 
@@ -479,8 +491,9 @@ write), so no single write pays for a whole resize:
 The maxima change from run to run: on a busy laptop they're mostly
 scheduler noise. On a quieter run earlier in development, NameoKV's maximum
 was 0.25 ms against the reference server's 1.1 ms, but that didn't
-reproduce; on the idle benchmark machine (2026-12-11, see "Latency while
-the keyspace grows" above) NameoKV's maximum was the higher one.
+reproduce. On the benchmark machine a client timing every request
+(2026-12-13, see "Latency while the keyspace grows" above) found 18 requests
+over 0.5 ms in 4M for NameoKV against 333 for Redis.
 
 ### Memory per key
 
