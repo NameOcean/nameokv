@@ -91,14 +91,14 @@ def _artifact_run(run_id: str | None) -> tuple[str, str]:
                      "run `gh workflow run release.yml`, wait for it, or pass --run-id")
 
 
-def _download_binary(run_id: str, d: str) -> str:
-    """The nameokv-server of the release run's Linux x86_64 artifact, unpacked into d."""
-    subprocess.run(["gh", "run", "download", run_id, "-n", ARTIFACT, "-D", d], check=True)
+def _download_binary(run_id: str, d: str, artifact: str = ARTIFACT) -> str:
+    """The nameokv-server of the release run's Linux artifact (x86_64 by default), unpacked into d."""
+    subprocess.run(["gh", "run", "download", run_id, "-n", artifact, "-D", d], check=True)
     bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
     if not bins:  # the artifact may hold a tarball instead of the bare binary
         tars = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith(".tar.gz")]
         if not tars:
-            raise SystemExit(f"no nameokv-server in artifact {ARTIFACT} of run {run_id}")
+            raise SystemExit(f"no nameokv-server in artifact {artifact} of run {run_id}")
         subprocess.run(["tar", "-xzf", tars[0], "-C", d], check=True)
         bins = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f == "nameokv-server"]
     return bins[0]
@@ -106,20 +106,23 @@ def _download_binary(run_id: str, d: str) -> str:
 
 @task(help={"run-id": "release workflow run to take the binary from (default: newest for HEAD)"})
 def dist(ctx, run_id=None):
-    """dist/nameokv-server-x86_64-unknown-linux-musl (and dist/COMMIT): the binary the projects'
-    redis_local.py installs. Built by CI (release.yml), never on this machine."""
+    """dist/nameokv-server-{x86_64,aarch64}-unknown-linux-musl (and dist/COMMIT): the binaries
+    the projects' redis_local.py installs (it picks the host's `uname -m`; neo is aarch64).
+    Built by CI (release.yml), never on this machine."""
     run_id, commit = _artifact_run(run_id)
     here = os.path.dirname(os.path.abspath(__file__))
     out = os.path.join(here, "dist")
     os.makedirs(out, exist_ok=True)
-    with tempfile.TemporaryDirectory() as d:
-        b = _download_binary(run_id, d)
-        dest = os.path.join(out, "nameokv-server-x86_64-unknown-linux-musl")
-        os.replace(b, dest)
-        os.chmod(dest, 0o755)
+    for arch in ("x86_64", "aarch64"):
+        target = f"{arch}-unknown-linux-musl"
+        with tempfile.TemporaryDirectory() as d:
+            b = _download_binary(run_id, d, f"release-{target}")
+            dest = os.path.join(out, f"nameokv-server-{target}")
+            os.replace(b, dest)
+            os.chmod(dest, 0o755)
+        print(f"{dest}: release run {run_id}, server code of {commit[:12]}")
     with open(os.path.join(out, "COMMIT"), "w") as f:
         f.write(f"{commit}\nrelease run {run_id}\n")
-    print(f"{dest}: release run {run_id}, server code of {commit[:12]}")
 
 
 TAP = "NameOcean/homebrew-tap"
