@@ -251,6 +251,32 @@ does (the files are the same size here: the values don't compress).
 `BGSAVE` and AOF rewrites use the same writer. The hizir numbers come with
 the next `startup` run, which now times `SAVE` after each load.
 
+### BGSAVE without stopping clients (2026-12-15)
+
+`BGSAVE` (and every automatic snapshot, and AOF rewrites) used to copy
+the whole keyspace under the exclusive lock before writing the copy in
+the background: every client waited for the copy. Since `656eb1a` a
+snapshot takes a reference to each stripe and marks it; the first write
+to a marked stripe copies that stripe (a 1024th of a database) before
+changing it, and the snapshot lets go of each stripe once it's written,
+so later writes to it copy nothing. The snapshot is still a single point
+in time, like a forked Redis child's.
+
+Laptop, the 25.3M keys from above, one client running SETs on random keys
+(`bench/compare/grow-probe.py`) while `BGSAVE` runs, slowest request (the
+machine busy, load 5-11):
+
+| | slowest request | requests over 5 ms |
+|---|---:|---:|
+| NameoKV `ed824ee` (copy up front) | 3,947 ms | 6 |
+| NameoKV `656eb1a`, 3 runs | 248, 19, 24 ms | 92, 41, 19 |
+
+The requests over 5 ms are writes that copied a stripe (~5 ms each at
+25k keys a stripe): up to one per stripe, and none for stripes already
+written. In the worst case (every stripe written to before it's saved)
+the copies add up to a second copy of the data, as Redis's copy-on-write
+pages do after a fork.
+
 ### Transactions in parallel (2026-12-12)
 
 `EXEC` used to take the whole keyspace. Since `f581380` a transaction whose

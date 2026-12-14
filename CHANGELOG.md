@@ -27,6 +27,12 @@ All notable changes to NameoKV. The format follows
   3.0 GB with 25.3M keys: 18 s in 0.1.0, about 1 s now (Redis 8.6: 19.5
   s). `BGSAVE` and AOF rewrites use the same writer; loading checksums on
   4 threads.
+- **`BGSAVE` no longer stops clients.** It copied the whole keyspace
+  under the lock first (3.9 s for 25M keys on a laptop); now the snapshot
+  shares the data and a stripe is copied only when it is changed before
+  being written out (~5 ms for one stripe at that size). Automatic
+  snapshots (`save` rules) and AOF rewrites work the same way. An unused
+  database takes less memory than before.
 
 ### Fixed
 

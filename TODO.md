@@ -745,9 +745,12 @@ Ordered by expected gain for the effort:
    done 2026-12-15 (`98ffad7`): stripes encoded and checksummed on up
    to 8 threads, CRCs combined; laptop 3.0 GB 18 s -> ~1.1 s (Redis 8.6
    19.5 s). To do: hizir numbers (startup workload now times SAVE) once
-   the 24 h soak of `05ad180` ends (2026-12-15 ~21:45 UTC). Not done:
-   BGSAVE still clones the whole keyspace under the lock first (a pause
-   and 2x memory; Redis forks). Was: **Startup** (2.4 GB RDB, 20M keys: NameoKV 9.4 s, Dragonfly 6.4,
+   the 24 h soak of `05ad180` ends (2026-12-15 ~21:45 UTC). BGSAVE's
+   whole-keyspace clone under the lock: done 2026-12-15 (`656eb1a`),
+   copy-on-write stripes (Arc per part, flag per stripe); laptop worst
+   request during BGSAVE 3947 ms -> 19-248 ms. To check on hizir with the
+   SAVE numbers: GET/SET quick run against `ed824ee` (the Arc adds a
+   pointer hop per command) and the BGSAVE stall. Was: **Startup** (2.4 GB RDB, 20M keys: NameoKV 9.4 s, Dragonfly 6.4,
    Redis 7.3, Valkey 8.7). Decode in one thread and insert per stripe in
    parallel (the stripes make that natural), presize the tables from the
    RDB's `RESIZEDB` sizes, avoid per-key `Vec` growth.

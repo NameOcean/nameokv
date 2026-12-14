@@ -144,7 +144,7 @@ NameoKV reads and writes the standard **RDB format**, so you can move data in bo
 
 Verified against Redis 8.6: a dump with every type and encoding round-trips both ways with identical contents.
 
-- `SAVE` writes synchronously; `BGSAVE` copies the keyspace (a short pause) and writes it on a background thread.
+- `SAVE` writes synchronously, encoding on several threads; `BGSAVE` takes a copy-on-write snapshot (no copy up front: a part of the keyspace is copied only if it changes before it has been written) and writes it on background threads.
 - Snapshots are written to a temp file, fsynced and renamed, so a crash never leaves a half-written `dump.rdb`.
 - The `--save` rules trigger `BGSAVE` automatically. On Ctrl-C or SIGTERM, a final snapshot is written if rules are configured.
 - A snapshot that can't be read stops startup instead of being silently overwritten.
