@@ -839,6 +839,49 @@ A "Comparison" section in `docs/benchmarks.md` with machine, versions,
 configs and every command line, so anyone can rerun it. Report losses as
 plainly as wins.
 
+## Next releases (decided 2026-12-15)
+
+How it was decided: every Redis/Valkey we run was surveyed (`INFO commandstats`,
+config, clients; 2026-12-15). Everything our own projects call is already
+supported, so the fleet moved to NameoKV without new features (RELEASE_TODO.md
+item 4). Outside users have asked for nothing yet (no issues, the Show HN
+thread is quiet), so the order below is "what blocks the next team trying
+NameoKV on an existing setup", plus the two non-project servers of ours
+that still can't move.
+
+**v0.1.1 (patch, from `main` as it is):** the Lua number precision and
+`*SCAN` COUNT fixes (BullMQ's own suite passes only with them), EXEC on the
+shared path, parallel RDB load. Gate: the 24-hour soak of release run
+49397797325 (`05ad180`) on hizir, started 2026-12-14 21:44 UTC (log
+`/opt/kvbench/logs/soak-2026-12-14-214420.log`). Then tag, `fab dist`, and
+`fab setup-redis` in every project (rspamd and emailengine move on this
+build, not on 0.1.0).
+
+**v0.2.0, in this order:**
+1. **Unix socket listener** (`unixsocket`, `unixsocketperm`): today the
+   directive stops startup, so the stock Rocky/Fedora `valkey.conf` (it sets
+   `unixsocket /run/valkey/valkey.sock`) doesn't start; Nextcloud/ownCloud
+   default to the socket (ours on hizir does). Small.
+2. **Load newer RDB files**: Redis 7.4-8.x (RDB 12-17; Redis 8.12 writes 17)
+   and Valkey 9 (`VALKEY080` magic, RDB 80). Without it there is no
+   migration from a current Redis or Valkey; our glitchtip and immich run
+   Valkey 9. Reading only (we keep writing 11, which every one of them
+   reads). Small to medium: new type codes (hash field TTLs, 22-25, see 4).
+3. **Keyspace notifications** (`notify-keyspace-events`, `__keyspace@`/
+   `__keyevent@` from every write path, expiry and eviction): the top item
+   in "After MVP"; Sidekiq-cron, session stores and several frameworks need
+   `Ex`. Medium.
+4. **Hash field TTLs** (`HEXPIRE` family, `HSETEX`/`HGETEX` with expiry):
+   Redis 7.4+ clients use them, and RDB 12+ files carry them (item 2 can
+   load such hashes only once this exists; until then refuse with a clear
+   error). Medium to large.
+5. **Memory per string key** (Task C item 7: 128 vs Redis 106 bytes).
+   Medium.
+
+**Later (v0.3+):** TLS, ACL users, replication (zero-downtime migration),
+client-side caching, cluster. apt/dnf packages wait for the operator's
+decisions in the KB (`designs/nameokv-packages.md`).
+
 ## After MVP
 
 Roughly in order of how many users each one unblocks. Every item follows the

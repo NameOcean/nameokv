@@ -130,9 +130,23 @@ Steps: KB `runbooks/nameokv-launch.md`.
   persistence, `connection-threads 2`) Config for the first host: `appendonly yes`, `appendfsync
   everysec`, `requirepass`, `maxmemory` and a policy if it is a cache,
   `bind` and protected mode for the host's network.
-- [ ] Migrate with `docs/migration.md` (copy the RDB, or `MIGRATE` live)
+- [x] Migrate with `docs/migration.md` (copy the RDB, or `MIGRATE` live)
   and keep a way back: NameoKV's RDB and AOF load in Redis, so rolling back
   is copying the files back.
+  **2026-12-15, every project of ours** (release build of `58ea6fb`, the
+  soaked 0.1.0 code), through `redis_local.py` (now with `persist`, `bind`,
+  `protected_mode`, `active`, and a way back that moves the data into
+  Valkey / Redis 7+): unblockmaster and smallvoyage pairs (cache), tto pair
+  (page cache, 1.5 GB moved with its RDB so it stayed warm), yayina,
+  lumberjack (cache), fenerbahce and river (RQ, probe jobs ran), and
+  nameocean on neo (cache, Django sessions and RQ moved: neo is
+  **aarch64**, so `fab dist` now fetches both architectures; neo2 has
+  NameoKV installed and off as the standby, failover.py/neo2.py start it on
+  a takeover). Left: rspamd's own Valkey on neo2 (port 6380, Lua-heavy) and
+  emailengine (BullMQ): both on the v0.1.1 build after its soak (TODO.md
+  "Next releases"). Third-party containers (glitchtip, immich: Valkey 9;
+  owncloud on hizir: unix socket) wait for v0.2.0 items 1-2. KB:
+  `runbooks/nameokv-in-projects.md`.
 - [ ] Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
   errors. Write what we learn to the KB.
 
