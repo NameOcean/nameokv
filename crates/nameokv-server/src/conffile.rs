@@ -86,9 +86,14 @@ const IGNORED: &[&str] = &[
     "cluster-slot-migration-handoff-max-lag-bytes",
     "cluster-slot-migration-write-pause-timeout",
     "cluster-slot-stats-enabled",
+    "commandlog-large-reply-max-len",
+    "commandlog-large-request-max-len",
+    "commandlog-reply-larger-than",
+    "commandlog-request-larger-than",
     "crash-log-enabled",
     "crash-memcheck-enabled",
     "disable-thp",
+    "dual-channel-replication-enabled",
     "dynamic-hz",
     "enable-debug-command",
     "enable-module-command",
@@ -133,6 +138,7 @@ const IGNORED: &[&str] = &[
     "proto-max-bulk-len",
     "rdb-del-sync-files",
     "rdb-save-incremental-fsync",
+    "rdb-version-check",
     "rdbchecksum",
     "rdbcompression",
     "repl-backlog-size",
@@ -601,8 +607,13 @@ impl Loader {
                 cfg.busy_reply_threshold = int(one()?, 0, i64::MAX)? as u64
             }
             "hz" => cfg.hz = (int(one()?, 0, i32::MAX as i64)? as u64).clamp(1, 500),
-            "slowlog-log-slower-than" => cfg.slowlog_log_slower_than = int(one()?, -1, i64::MAX)?,
-            "slowlog-max-len" => cfg.slowlog_max_len = int(one()?, 0, i64::MAX)? as usize,
+            // The commandlog names are Valkey 8.1's for the same settings.
+            "slowlog-log-slower-than" | "commandlog-execution-slower-than" => {
+                cfg.slowlog_log_slower_than = int(one()?, -1, i64::MAX)?
+            }
+            "slowlog-max-len" | "commandlog-slow-execution-max-len" => {
+                cfg.slowlog_max_len = int(one()?, 0, i64::MAX)? as usize
+            }
             n if crate::limits::canonical(n).is_some() => {
                 let v = int(one()?, 0, i64::MAX)? as usize;
                 *cfg.encodings.field_mut(n).expect("a limit") = v;
@@ -889,6 +900,22 @@ mod tests {
             let e = load_text(bad, &[]).err().unwrap();
             assert!(e.ends_with("octal number between 0 and 777"), "{e}");
         }
+    }
+
+    #[test]
+    fn valkey_commandlog_names() {
+        let l = load_text(
+            "commandlog-execution-slower-than 500\ncommandlog-slow-execution-max-len 7\n\
+             commandlog-request-larger-than 1048576\nrdb-version-check strict\n\
+             dual-channel-replication-enabled no\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            (l.config.slowlog_log_slower_than, l.config.slowlog_max_len),
+            (500, 7)
+        );
+        assert_eq!(l.ignored.len(), 3);
     }
 
     #[test]

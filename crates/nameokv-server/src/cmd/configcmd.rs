@@ -179,6 +179,8 @@ fn rewrite(db: &Db) -> Frame {
                 name,
                 aliases: match name {
                     "busy-reply-threshold" => &["lua-time-limit"],
+                    "slowlog-log-slower-than" => &["commandlog-execution-slower-than"],
+                    "slowlog-max-len" => &["commandlog-slow-execution-max-len"],
                     n => match limits::NAMES.iter().find(|(c, _)| *c == n) {
                         Some((_, Some(old))) => std::slice::from_ref(old),
                         _ => &[],
