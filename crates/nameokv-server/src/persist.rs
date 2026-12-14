@@ -217,6 +217,12 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
                     .lines
                     .push(format!("  skipped {} already-expired keys", stats.expired));
             }
+            if stats.expired_fields > 0 {
+                report.lines.push(format!(
+                    "  skipped {} hash fields or set members whose own TTL had passed",
+                    stats.expired_fields
+                ));
+            }
             *db.lock() = ks;
         }
     }

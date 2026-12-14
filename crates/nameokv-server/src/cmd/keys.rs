@@ -325,6 +325,9 @@ pub(super) fn restore(s: &mut dyn Keys, a: &Args) -> Frame {
             return Frame::error("ERR DUMP payload version or checksum are wrong");
         }
         Err(crate::rdb::RestoreError::BadData) => return Frame::error("ERR Bad data format"),
+        Err(crate::rdb::RestoreError::Unsupported(what)) => {
+            return Frame::error(format!("ERR unsupported in this version: {what}"));
+        }
     };
     let now_ms = crate::clock::unix_now().as_millis() as i64;
     let at_ms = match (ttl, absttl) {

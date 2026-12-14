@@ -109,7 +109,22 @@ pub fn encode_listpack<'a>(items: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
 }
 
 /// Decodes a listpack: `<total u32><count u16><entries...><0xFF>`.
+#[cfg(test)]
 pub fn listpack(buf: &[u8]) -> Option<Vec<Item>> {
+    listpack_with(buf, false)
+}
+
+/// Lengths whose back-length Redis 8.8 - 8.10 (RDB 14 and 15) wrote one
+/// byte shorter than every other version, as `7f ff..`
+/// (`lpUpgradeCompactBacklen` in the reference server).
+fn is_backlen_boundary(len: usize) -> bool {
+    matches!(len, 16383 | 2097151 | 268435455)
+}
+
+/// [`listpack`], also accepting the short back-lengths of RDB 14 and 15
+/// when `compact_backlen` is set.
+pub fn listpack_with(buf: &[u8], compact_backlen: bool) -> Option<Vec<Item>> {
+    const COMPACT: [u8; 4] = [0x7f, 0xff, 0xff, 0xff];
     if buf.len() < 7 {
         return None;
     }
@@ -163,7 +178,16 @@ pub fn listpack(buf: &[u8]) -> Option<Vec<Item>> {
             }
         };
         let entry_len = header + data;
-        pos += entry_len + backlen_size(entry_len);
+        let mut backlen = backlen_size(entry_len);
+        if compact_backlen
+            && is_backlen_boundary(entry_len)
+            && buf
+                .get(pos + entry_len..pos + entry_len + backlen - 1)
+                .is_some_and(|b| b == &COMPACT[..backlen - 1])
+        {
+            backlen -= 1;
+        }
+        pos += entry_len + backlen;
         items.push(item);
     }
 }
@@ -271,6 +295,27 @@ mod tests {
                 Item::Int(70000),
             ]
         );
+    }
+
+    #[test]
+    fn decodes_compact_backlen_of_rdb_14_and_15() {
+        // A 16378-byte string: a 5-byte header, so the entry is 16383 bytes,
+        // whose back-length is `00 ff ff`, or `7f ff` from Redis 8.8 - 8.10.
+        let big = vec![b'x'; 16378];
+        let lp = encode_listpack([&big[..], b"next"].into_iter());
+        let at = 6 + 16383;
+        assert_eq!(lp[at..at + 3], [0x00, 0xff, 0xff]);
+        let mut compact = lp[..at].to_vec();
+        compact.extend([0x7f, 0xff]);
+        compact.extend(&lp[at + 3..]);
+        let total = compact.len() as u32;
+        compact[..4].copy_from_slice(&total.to_le_bytes());
+
+        let want = vec![Item::Bytes(big), Item::Bytes(b"next".to_vec())];
+        assert_eq!(listpack_with(&compact, true).unwrap(), want);
+        assert_ne!(listpack(&compact), Some(want.clone()));
+        // The usual width still reads with the compat flag on.
+        assert_eq!(listpack_with(&lp, true).unwrap(), want);
     }
 
     #[test]

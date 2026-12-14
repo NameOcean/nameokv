@@ -46,7 +46,7 @@ pub fn load(
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         // A base is an RDB file, or AOF commands optionally preceded by an
         // RDB image (the "RDB preamble").
-        let rest = if bytes.starts_with(b"REDIS") {
+        let rest = if bytes.starts_with(b"REDIS") || bytes.starts_with(b"VALKEY") {
             let (mut ks, _, used) =
                 rdb::read_prefix(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             ks.set_databases(databases).map_err(|i| {

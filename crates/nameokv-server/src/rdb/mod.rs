@@ -3,7 +3,13 @@
 //! NameoKV writes RDB version 11 using the plain (non-compact) value types,
 //! which every server from Redis 7.2 / Valkey 7.2 onward can load. It reads
 //! those plus the compact encodings (listpack, ziplist, intset, quicklist)
-//! and LZF-compressed strings, so dumps from other servers load directly.
+//! and LZF-compressed strings, so dumps from other servers load directly:
+//! `REDIS0001` to `REDIS0017` (Redis 8.12) and `VALKEY080`/`VALKEY081`
+//! (Valkey 9.0, 9.2).
+//!
+//! From version 12 on the two servers number their new value types and
+//! opcodes independently (Valkey's type 22 is not Redis's), so what a code
+//! means depends on the magic: see [`Family`].
 
 mod crc64;
 mod decode;
@@ -24,10 +30,43 @@ pub use packed::encode_listpack;
 
 /// Version written into new files (`REDIS0011`).
 pub const WRITE_VERSION: u32 = 11;
-/// Newest version we know how to read.
-pub const MAX_READ_VERSION: u32 = 13;
+/// Newest `REDIS` version we read (Redis 8.12 writes 17).
+pub const MAX_READ_VERSION: u32 = 17;
+/// `VALKEY` versions we read: 80 (Valkey 9.0, 9.1) and 81 (9.2).
+pub const VALKEY_READ_VERSIONS: std::ops::RangeInclusive<u32> = 80..=81;
+
+/// Whose numbering the type codes and opcodes past 21 / below 244 follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    /// `REDIS` magic, or a `DUMP` payload of version 79 or less.
+    Redis,
+    /// `VALKEY` magic, or a `DUMP` payload of version 80 or more (Valkey
+    /// writes these from 9.0 on and keeps 12-79 for Redis files).
+    Valkey,
+}
+
+impl Family {
+    fn of_version(version: u32) -> Family {
+        if version >= 80 {
+            Family::Valkey
+        } else {
+            Family::Redis
+        }
+    }
+}
 
 // Opcodes.
+/// Redis 8.12: the next key is exempt from eviction. No payload.
+const OP_KEY_NOEVICT: u8 = 241;
+/// Redis 8.10: a hash template (the field names shared by `TMPL_*_REF`
+/// hashes): ID, count, the names.
+const OP_HASH_TEMPLATE: u8 = 242;
+/// Redis 8.6: module metadata attached to the next key.
+const OP_KEY_META: u8 = 243;
+/// Valkey 9.2: an inline replication command (forkless sync only).
+const OP_VALKEY_UPDATE: u8 = 242;
+/// Valkey 9.0: a cluster slot import in progress: job name, slot ranges.
+const OP_VALKEY_SLOT_IMPORT: u8 = 243;
 const OP_SLOT_INFO: u8 = 244;
 const OP_FUNCTION2: u8 = 245;
 const OP_FUNCTION_PRE_GA: u8 = 246;
@@ -48,6 +87,8 @@ const TYPE_SET: u8 = 2;
 const TYPE_ZSET: u8 = 3;
 const TYPE_HASH: u8 = 4;
 const TYPE_ZSET_2: u8 = 5;
+const TYPE_MODULE_PRE_GA: u8 = 6;
+const TYPE_MODULE_2: u8 = 7;
 const TYPE_HASH_ZIPLIST: u8 = 13;
 const TYPE_LIST_ZIPLIST: u8 = 10;
 const TYPE_SET_INTSET: u8 = 11;
@@ -65,6 +106,39 @@ const TYPE_STREAM_LISTPACKS_2: u8 = 19;
 const TYPE_STREAM_LISTPACKS_3: u8 = 21;
 /// Redis 8.6: type 21 followed by the idempotent-producer (IDMP) state.
 const TYPE_STREAM_LISTPACKS_4: u8 = 26;
+/// Redis 8.8: type 26 with each group's NACKed entries (`XNACK`).
+const TYPE_STREAM_LISTPACKS_5: u8 = 27;
+
+// Redis value types from RDB 12 on (Valkey uses these numbers otherwise).
+/// Redis 7.4 hashes with field TTLs (`HEXPIRE`): a table, then a listpack;
+/// the release candidates' form, then the final one (with the minimum TTL
+/// first and TTLs relative to it in the table form).
+const TYPE_HASH_METADATA_PRE_GA: u8 = 22;
+const TYPE_HASH_LISTPACK_EX_PRE_GA: u8 = 23;
+const TYPE_HASH_METADATA: u8 = 24;
+const TYPE_HASH_LISTPACK_EX: u8 = 25;
+/// Redis 8.8 arrays (`AR*` commands), a type NameoKV doesn't have.
+const TYPE_ARRAY: u8 = 28;
+/// Redis 8.10 template hashes: the field names are kept once per template.
+/// `DUMP` payloads carry the names (29, 31); RDB files refer to an
+/// `OP_HASH_TEMPLATE` record by ID (30, 32).
+const TYPE_HASH_TMPL_LP: u8 = 29;
+const TYPE_HASH_TMPL_LP_REF: u8 = 30;
+const TYPE_HASH_TMPL_ARRAY: u8 = 31;
+const TYPE_HASH_TMPL_ARRAY_REF: u8 = 32;
+/// Redis 8.12 roaring bitmaps, a type NameoKV doesn't have.
+const TYPE_BITMAP: u8 = 33;
+/// Redis 8.12 sets with member TTLs: a listpack, then a table.
+const TYPE_SET_LISTPACK_EX: u8 = 34;
+const TYPE_SET_METADATA: u8 = 35;
+/// Redis 8.12 rate limiter state (only in builds with `ENABLE_GCRA`).
+const TYPE_GCRA: u8 = 36;
+
+// Valkey value types from RDB 80 on.
+/// Valkey 9.0 hashes with field TTLs: field, value, expiry (-1 for none).
+const VALKEY_TYPE_HASH_2: u8 = 22;
+/// Valkey 9.2 path hashes, a type NameoKV doesn't have.
+const VALKEY_TYPE_PATH_HASH: u8 = 23;
 
 #[derive(Debug)]
 pub enum RdbError {
@@ -86,12 +160,13 @@ impl fmt::Display for RdbError {
         match self {
             RdbError::Io(e) => write!(f, "{e}"),
             RdbError::BadMagic => f.write_str("not an RDB file"),
-            RdbError::UnsupportedVersion(v) => {
-                write!(
-                    f,
-                    "RDB version {v} is newer than supported ({MAX_READ_VERSION})"
-                )
-            }
+            RdbError::UnsupportedVersion(v) => write!(
+                f,
+                "RDB version {v} is not supported (this version reads REDIS0001 to \
+                 REDIS{MAX_READ_VERSION:04} and VALKEY{:03} to VALKEY{:03})",
+                VALKEY_READ_VERSIONS.start(),
+                VALKEY_READ_VERSIONS.end()
+            ),
             RdbError::Truncated => f.write_str("unexpected end of file"),
             RdbError::Corrupt(what) => write!(f, "corrupt RDB: {what}"),
             RdbError::BadChecksum { expected, actual } => write!(
@@ -145,5 +220,7 @@ pub fn load_from_path(path: &Path) -> Result<(Keyspace, LoadStats), RdbError> {
     read(&bytes)
 }
 
+#[cfg(test)]
+mod newer_tests;
 #[cfg(test)]
 mod tests;

@@ -258,11 +258,13 @@ fn reads_compact_encodings_and_old_opcodes() {
 #[test]
 fn reports_unsupported_types() {
     let mut f = b"REDIS0011".to_vec();
-    f.extend([24, 1, b'k']); // a hash with field TTLs
+    f.extend([7, 1, b'k', 0]); // a module value
     match read(&f) {
-        Err(RdbError::Unsupported(msg)) => assert!(msg.contains("field expiration"), "{msg}"),
+        Err(RdbError::Unsupported(msg)) => {
+            assert!(msg.contains("module") && msg.contains("\"k\""), "{msg}")
+        }
         Err(other) => panic!("{other}"),
-        Ok(_) => panic!("hash with field TTLs loaded"),
+        Ok(_) => panic!("module value loaded"),
     }
 }
 
