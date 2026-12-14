@@ -400,3 +400,42 @@ fn write_returns_the_writers_error() {
     write(&ks, &mut bytes).unwrap();
     assert_eq!(read(&bytes).unwrap().1.keys, 20_000);
 }
+
+/// A snapshot (BGSAVE's) shares the stripes and keeps what they held:
+/// writes after it, new keys and deletes included, go to copies.
+#[test]
+fn snapshot_is_copy_on_write() {
+    let str_of = |e: Option<&mut Entry>| match e.map(|e| &e.value) {
+        Some(Value::Str(v)) => Some(String::from_utf8(v.to_vec()).unwrap()),
+        _ => None,
+    };
+    let mut ks = Keyspace::default();
+    for i in 0..5000 {
+        ks.db(0).set(
+            format!("key:{i}").into_bytes(),
+            Entry::new(Value::Str(b("old"))),
+        );
+    }
+    let snapshot = ks.clone();
+    for i in (0..5000).step_by(2) {
+        ks.db(0).set(
+            format!("key:{i}").into_bytes(),
+            Entry::new(Value::Str(b("new"))),
+        );
+    }
+    ks.db(0).remove(b"key:1");
+    ks.db(0).set(b("added"), Entry::new(Value::Str(b("x"))));
+
+    let mut bytes = Vec::new();
+    super::encode::write_snapshot(snapshot, &mut bytes).unwrap();
+    let (mut saved, _) = read(&bytes).unwrap();
+    assert_eq!(saved.db(0).len(), 5000);
+    assert_eq!(str_of(saved.db(0).get(b"key:0")), Some("old".into()));
+    assert_eq!(str_of(saved.db(0).get(b"key:1")), Some("old".into()));
+    assert!(saved.db(0).get(b"added").is_none());
+
+    assert_eq!(ks.db(0).len(), 5000);
+    assert_eq!(str_of(ks.db(0).get(b"key:0")), Some("new".into()));
+    assert_eq!(str_of(ks.db(0).get(b"key:3")), Some("old".into()));
+    assert!(ks.db(0).get(b"key:1").is_none());
+}

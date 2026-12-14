@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use super::*;
@@ -94,10 +94,11 @@ fn canonical_int(s: &[u8]) -> Option<i64> {
 /// Threads encoding a file at most.
 const MAX_THREADS: usize = 8;
 
-/// A piece of an RDB file: fixed bytes, or the keys of one stripe.
-enum Piece<'a> {
+/// A piece of an RDB file: fixed bytes, or the keys of one stripe (taken
+/// by the thread that encodes it, and dropped right after).
+enum Piece {
     Bytes(Vec<u8>),
-    Part(&'a Part),
+    Part(Mutex<Option<Arc<Part>>>),
 }
 
 /// A piece encoded, with its CRC and what its length does to the CRC
@@ -110,7 +111,7 @@ struct Encoded {
 
 /// The file cut into pieces: header and AUX fields, then per database
 /// its SELECTDB/RESIZEDB and one piece per stripe, then EOF.
-fn pieces(ks: &Keyspace, now: Instant) -> io::Result<Vec<Piece<'_>>> {
+fn pieces(ks: Keyspace, now: Instant) -> io::Result<Vec<Piece>> {
     let mut w = Enc { out: Vec::new() };
     w.bytes(format!("REDIS{WRITE_VERSION:04}").as_bytes())?;
     let aux: [(&str, String); 5] = [
@@ -126,9 +127,9 @@ fn pieces(ks: &Keyspace, now: Instant) -> io::Result<Vec<Piece<'_>>> {
         w.string(value.as_bytes())?;
     }
     let mut pieces = Vec::new();
-    for (index, store) in ks.iter() {
-        let (keys, expiring) = store
-            .parts()
+    for (index, parts) in ks.into_parts().into_iter().enumerate() {
+        let (keys, expiring) = parts
+            .iter()
             .map(|p| p.live_counts(now))
             .fold((0, 0), |(a, b), (k, e)| (a + k, b + e));
         if keys == 0 {
@@ -140,17 +141,31 @@ fn pieces(ks: &Keyspace, now: Instant) -> io::Result<Vec<Piece<'_>>> {
         w.len(keys as u64)?;
         w.len(expiring as u64)?;
         pieces.push(Piece::Bytes(std::mem::take(&mut w.out)));
-        pieces.extend(store.parts().filter(|p| !p.is_empty()).map(Piece::Part));
+        pieces.extend(
+            parts
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| Piece::Part(Mutex::new(Some(p)))),
+        );
     }
     w.byte(OP_EOF)?;
     pieces.push(Piece::Bytes(w.out));
     Ok(pieces)
 }
 
-/// Serializes every non-empty database of `ks` as an RDB file. The
+/// Serializes every non-empty database of `ks` as an RDB file. Works on
+/// a copy-on-write snapshot (see [`write_snapshot`]), which costs a
+/// reference per stripe.
+pub fn write<W: Write>(ks: &Keyspace, out: W) -> io::Result<()> {
+    write_snapshot(ks.clone(), out)
+}
+
+/// [`write`] from a snapshot it owns (BGSAVE's, an AOF rewrite's). The
 /// stripes are encoded and checksummed on up to [`MAX_THREADS`] threads,
-/// the pieces' CRCs combined, and this thread writes them in order.
-pub fn write<W: Write>(ks: &Keyspace, mut out: W) -> io::Result<()> {
+/// the pieces' CRCs combined, and this thread writes them in order. Each
+/// stripe is let go of once encoded, so the live keyspace stops copying
+/// it on its next write.
+pub fn write_snapshot<W: Write>(ks: Keyspace, mut out: W) -> io::Result<()> {
     let now = Instant::now();
     let pieces = pieces(ks, now)?;
     let threads = std::thread::available_parallelism()
@@ -227,6 +242,11 @@ fn encode_piece(piece: &Piece, now: Instant) -> io::Result<Encoded> {
     let bytes = match piece {
         Piece::Bytes(b) => b.clone(),
         Piece::Part(part) => {
+            let part = part
+                .lock()
+                .expect("rdb piece")
+                .take()
+                .expect("encoded once");
             let mut w = Enc { out: Vec::new() };
             let live = part
                 .entries()

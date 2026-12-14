@@ -179,6 +179,7 @@ impl Entry {
 // lock (see `Stripe`), which every command takes anyway.
 #[derive(Default, Clone)]
 #[repr(C)]
+#[cfg_attr(target_os = "linux", repr(align(64)))]
 pub struct Part {
     /// Reads of read-only commands that found their key, or didn't.
     pub hits: u64,
@@ -629,17 +630,53 @@ pub fn stripe_of(key: &[u8]) -> usize {
 /// holders and to owned copies (snapshots), which is what makes the
 /// `&self` methods below sound.
 ///
-/// Aligned to a cache line so neighbouring stripes, which other cores lock,
-/// never share one with it; the lock comes first and the part's counters
-/// right after it, so a read dirties only the line its lock took. Linux
-/// only: there the futex mutex keeps a stripe at two lines; macOS's
-/// 16-byte mutex would round it up to three.
-#[derive(Default)]
+/// Aligned to a cache line (Linux only: macOS's 16-byte mutex would make
+/// it two) so neighbouring stripes, which other cores lock, never share
+/// one with it. The part lives behind an `Arc` so a snapshot can share
+/// it ([`Store::clone`]); `Part` is aligned the same way, which keeps its
+/// counters off its neighbours' lines and off the `Arc`'s counts.
 #[repr(C)]
 #[cfg_attr(target_os = "linux", repr(align(64)))]
 struct Stripe {
     lock: Mutex<()>,
-    part: std::cell::UnsafeCell<Part>,
+    /// Set when a snapshot shares `part` ([`Store::clone`]): whoever
+    /// changes the part next copies it first. While it is clear, `part`
+    /// is the only reference to its data.
+    shared: AtomicBool,
+    part: std::cell::UnsafeCell<Arc<Part>>,
+}
+
+impl Stripe {
+    /// The part to read. SAFETY: as for any access (see above).
+    #[inline]
+    unsafe fn part(&self) -> &Part {
+        unsafe { &*self.part.get() }
+    }
+
+    /// The part to change, copied first if a snapshot shares it.
+    ///
+    /// SAFETY: the caller has this stripe to itself: the keyspace held
+    /// exclusively, or this stripe's lock with the keyspace held shared,
+    /// and no other reference into the part from this stripe alive.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn part_mut(&self) -> &mut Part {
+        let arc = unsafe { &mut *self.part.get() };
+        if self.shared.load(Ordering::Relaxed) {
+            self.unshare(arc);
+        }
+        // SAFETY: with `shared` clear this Arc is the only one (snapshots
+        // set it when they take a reference, `unshare` clears it once the
+        // copy is ours), so nothing else reads or writes the data.
+        unsafe { &mut *Arc::as_ptr(arc).cast_mut() }
+    }
+
+    #[cold]
+    fn unshare(&self, arc: &mut Arc<Part>) {
+        // Copies the part unless the snapshot has let go of it already.
+        Arc::make_mut(arc);
+        self.shared.store(false, Ordering::Relaxed);
+    }
 }
 
 // SAFETY: see `Stripe`: the part is only reached under the keyspace lock
@@ -653,21 +690,42 @@ pub struct Store {
 }
 
 impl Default for Store {
+    /// Every stripe starts out sharing one empty part and gets its own on
+    /// its first write: the many databases nobody uses cost 32 bytes a
+    /// stripe.
     fn default() -> Self {
+        let empty = Arc::new(Part::default());
         Store {
-            stripes: (0..STRIPES).map(|_| Stripe::default()).collect(),
+            stripes: (0..STRIPES)
+                .map(|_| Stripe {
+                    lock: Mutex::new(()),
+                    shared: AtomicBool::new(true),
+                    part: std::cell::UnsafeCell::new(Arc::clone(&empty)),
+                })
+                .collect(),
         }
     }
 }
 
+/// A copy-on-write snapshot: the copy shares every stripe's data, and
+/// whichever side changes a stripe first copies it (one stripe, a 1024th
+/// of the database, at a time). Like a `&Store`, cloning needs the
+/// keyspace held exclusively (BGSAVE and AOF rewrites take their snapshot
+/// that way), so no command is inside a stripe meanwhile.
 impl Clone for Store {
     fn clone(&self) -> Self {
         Store {
             stripes: self
-                .parts()
-                .map(|p| Stripe {
-                    lock: Mutex::new(()),
-                    part: std::cell::UnsafeCell::new(p.clone()),
+                .stripes
+                .iter()
+                .map(|s| {
+                    s.shared.store(true, Ordering::Relaxed);
+                    Stripe {
+                        lock: Mutex::new(()),
+                        shared: AtomicBool::new(true),
+                        // SAFETY: see above.
+                        part: std::cell::UnsafeCell::new(Arc::clone(unsafe { &*s.part.get() })),
+                    }
                 })
                 .collect(),
         }
@@ -684,22 +742,29 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    fn stripe_mut(&mut self, i: usize) -> &mut Part {
+        // SAFETY: `&mut self`: the keyspace is held exclusively (or this
+        // is an owned copy), and the borrow keeps it the only reference.
+        unsafe { self.stripes[i].part_mut() }
+    }
+
     fn part_mut(&mut self, key: &[u8]) -> &mut Part {
-        self.stripes[stripe_of(key)].part.get_mut()
+        self.stripe_mut(stripe_of(key))
     }
 
     fn part(&self, key: &[u8]) -> &Part {
         // SAFETY: see `Stripe`.
-        unsafe { &*self.stripes[stripe_of(key)].part.get() }
+        unsafe { self.stripes[stripe_of(key)].part() }
     }
 
     pub fn parts(&self) -> impl Iterator<Item = &Part> {
         // SAFETY: see `Stripe`.
-        self.stripes.iter().map(|s| unsafe { &*s.part.get() })
+        self.stripes.iter().map(|s| unsafe { s.part() })
     }
 
     fn parts_mut(&mut self) -> impl Iterator<Item = &mut Part> {
-        self.stripes.iter_mut().map(|s| s.part.get_mut())
+        // SAFETY: as in `stripe_mut`, one stripe each.
+        self.stripes.iter_mut().map(|s| unsafe { s.part_mut() })
     }
 
     /// Locks the stripes in `mask`, lowest first so two commands never
@@ -745,8 +810,7 @@ impl Store {
     }
 
     pub fn set(&mut self, key: Vec<u8>, entry: Entry) {
-        let part = self.stripes[stripe_of(&key)].part.get_mut();
-        part.set(key, entry);
+        self.part_mut(&key).set(key, entry);
     }
 
     pub fn set_expiry(&mut self, key: &[u8], at: Option<Instant>) -> bool {
@@ -774,7 +838,7 @@ impl Store {
         (0..STRIPES)
             .map(|k| (start + k) % STRIPES)
             // SAFETY: see `Stripe`.
-            .find(|&i| weight(unsafe { &*self.stripes[i].part.get() }) > 0)
+            .find(|&i| weight(unsafe { self.stripes[i].part() }) > 0)
     }
 
     /// A key picked using the random number `r` (possibly expired).
@@ -782,7 +846,7 @@ impl Store {
         let i = self.weighted(r, Part::len)?;
         // Different bits of `r` for the pick inside the stripe.
         // SAFETY: see `Stripe`.
-        unsafe { &*self.stripes[i].part.get() }.sample_key(r.rotate_left(29))
+        unsafe { self.stripes[i].part() }.sample_key(r.rotate_left(29))
     }
 
     /// A key with a TTL, picked using the random number `r` (see
@@ -790,7 +854,7 @@ impl Store {
     pub fn sample_volatile(&self, r: u64) -> Option<Vec<u8>> {
         let i = self.weighted(r, Part::expiring_count)?;
         // SAFETY: see `Stripe`.
-        unsafe { &*self.stripes[i].part.get() }.sample_volatile(r.rotate_left(29))
+        unsafe { self.stripes[i].part() }.sample_volatile(r.rotate_left(29))
     }
 
     /// The key with the soonest deadline.
@@ -836,7 +900,7 @@ impl Store {
         let count = count.max(1);
         let mut out = Vec::new();
         loop {
-            let part = self.stripes[i].part.get_mut();
+            let part = self.stripe_mut(i);
             let (keys, next) = part.scan(at, count.saturating_sub(out.len()).max(1));
             out.extend(keys);
             if next != 0 {
@@ -856,12 +920,7 @@ impl Store {
     /// A random live key, if there is one.
     pub fn random_key(&mut self) -> Option<Vec<u8>> {
         let start = self.weighted(scan::random_u64(), Part::len)?;
-        (0..STRIPES).find_map(|k| {
-            self.stripes[(start + k) % STRIPES]
-                .part
-                .get_mut()
-                .random_key()
-        })
+        (0..STRIPES).find_map(|k| self.stripe_mut((start + k) % STRIPES).random_key())
     }
 
     /// Removes up to `budget` keys whose deadline has passed.
@@ -957,7 +1016,7 @@ impl<'a> StripeView<'a> {
         // SAFETY: this view holds stripe `i`'s lock, the keyspace is held
         // shared (no exclusive holder), and `&mut self` keeps this the only
         // reference into the part for as long as it lives.
-        unsafe { &mut *self.store.stripes[i].part.get() }
+        unsafe { self.store.stripes[i].part_mut() }
     }
 }
 
@@ -1425,6 +1484,22 @@ impl Keyspace {
     /// `(index, store)` for every database, empty ones included.
     pub fn iter(&self) -> impl Iterator<Item = (usize, &Store)> {
         self.dbs.iter().enumerate()
+    }
+
+    /// Every database's stripes, for a snapshot that lets go of each one
+    /// once it's done with it (a stripe nobody else shares any more is
+    /// changed in place again, without a copy).
+    pub fn into_parts(self) -> Vec<Vec<Arc<Part>>> {
+        self.dbs
+            .into_iter()
+            .map(|s| {
+                s.stripes
+                    .into_vec()
+                    .into_iter()
+                    .map(|s| s.part.into_inner())
+                    .collect()
+            })
+            .collect()
     }
 
     /// Total keys in all databases (expired keys not yet swept included).

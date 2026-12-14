@@ -458,12 +458,13 @@ impl Aof {
             .name("nameokv-aof-rewrite".into())
             .spawn(move || {
                 let start = Instant::now();
-                match aof.finish_rewrite(&snapshot, &new_incr, base_seq) {
+                let keys = snapshot.len();
+                match aof.finish_rewrite(snapshot, &new_incr, base_seq) {
                     Ok(()) => {
                         aof.last_rewrite_ok.store(true, Ordering::Relaxed);
                         eprintln!(
                             "Background AOF rewrite finished successfully ({} keys, {} ms)",
-                            snapshot.len(),
+                            keys,
                             start.elapsed().as_millis()
                         );
                     }
@@ -483,7 +484,7 @@ impl Aof {
 
     fn finish_rewrite(
         &self,
-        snapshot: &Keyspace,
+        snapshot: Keyspace,
         new_incr: &FileInfo,
         base_seq: u64,
     ) -> io::Result<()> {
@@ -493,7 +494,7 @@ impl Aof {
             kind: Kind::Base,
         };
         let base_path = self.dir.join(&base.name);
-        rdb::save_to_path(snapshot, &base_path)?;
+        rdb::save_snapshot_to_path(snapshot, &base_path)?;
 
         let w = self.writer();
         let mut st = self.lock();

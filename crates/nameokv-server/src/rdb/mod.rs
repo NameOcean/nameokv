@@ -114,6 +114,11 @@ impl From<io::Error> for RdbError {
 /// Writes a snapshot atomically: to a temp file in the same directory,
 /// fsynced, then renamed over `path`.
 pub fn save_to_path(ks: &Keyspace, path: &Path) -> io::Result<()> {
+    save_snapshot_to_path(ks.clone(), path)
+}
+
+/// [`save_to_path`] from a snapshot it owns ([`encode::write_snapshot`]).
+pub fn save_snapshot_to_path(ks: Keyspace, path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -125,7 +130,7 @@ pub fn save_to_path(ks: &Keyspace, path: &Path) -> io::Result<()> {
     let result = (|| {
         // Unbuffered: the writer gets whole blocks.
         let file = File::create(&tmp)?;
-        write(ks, &file)?;
+        encode::write_snapshot(ks, &file)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
     })();

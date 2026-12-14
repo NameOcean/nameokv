@@ -99,8 +99,10 @@ pub fn save(ks: &Keyspace, p: &Persistence) -> io::Result<()> {
     Ok(())
 }
 
-/// Starts a background snapshot. The keyspace is copied while the lock is
-/// held, then written to disk on its own thread so clients keep running.
+/// Starts a background snapshot. While the lock is held the snapshot only
+/// takes a reference to each stripe (copy-on-write: a stripe is copied
+/// when it's changed before being written out), then it is written to
+/// disk on its own thread so clients keep running.
 pub fn bgsave(ks: &Keyspace, p: &Arc<Persistence>) -> Result<(), &'static str> {
     if p.bgsave_in_progress.swap(true, Ordering::AcqRel) {
         return Err("Background save already in progress");
@@ -113,13 +115,14 @@ pub fn bgsave(ks: &Keyspace, p: &Arc<Persistence>) -> Result<(), &'static str> {
         .spawn(move || {
             let p = worker;
             let start = Instant::now();
-            match rdb::save_to_path(&snapshot, &p.config.rdb_path()) {
+            let keys = snapshot.len();
+            match rdb::save_snapshot_to_path(snapshot, &p.config.rdb_path()) {
                 Ok(()) => {
                     p.mark_saved(dirty);
                     p.last_bgsave_ok.store(true, Ordering::Relaxed);
                     eprintln!(
                         "Background saving terminated with success ({} keys, {} ms)",
-                        snapshot.len(),
+                        keys,
                         start.elapsed().as_millis()
                     );
                 }
