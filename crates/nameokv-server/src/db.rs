@@ -1708,14 +1708,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stripe_lock_and_counters_share_a_cache_line() {
+    fn stripes_and_parts_keep_to_their_cache_lines() {
         use std::mem::offset_of;
-        let counters_end = offset_of!(Stripe, part) + offset_of!(Part, misses) + 8;
+        // A part's counters, which every read bumps, fit its first line.
+        let counters_end = offset_of!(Part, misses) + 8;
         assert!(counters_end <= 64, "counters end at byte {counters_end}");
         #[cfg(target_os = "linux")]
         {
+            // One line per stripe; parts start on a line of their own.
             assert_eq!(std::mem::align_of::<Stripe>(), 64);
-            assert_eq!(std::mem::size_of::<Stripe>(), 128);
+            assert_eq!(std::mem::size_of::<Stripe>(), 64);
+            assert_eq!(std::mem::align_of::<Part>(), 64);
         }
     }
 
