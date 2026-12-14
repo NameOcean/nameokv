@@ -269,7 +269,7 @@ machine busy, load 5-11):
 | | slowest request | requests over 5 ms |
 |---|---:|---:|
 | NameoKV `ed824ee` (copy up front) | 3,947 ms | 6 |
-| NameoKV `656eb1a`, 3 runs | 248, 19, 24 ms | 92, 41, 19 |
+| NameoKV `656eb1a`, 3 runs | 248, 19, 24 ms | 89, 41, 19 |
 
 The requests over 5 ms are writes that copied a stripe (~5 ms each at
 25k keys a stripe): up to one per stripe, and none for stripes already
