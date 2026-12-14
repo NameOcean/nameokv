@@ -225,6 +225,32 @@ raw CSV `bench/compare/results/dev-perf/startup-rivals-0c900f4.csv`:
 6.7x the release, 4.6x Dragonfly. On a laptop (M3 Max, 3.0 GB, 25.3M
 keys) 15-19 s became 2.3-2.5 s.
 
+### Saving an RDB in parallel (2026-12-15)
+
+`SAVE` was one thread too: encode a key, CRC64 its bytes, write through an
+8 KB buffer. Since `98ffad7` each of the 1024 stripes of a database is
+encoded and checksummed on one of up to 8 threads, the stripes' CRCs are
+combined (a CRC is linear: what *n* more bytes do to it is a 64x64 matrix
+over GF(2)), and the calling thread writes the pieces in order. Workers
+stay a few pieces ahead of the writer, so the memory used is a few
+stripes' worth. Loading checksums on 4 threads the same way. The file is
+byte for byte what one thread would write; `redis-check-rdb` accepts it.
+
+On the laptop (M3 Max, the 3.0 GB file with 25.3M keys from above, the
+machine otherwise busy), fsync included:
+
+| | seconds per `SAVE` |
+|---|---|
+| NameoKV 0.1.0 | 18 |
+| NameoKV `cd98b79` (faster CRC only) | 6.3-8.7 |
+| NameoKV `98ffad7` | 0.8-1.5 (5 runs, median 1.1) |
+| Redis 8.6 | 19.4-19.7 (16.2-16.5 with `rdbcompression no`) |
+
+Redis compresses values over 20 bytes with LZF by default; NameoKV never
+does (the files are the same size here: the values don't compress).
+`BGSAVE` and AOF rewrites use the same writer. The hizir numbers come with
+the next `startup` run, which now times `SAVE` after each load.
+
 ### Transactions in parallel (2026-12-12)
 
 `EXEC` used to take the whole keyspace. Since `f581380` a transaction whose

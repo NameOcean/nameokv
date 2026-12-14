@@ -22,6 +22,11 @@ All notable changes to NameoKV. The format follows
   (eight bytes per step, which speeds up `SAVE` too). A 2.4 GB RDB with
   20M keys loads in 1.45 s instead of 9.8 s (Redis 7.9 s, Dragonfly
   6.6 s).
+- **`SAVE` is parallel.** Each stripe is encoded and checksummed on one
+  of up to 8 threads and the CRCs are combined; the file is the same.
+  3.0 GB with 25.3M keys: 18 s in 0.1.0, about 1 s now (Redis 8.6: 19.5
+  s). `BGSAVE` and AOF rewrites use the same writer; loading checksums on
+  4 threads.
 
 ### Fixed
 
