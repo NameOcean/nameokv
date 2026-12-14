@@ -23,7 +23,9 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 | Directive | Default | Runtime | |
 |---|---|---|---|
 | `bind <addr> ...` | `127.0.0.1` | no | Addresses to listen on. A leading `-` makes one optional (`-::1`: listen on IPv6 loopback if there is one). `*` and `::*` mean every IPv4 / IPv6 interface. |
-| `port <n>` | `6379` | no | TCP port. |
+| `port <n>` | `6379` | no | TCP port. `0` listens on no TCP port, only on `unixsocket` (startup stops if neither is set). |
+| `unixsocket <path>` | none | no | Also listen on this unix socket, served by the same connection threads as TCP clients. A socket file left behind by a server that is gone is replaced; one that still answers, or a file that isn't a socket, stops startup. The file is removed when the server exits (`SHUTDOWN` included). The directory must exist and be writable (under systemd, `RuntimeDirectory=`). Clients on it are local for `protected-mode`, and `CLIENT LIST` shows them as `addr=<path>:0 laddr=<path>:0 flags=U`. |
+| `unixsocketperm <octal>` | `0` | no | Permissions of the socket file, set right after it's made (`770`: owner and group may connect). `0` leaves them to the umask. |
 | `connection-threads <n>` | `0` | no | Threads serving clients. Each runs its own event loop, and a connection stays on the thread it was given (round-robin) for its whole life; on Linux each thread is pinned to one CPU. `0` means one per CPU the process may run on, so `taskset -c 0-7` gives 8. |
 | `protected-mode yes\|no` | `yes` | yes | Without a password, refuse clients that aren't on loopback (`-DENIED`). |
 | `requirepass <password>` | none | yes | Clients must `AUTH <password>` (or `AUTH default <password>`, `HELLO … AUTH default <password>`). `""` turns it off. |
@@ -69,8 +71,8 @@ formats (listpack, intset), so they load in it as they are.
 |---|---|---|---|
 | `busy-reply-threshold <ms>` | `5000` | yes | Once a script has run this long, other clients get `BUSY` and `SCRIPT KILL` works. `lua-time-limit` is the old name. |
 | `hz <n>` | `10` | yes | How often background work runs (expiring keys, closing idle clients, `save` rules), clamped to 1–500. |
-| `slowlog-log-slower-than <µs>` | `10000` | yes | Log commands slower than this to `SLOWLOG`; `0` logs everything, `-1` nothing. |
-| `slowlog-max-len <n>` | `128` | yes | Entries `SLOWLOG` keeps. |
+| `slowlog-log-slower-than <µs>` | `10000` | yes | Log commands slower than this to `SLOWLOG`; `0` logs everything, `-1` nothing. `commandlog-execution-slower-than` (Valkey 8.1) is another name for it. |
+| `slowlog-max-len <n>` | `128` | yes | Entries `SLOWLOG` keeps. `commandlog-slow-execution-max-len` is another name for it. |
 | `pidfile <path>` | none | no | Write the process id here. |
 | `logfile <path>` | none | no | Log to this file; empty means standard error (what systemd and Docker expect). |
 | `include <path>` | | | Read another file in place. A `*` in the file name reads every match in name order. Nests up to 16 deep. |
@@ -92,7 +94,9 @@ formats (listpack, intset), so they load in it as they are.
 
 ## Directives from the reference server
 
-The reference server's own config file loads unchanged.
+The reference server's own config file loads unchanged, and so do the
+distributions' (Rocky/Fedora's `/etc/valkey/valkey.conf`, which sets
+`unixsocket /run/valkey/valkey.sock`).
 
 - **Accepted and ignored** (about 180): tuning knobs of the reference
   implementation with no equivalent here, such as the list encoding
@@ -102,7 +106,7 @@ The reference server's own config file loads unchanged.
   [conffile.rs](../crates/nameokv-server/src/conffile.rs).
 - **Refused** (startup stops with a message): those whose silent omission
   would change who can connect or what clients see. `user`, `aclfile`,
-  `rename-command`, `unixsocket`, `tls-port` (other than 0), `replicaof`,
+  `rename-command`, `tls-port` (other than 0), `replicaof`,
   `slaveof`, `cluster-enabled yes`, `notify-keyspace-events` (non-empty),
   `daemonize yes`, `loadmodule`. What to do instead:
   [migration.md](migration.md#2-check-the-configuration).

@@ -43,7 +43,6 @@ startup with a message instead:
 |---|---|
 | `user`, `aclfile` | Use one password with `requirepass` (clients `AUTH <password>` or `AUTH default <password>`). |
 | `rename-command` | Not supported; remove it. |
-| `unixsocket` | Listen on TCP with `bind` and `port`. |
 | `tls-port` | No TLS yet; put a TLS proxy in front or keep the server on a private network. |
 | `replicaof`, `cluster-enabled yes` | No replication or cluster mode yet. |
 | `notify-keyspace-events` | Keyspace notifications aren't supported. |

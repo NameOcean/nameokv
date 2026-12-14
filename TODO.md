@@ -866,10 +866,12 @@ shared path, parallel RDB load. Gate: the 24-hour soak of release run
 build, not on 0.1.0).
 
 **v0.2.0, in this order:**
-1. **Unix socket listener** (`unixsocket`, `unixsocketperm`): today the
-   directive stops startup, so the stock Rocky/Fedora `valkey.conf` (it sets
-   `unixsocket /run/valkey/valkey.sock`) doesn't start; Nextcloud/ownCloud
-   default to the socket (ours on hizir does). Small.
+1. ~~**Unix socket listener** (`unixsocket`, `unixsocketperm`)~~: done
+   2026-12-15 (in `[Unreleased]`). Rocky 10's stock `valkey.conf` (valkey
+   8.1.12-1.el10_3) starts unchanged; `port 0` serves the socket only.
+   Not done: `unixsocketgroup` (commented out in the stock file; still a
+   bad directive). Next: move ownCloud on hizir off redis:6 once 0.2.0 is
+   out.
 2. **Load newer RDB files**: Redis 7.4-8.x (RDB 12-17; Redis 8.12 writes 17)
    and Valkey 9 (`VALKEY080` magic, RDB 80). Without it there is no
    migration from a current Redis or Valkey; our glitchtip and immich run

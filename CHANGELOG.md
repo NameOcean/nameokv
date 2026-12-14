@@ -7,6 +7,23 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Unix socket listener** (`unixsocket`, `unixsocketperm`). The server
+  listens on the socket next to TCP (`port 0`: on the socket only), with
+  the same connection threads. A stale socket file is replaced at start,
+  `unixsocketperm` (octal) is applied after binding, and the file goes
+  away at exit, `SHUTDOWN` included. Socket clients are local for
+  protected mode and show as `addr=<path>:0 laddr=<path>:0 flags=U`, as in
+  the reference server; `CONFIG GET` and `CONFIG REWRITE` know both
+  directives. The stock Rocky/Fedora `/etc/valkey/valkey.conf` starts
+  unchanged (it sets `unixsocket /run/valkey/valkey.sock`), and
+  Nextcloud/ownCloud's default socket setup works.
+- Valkey 8.1's `commandlog-execution-slower-than` and
+  `commandlog-slow-execution-max-len` are read as the slow log settings;
+  its other `commandlog-*` knobs, `rdb-version-check` and
+  `dual-channel-replication-enabled` are accepted and ignored.
+
 ### Changed
 
 - **Transactions run in parallel.** `EXEC` locks only the stripes of the
@@ -36,6 +53,8 @@ All notable changes to NameoKV. The format follows
 
 ### Fixed
 
+- **`SHUTDOWN` removes the pid file.** Only a signal did; the command
+  exited without it.
 - **Numbers passed from Lua to `redis.call` keep their precision.** They
   were converted with Lua's `%.14g`, so `1797122799835123` became
   `1.7971227998351e+15`; now a whole number is written as an integer and
