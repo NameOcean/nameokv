@@ -1,13 +1,14 @@
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use nameokv_server::alloc::Counting;
 use nameokv_server::conffile::{self, Loaded};
 use nameokv_server::config::{DEFAULT_SAVE, validate_file_name};
-use nameokv_server::{Db, evict, long_version, persist, serve_all, server::connection_threads};
+use nameokv_server::server::{connection_threads, remove_at_exit, remove_exit_files};
+use nameokv_server::{Db, Listener, evict, long_version, persist, serve_all};
 use tokio::net::{TcpListener, TcpSocket};
 
 /// Counts heap bytes for `maxmemory` and `INFO memory`.
@@ -25,7 +26,10 @@ after the file. Supported directives:
   bind <addr> ...          addresses to listen on (default 127.0.0.1);
                            a leading - marks one that may be missing (-::1),
                            * and ::* mean every IPv4 / IPv6 address
-  port <port>              TCP port (default 6379)
+  port <port>              TCP port (default 6379); 0 = no TCP, only unixsocket
+  unixsocket <path>        also listen on this unix socket (default none)
+  unixsocketperm <octal>   permissions of the socket file, e.g. 770
+                           (default 0: as the umask leaves them)
   databases <n>            number of databases (default 16)
   connection-threads <n>   threads serving clients (default 0: one per CPU)
   dir <path>               directory for data files (default .)
@@ -56,7 +60,7 @@ after the file. Supported directives:
   include <path>           read another config file (a * matches several)
 
 Other directives of the reference server are accepted and ignored; those
-NameoKV can't honour (rename-command, user, unixsocket, tls-port,
+NameoKV can't honour (rename-command, user, aclfile, tls-port,
 replicaof, cluster-enabled yes, notify-keyspace-events, daemonize yes)
 stop startup with an error.
 
@@ -178,6 +182,19 @@ async fn listen(bind: &str, port: u16) -> Result<Vec<(String, TcpListener)>, Str
     Ok(out)
 }
 
+/// Listens on the unix socket.
+#[cfg(unix)]
+fn listen_unix(path: &Path, perm: u32) -> Result<Listener, String> {
+    nameokv_server::server::bind_unix(path, perm)
+        .map(Listener::Unix)
+        .map_err(|err| format!("could not listen on unix socket {}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn listen_unix(_: &Path, _: u32) -> Result<Listener, String> {
+    Err("unixsocket is only supported on unix".into())
+}
+
 /// Sends standard error (where every log line goes) to `logfile`.
 #[cfg(unix)]
 fn redirect_log(path: &Path) -> Result<(), String> {
@@ -203,33 +220,20 @@ fn redirect_log(_: &Path) -> Result<(), String> {
     Err("logfile is only supported on unix".into())
 }
 
-/// The `pidfile`, removed when the server exits.
-struct PidFile(Option<PathBuf>);
+/// Removes the pid file and the unix socket when `main` returns.
+struct ExitFiles;
 
-impl PidFile {
-    fn write(path: Option<&Path>) -> PidFile {
-        let Some(path) = path else {
-            return PidFile(None);
-        };
-        match std::fs::write(path, format!("{}\n", std::process::id())) {
-            Ok(()) => PidFile(Some(path.to_path_buf())),
-            Err(err) => {
-                eprintln!("could not write the pid file {}: {err}", path.display());
-                PidFile(None)
-            }
-        }
-    }
-
-    fn remove(&self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_file(path);
-        }
+impl Drop for ExitFiles {
+    fn drop(&mut self) {
+        remove_exit_files();
     }
 }
 
-impl Drop for PidFile {
-    fn drop(&mut self) {
-        self.remove();
+/// Writes the process id to `pidfile`.
+fn write_pidfile(path: &Path) {
+    match std::fs::write(path, format!("{}\n", std::process::id())) {
+        Ok(()) => remove_at_exit(path),
+        Err(err) => eprintln!("could not write the pid file {}: {err}", path.display()),
     }
 }
 
@@ -286,19 +290,42 @@ async fn main() -> ExitCode {
         );
     }
 
-    let listeners = match listen(&cfg.bind, cfg.port).await {
-        Ok(listeners) => listeners,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::FAILURE;
+    let _exit_files = ExitFiles;
+    // As in the reference server, port 0 listens on no TCP port.
+    let tcp = if cfg.port == 0 {
+        Vec::new()
+    } else {
+        match listen(&cfg.bind, cfg.port).await {
+            Ok(listeners) => listeners,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
         }
     };
-    let addr = listeners
+    let loopback_only = tcp
         .iter()
-        .map(|(shown, _)| shown.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let listeners: Vec<TcpListener> = listeners.into_iter().map(|(_, l)| l).collect();
+        .all(|(_, l)| l.local_addr().is_ok_and(|a| a.ip().is_loopback()));
+    let mut shown: Vec<String> = tcp.iter().map(|(shown, _)| shown.clone()).collect();
+    let mut listeners: Vec<Listener> = tcp.into_iter().map(|(_, l)| Listener::Tcp(l)).collect();
+    if let Some(path) = &cfg.unixsocket {
+        match listen_unix(path, cfg.unixsocketperm) {
+            Ok(l) => {
+                remove_at_exit(path);
+                shown.push(path.display().to_string());
+                listeners.push(l);
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if listeners.is_empty() {
+        eprintln!("Configured to not listen anywhere (port 0 and no unixsocket), exiting.");
+        return ExitCode::FAILURE;
+    }
+    let addr = shown.join(", ");
     let save = if cfg.save_points.is_empty() {
         "disabled".to_string()
     } else if cfg.save_string() == DEFAULT_SAVE {
@@ -334,13 +361,12 @@ async fn main() -> ExitCode {
     nameokv_server::clock::mono_ns();
     eprintln!("serving clients on {threads} threads");
     let cfg = &db.persistence().config;
-    let pidfile = PidFile::write(cfg.pidfile.as_deref());
+    if let Some(path) = &cfg.pidfile {
+        write_pidfile(path);
+    }
     if cfg.requirepass.is_none() {
         if cfg.protected_mode {
-            let local = listeners
-                .iter()
-                .all(|l| l.local_addr().is_ok_and(|a| a.ip().is_loopback()));
-            if !local {
+            if !loopback_only {
                 eprintln!(
                     "protected mode: no password is set, so only loopback clients are \
                      accepted (set --requirepass, or --protected-mode no on a trusted network)"
@@ -390,7 +416,7 @@ async fn main() -> ExitCode {
                     eprintln!("a script is still running: exiting without a final snapshot");
                     // Not a return: dropping the runtime would wait for the
                     // thread running the script.
-                    pidfile.remove();
+                    remove_exit_files();
                     std::process::exit(1);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

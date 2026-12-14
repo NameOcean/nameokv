@@ -27,6 +27,9 @@ pub struct ClientInfo {
     pub addr: String,
     pub laddr: String,
     pub fd: i64,
+    /// Connected through the unix socket (`U` in `CLIENT LIST`); set
+    /// before its first command.
+    pub unix_socket: AtomicBool,
     created_ms: u64,
     last_active_ms: AtomicU64,
     pub db: AtomicUsize,
@@ -62,6 +65,7 @@ impl ClientInfo {
             addr,
             laddr,
             fd,
+            unix_socket: AtomicBool::new(false),
             created_ms: now,
             last_active_ms: AtomicU64::new(now),
             db: AtomicUsize::new(0),
@@ -140,6 +144,9 @@ impl ClientInfo {
         }
         if self.waiter.load(Ordering::Relaxed) != 0 {
             flags.push('b');
+        }
+        if self.unix_socket.load(Ordering::Relaxed) {
+            flags.push('U');
         }
         if self.no_evict.load(Ordering::Relaxed) {
             flags.push('e');
@@ -336,5 +343,20 @@ mod tests {
         assert!(line.contains(" cmd=NULL "), "{line}");
         info.kill();
         assert!(info.is_killed() && info.line().contains(" flags=Ax "));
+
+        let info = ClientInfo::new(
+            8,
+            "/run/k.sock:0".into(),
+            "/run/k.sock:0".into(),
+            9,
+            Arc::default(),
+        );
+        info.unix_socket.store(true, Ordering::Relaxed);
+        let line = info.line();
+        assert!(
+            line.starts_with("id=8 addr=/run/k.sock:0 laddr=/run/k.sock:0 fd=9 ")
+                && line.contains(" flags=U db=0 "),
+            "{line}"
+        );
     }
 }

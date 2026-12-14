@@ -292,6 +292,7 @@ fn wait_for_script(name: &[u8], a: &Args, db: &Db) -> Option<Outcome> {
     }
     if name == b"SHUTDOWN" && a.get(1).is_some_and(|m| m.eq_ignore_ascii_case(b"NOSAVE")) {
         eprintln!("SHUTDOWN NOSAVE while a script was running: exiting without saving");
+        crate::server::remove_exit_files();
         std::process::exit(0);
     }
     // Most scripts take microseconds: wait for those on the keyspace lock

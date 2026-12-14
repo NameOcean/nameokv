@@ -5,9 +5,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nameokv_protocol::{Frame, Request, parse_command};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::block::Wait;
@@ -34,26 +35,90 @@ fn release_room(buf: &mut Vec<u8>) {
     }
 }
 
+/// Where clients connect: a TCP address, or the unix socket.
+pub enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
+
 /// Accepts connections forever, serving each on its own task.
 /// Connections run on the current runtime (as embedded and in tests).
 pub async fn serve(listener: TcpListener, db: Db) -> io::Result<()> {
-    serve_all(vec![listener], db, 0).await
+    serve_all(vec![Listener::Tcp(listener)], db, 0).await
 }
 
-/// [`serve`] on several listeners at once (one per `bind` address), with
-/// connections spread over `threads` threads of their own (see
-/// [`connection_threads`]; 0: on the current runtime).
-pub async fn serve_all(listeners: Vec<TcpListener>, db: Db, threads: usize) -> io::Result<()> {
+/// [`serve`] on several listeners at once (one per `bind` address, and
+/// the unix socket), with connections spread over `threads` threads of
+/// their own (see [`connection_threads`]; 0: on the current runtime).
+pub async fn serve_all(listeners: Vec<Listener>, db: Db, threads: usize) -> io::Result<()> {
     spawn_expiry_sweeper(db.clone());
     spawn_autosaver(db.clone());
     spawn_stats_sampler(db.clone());
     let workers = Arc::new(Workers::start(threads));
     let mut loops = tokio::task::JoinSet::new();
     for listener in listeners {
-        loops.spawn(accept_loop(listener, db.clone(), Arc::clone(&workers)));
+        let (db, workers) = (db.clone(), Arc::clone(&workers));
+        match listener {
+            Listener::Tcp(l) => loops.spawn(accept_loop(l, db, workers)),
+            #[cfg(unix)]
+            Listener::Unix(l) => loops.spawn(accept_unix_loop(l, db, workers)),
+        };
     }
     while loops.join_next().await.is_some() {}
     Ok(())
+}
+
+/// Files the server made that go away when it exits (the pid file, the
+/// unix socket), however it exits: a signal, `SHUTDOWN`, or a failure.
+static EXIT_FILES: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Has `path` removed at exit (see [`remove_exit_files`]).
+pub fn remove_at_exit(path: &std::path::Path) {
+    EXIT_FILES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(path.to_path_buf());
+}
+
+/// Removes the files given to [`remove_at_exit`]. Called right before
+/// the process exits.
+pub fn remove_exit_files() {
+    let files = std::mem::take(&mut *EXIT_FILES.lock().unwrap_or_else(|p| p.into_inner()));
+    for path in files {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Binds the unix socket at `path`: a stale socket file left by a server
+/// that is gone is removed first (one that still answers is not), and
+/// `perm` (0: leave them to the umask) sets the file's permissions.
+#[cfg(unix)]
+pub fn bind_unix(path: &std::path::Path, perm: u32) -> io::Result<UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the file exists and is not a socket",
+            ));
+        }
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another server is listening on it",
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    if perm != 0 {
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm)) {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+    }
+    Ok(listener)
 }
 
 /// The number of connection threads for the `connection-threads`
@@ -108,25 +173,61 @@ impl Workers {
         }
     }
 
-    /// Serves `socket` on the next thread, or on this runtime if there are
+    /// Serves `conn` on the next thread, or on this runtime if there are
     /// no connection threads.
-    fn serve(&self, socket: TcpStream, peer: std::net::SocketAddr, db: Db) {
+    fn serve(&self, conn: Conn, db: Db) {
         if self.handles.is_empty() {
             tokio::spawn(async move {
-                let _ = handle_connection(socket, peer, db).await;
+                let _ = handle_connection(conn, db).await;
             });
             return;
         }
         let i = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
         // Moved to the other runtime's reactor through the std socket.
-        let Ok(socket) = socket.into_std() else {
+        let Ok(conn) = conn.into_std() else {
             return;
         };
         self.handles[i].spawn(async move {
-            if let Ok(socket) = TcpStream::from_std(socket) {
-                let _ = handle_connection(socket, peer, db).await;
+            if let Ok(conn) = conn.into_tokio() {
+                let _ = handle_connection(conn, db).await;
             }
         });
+    }
+}
+
+/// An accepted connection.
+enum Conn {
+    Tcp(TcpStream, std::net::SocketAddr),
+    /// With the socket's path as `CLIENT LIST` shows it.
+    #[cfg(unix)]
+    Unix(UnixStream, Arc<str>),
+}
+
+/// A [`Conn`] between runtimes.
+enum StdConn {
+    Tcp(std::net::TcpStream, std::net::SocketAddr),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream, Arc<str>),
+}
+
+impl Conn {
+    fn into_std(self) -> io::Result<StdConn> {
+        Ok(match self {
+            Conn::Tcp(s, peer) => StdConn::Tcp(s.into_std()?, peer),
+            #[cfg(unix)]
+            Conn::Unix(s, path) => StdConn::Unix(s.into_std()?, path),
+        })
+    }
+}
+
+impl StdConn {
+    /// Registers the socket with the current runtime.
+    fn into_tokio(self) -> io::Result<Conn> {
+        Ok(match self {
+            StdConn::Tcp(s, peer) => Conn::Tcp(TcpStream::from_std(s)?, peer),
+            #[cfg(unix)]
+            StdConn::Unix(s, path) => Conn::Unix(UnixStream::from_std(s)?, path),
+        })
     }
 }
 
@@ -180,7 +281,29 @@ async fn accept_loop(listener: TcpListener, db: Db, workers: Arc<Workers>) {
             }
         };
         let _ = socket.set_nodelay(true);
-        workers.serve(socket, peer, db.clone());
+        workers.serve(Conn::Tcp(socket, peer), db.clone());
+    }
+}
+
+#[cfg(unix)]
+async fn accept_unix_loop(listener: UnixListener, db: Db, workers: Arc<Workers>) {
+    // As the reference server shows it: the configured path, port 0.
+    let path: Arc<str> = listener
+        .local_addr()
+        .ok()
+        .and_then(|a| a.as_pathname().map(|p| format!("{}:0", p.display())))
+        .unwrap_or_default()
+        .into();
+    loop {
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(err) => {
+                eprintln!("accept failed: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        workers.serve(Conn::Unix(socket, Arc::clone(&path)), db.clone());
     }
 }
 
@@ -268,8 +391,8 @@ enum Event {
 
 /// Writes `buf`, giving up if the connection is killed meanwhile (a peer
 /// that stops reading would otherwise block the write forever).
-async fn write_unless_killed(
-    writer: &mut OwnedWriteHalf,
+async fn write_unless_killed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     buf: &[u8],
     kill: &Notify,
 ) -> io::Result<bool> {
@@ -289,9 +412,11 @@ fn log_slow_subscriber(id: u64) {
 /// Upper bound on pushed messages batched into one socket write.
 const PUSH_BATCH_BYTES: usize = 64 * 1024;
 
-/// Why a new connection must be turned away, if it must.
-pub fn refusal(live: &Live, peer: IpAddr, connected: usize) -> Option<&'static str> {
-    if live.protected_mode() && !live.has_password() && !peer.to_canonical().is_loopback() {
+/// Why a new connection must be turned away, if it must. `peer` is `None`
+/// for a unix socket client, which is local like a loopback one.
+pub fn refusal(live: &Live, peer: Option<IpAddr>, connected: usize) -> Option<&'static str> {
+    let local = peer.is_none_or(|ip| ip.to_canonical().is_loopback());
+    if live.protected_mode() && !live.has_password() && !local {
         return Some(DENIED);
     }
     if connected > live.maxclients() {
@@ -315,33 +440,56 @@ impl Drop for Connected {
     }
 }
 
-async fn handle_connection(
-    mut socket: TcpStream,
-    peer: std::net::SocketAddr,
-    db: Db,
-) -> io::Result<()> {
+async fn handle_connection(mut conn: Conn, db: Db) -> io::Result<()> {
     let hub = Arc::clone(db.hub());
     let connected = hub.connected.fetch_add(1, Ordering::Relaxed) + 1;
     let _slot = Connected(Arc::clone(&hub));
     let live = &db.persistence().live;
     let stats = db.stats();
     stats.connections_received.fetch_add(1, Ordering::Relaxed);
-    if let Some(reply) = refusal(live, peer.ip(), connected) {
+    let peer_ip = match &conn {
+        Conn::Tcp(_, peer) => Some(peer.ip()),
+        #[cfg(unix)]
+        Conn::Unix(..) => None,
+    };
+    if let Some(reply) = refusal(live, peer_ip, connected) {
         stats.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        let _ = socket.write_all(reply.as_bytes()).await;
+        let _ = match &mut conn {
+            Conn::Tcp(s, _) => s.write_all(reply.as_bytes()).await,
+            #[cfg(unix)]
+            Conn::Unix(s, _) => s.write_all(reply.as_bytes()).await,
+        };
         return Ok(());
     }
-    let laddr = socket
-        .local_addr()
-        .map(|a| show_addr(&a))
-        .unwrap_or_default();
+    let (addr, laddr) = match &conn {
+        Conn::Tcp(s, peer) => (
+            show_addr(peer),
+            s.local_addr().map(|a| show_addr(&a)).unwrap_or_default(),
+        ),
+        #[cfg(unix)]
+        Conn::Unix(_, path) => (path.to_string(), path.to_string()),
+    };
     #[cfg(unix)]
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&socket) as i64;
+    let fd = match &conn {
+        Conn::Tcp(s, _) => std::os::fd::AsRawFd::as_raw_fd(s),
+        Conn::Unix(s, _) => std::os::fd::AsRawFd::as_raw_fd(s),
+    } as i64;
     #[cfg(not(unix))]
     let fd = -1;
-    let (mut client, inbox) = Client::connection(hub, show_addr(&peer), laddr, fd);
+    let (mut client, inbox) = Client::connection(hub, addr, laddr, fd);
     client.authenticated = cmd::starts_authenticated(live);
-    let result = serve_client(socket, &db, &mut client, inbox).await;
+    let result = match conn {
+        Conn::Tcp(s, _) => {
+            let (reader, writer) = s.into_split();
+            serve_client(reader, writer, &db, &mut client, inbox).await
+        }
+        #[cfg(unix)]
+        Conn::Unix(s, _) => {
+            client.info.unix_socket.store(true, Ordering::Relaxed);
+            let (reader, writer) = s.into_split();
+            serve_client(reader, writer, &db, &mut client, inbox).await
+        }
+    };
     // Drop the client's watches and any open transaction.
     cmd::disconnect(&db, &mut client);
     result
@@ -355,14 +503,21 @@ fn show_addr(a: &std::net::SocketAddr) -> String {
     }
 }
 
-async fn serve_client(
-    socket: TcpStream,
+/// Serves one client until it leaves or is closed. Generic over the
+/// socket's halves, so TCP and unix socket clients each get their own
+/// copy with nothing dynamic in the way.
+async fn serve_client<R, W>(
+    mut reader: R,
+    mut writer: W,
     db: &Db,
     client: &mut Client,
     mut inbox: Inbox,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let kill = Arc::clone(&inbox.kill);
-    let (mut reader, mut writer) = socket.into_split();
     let mut input: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let mut output: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     loop {
@@ -510,9 +665,9 @@ async fn flush_aof(db: &Db) {
 /// Waits until a blocked client is served, times out, disconnects or is
 /// killed. Returns the reply to send, or `None` if the connection is gone.
 /// Data the client sends meanwhile is kept for after the reply.
-async fn wait_for(
+async fn wait_for<R: AsyncRead + Unpin>(
     mut wait: Wait,
-    reader: &mut OwnedReadHalf,
+    reader: &mut R,
     input: &mut Vec<u8>,
     db: &Db,
     client: &mut Client,
@@ -655,19 +810,21 @@ mod tests {
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
         let live = Live::new(&Config::default());
-        assert_eq!(refusal(&live, lan, 1), Some(DENIED));
-        assert_eq!(refusal(&live, local, 1), None);
-        assert_eq!(refusal(&live, mapped, 1), None);
-        assert_eq!(refusal(&live, "::1".parse().unwrap(), 1), None);
+        assert_eq!(refusal(&live, Some(lan), 1), Some(DENIED));
+        assert_eq!(refusal(&live, Some(local), 1), None);
+        // A unix socket client is local.
+        assert_eq!(refusal(&live, None, 1), None);
+        assert_eq!(refusal(&live, Some(mapped), 1), None);
+        assert_eq!(refusal(&live, Some("::1".parse().unwrap()), 1), None);
         live.set_requirepass(Some("pw".into()));
-        assert_eq!(refusal(&live, lan, 1), None);
+        assert_eq!(refusal(&live, Some(lan), 1), None);
         // Settings changed at runtime apply to the next connection.
         live.set_requirepass(None);
         live.set_protected_mode(false);
         live.set_maxclients(2);
-        assert_eq!(refusal(&live, lan, 2), None);
+        assert_eq!(refusal(&live, Some(lan), 2), None);
         assert!(
-            refusal(&live, lan, 3)
+            refusal(&live, Some(lan), 3)
                 .unwrap()
                 .starts_with("-ERR max number of clients")
         );

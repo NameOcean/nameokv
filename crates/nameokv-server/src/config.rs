@@ -16,7 +16,12 @@ pub struct SavePoint {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
+    /// TCP port; 0 listens on no TCP port (then `unixsocket` must be set).
     pub port: u16,
+    /// Also listen on this unix socket.
+    pub unixsocket: Option<PathBuf>,
+    /// Permissions of the socket file (`0o770`); 0 leaves them to the umask.
+    pub unixsocketperm: u32,
     /// Number of databases (`SELECT 0` to `SELECT databases-1`).
     pub databases: usize,
     /// Threads serving connections, each with its own single-threaded
@@ -127,6 +132,8 @@ impl Default for Config {
         Config {
             bind: "127.0.0.1".into(),
             port: 6379,
+            unixsocket: None,
+            unixsocketperm: 0,
             databases: crate::db::DEFAULT_DATABASES,
             connection_threads: 0,
             dir: PathBuf::from("."),

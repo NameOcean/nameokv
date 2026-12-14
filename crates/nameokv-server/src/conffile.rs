@@ -14,7 +14,7 @@
 //! Directives NameoKV has no use for (tuning knobs of the reference
 //! implementation) are accepted and reported once at startup. Directives
 //! whose silent omission would change what clients see or who may connect
-//! (`rename-command`, ACL users, unix sockets, TLS, replication, cluster
+//! (`rename-command`, ACL users, TLS, replication, cluster
 //! mode, keyspace notifications, `daemonize yes`) stop startup instead.
 
 use std::collections::BTreeSet;
@@ -202,7 +202,6 @@ const IGNORED: &[&str] = &[
     "tls-session-cache-timeout",
     "tls-session-caching",
     "tracking-table-max-keys",
-    "unixsocketperm",
     "vset-force-single-threaded-execution",
 ];
 
@@ -629,10 +628,13 @@ impl Loader {
                     return unsupported("TLS is");
                 }
             }
-            "unixsocket" => {
-                if !one()?.is_empty() {
-                    return unsupported("unix sockets are (use bind and port)");
-                }
+            "unixsocket" => cfg.unixsocket = optional_path(one()?),
+            "unixsocketperm" => {
+                let v = one()?;
+                cfg.unixsocketperm = u32::from_str_radix(v, 8)
+                    .ok()
+                    .filter(|&p| p <= 0o777)
+                    .ok_or("argument must be an octal number between 0 and 777")?;
             }
             "aclfile" => {
                 if !one()?.is_empty() {
@@ -856,6 +858,37 @@ mod tests {
             .is_ok()
         );
         assert!(load_text("notify-keyspace-events KEA\n", &[]).is_err());
+    }
+
+    #[test]
+    fn unix_socket_directives() {
+        let c = load_text(
+            "unixsocket /run/valkey/valkey.sock\nunixsocketperm 770\n",
+            &[],
+        )
+        .unwrap()
+        .config;
+        assert_eq!(c.unixsocket, Some(PathBuf::from("/run/valkey/valkey.sock")));
+        assert_eq!(c.unixsocketperm, 0o770);
+        let c = load_text("unixsocket /x.sock\n", &["--unixsocket", ""])
+            .unwrap()
+            .config;
+        assert_eq!((c.unixsocket, c.unixsocketperm), (None, 0));
+        assert_eq!(
+            load_text("unixsocketperm 0700\n", &[])
+                .unwrap()
+                .config
+                .unixsocketperm,
+            0o700
+        );
+        for bad in [
+            "unixsocketperm 800\n",
+            "unixsocketperm 1777\n",
+            "unixsocketperm x\n",
+        ] {
+            let e = load_text(bad, &[]).err().unwrap();
+            assert!(e.ends_with("octal number between 0 and 777"), "{e}");
+        }
     }
 
     #[test]

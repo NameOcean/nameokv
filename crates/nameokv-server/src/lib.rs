@@ -30,7 +30,7 @@ pub mod zset;
 
 pub use config::Config;
 pub use db::Db;
-pub use server::{serve, serve_all};
+pub use server::{Listener, serve, serve_all};
 
 /// Unit tests count memory too, so `maxmemory` can be exercised.
 #[cfg(test)]

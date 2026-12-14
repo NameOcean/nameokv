@@ -2462,6 +2462,58 @@ fn config_get_and_set() {
 }
 
 #[test]
+fn config_unixsocket_get_and_rewrite() {
+    let dir = std::env::temp_dir().join(format!("nameokv-unixconf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("k.conf");
+    std::fs::write(&conf, "port 0\nunixsocket /run/k/k.sock\n").unwrap();
+    let db = Db::with_config(crate::config::Config {
+        port: 0,
+        unixsocket: Some("/run/k/k.sock".into()),
+        unixsocketperm: 0o770,
+        config_file: Some(conf.clone()),
+        ..crate::config::Config::in_memory()
+    });
+    assert_eq!(
+        run(&db, &["CONFIG", "GET", "unixsocket*"]),
+        Frame::Array(vec![
+            bulk("unixsocket"),
+            bulk("/run/k/k.sock"),
+            bulk("unixsocketperm"),
+            bulk("770"),
+        ])
+    );
+    assert_eq!(
+        err_text(run(&db, &["CONFIG", "SET", "unixsocketperm", "700"])),
+        "ERR CONFIG SET failed (possibly related to argument 'unixsocketperm') - can't set immutable config"
+    );
+    assert_eq!(run(&db, &["CONFIG", "REWRITE"]), Frame::ok());
+    let text = std::fs::read_to_string(&conf).unwrap();
+    assert!(
+        text.starts_with("port 0\nunixsocket /run/k/k.sock\n")
+            && text.contains("\nunixsocketperm 770\n"),
+        "{text}"
+    );
+    let reread = crate::conffile::load(Some(&conf), &[]).unwrap().config;
+    assert_eq!(
+        (reread.unixsocket, reread.unixsocketperm),
+        (Some("/run/k/k.sock".into()), 0o770)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Without a socket: empty and 0, as in the reference server.
+    assert_eq!(
+        run(&Db::new(), &["CONFIG", "GET", "unixsocket*"]),
+        Frame::Array(vec![
+            bulk("unixsocket"),
+            bulk(""),
+            bulk("unixsocketperm"),
+            bulk("0"),
+        ])
+    );
+}
+
+#[test]
 fn info_sections_and_resetstat() {
     let db = Db::new();
     run(&db, &["SET", "k", "v"]);

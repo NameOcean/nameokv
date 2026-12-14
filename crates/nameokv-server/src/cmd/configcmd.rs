@@ -65,6 +65,8 @@ const NAMES: &[&str] = &[
     "slowlog-log-slower-than",
     "slowlog-max-len",
     "timeout",
+    "unixsocket",
+    "unixsocketperm",
     "zset-max-listpack-entries",
     "zset-max-listpack-value",
     "zset-max-ziplist-entries",
@@ -83,6 +85,8 @@ const IMMUTABLE: &[&str] = &[
     "logfile",
     "pidfile",
     "port",
+    "unixsocket",
+    "unixsocketperm",
 ];
 
 fn canonical(name: &str) -> &str {
@@ -130,6 +134,8 @@ fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), enc: Limits, name: &
         "slowlog-log-slower-than" => slowlog.0.to_string(),
         "slowlog-max-len" => slowlog.1.to_string(),
         "timeout" => live.timeout().to_string(),
+        "unixsocket" => path_or_empty(&cfg.unixsocket),
+        "unixsocketperm" => format!("{:o}", cfg.unixsocketperm),
         n => enc.field(n).map(|v| v.to_string()).unwrap_or_default(),
     }
 }

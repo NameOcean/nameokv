@@ -50,6 +50,7 @@ pub(super) fn shutdown(s: &Keyspace, p: &Persistence, a: &Args) -> Frame {
         return Frame::error("ERR Errors trying to SHUTDOWN. Check logs.");
     }
     eprintln!("NameoKV is now ready to exit, bye bye...");
+    crate::server::remove_exit_files();
     std::process::exit(0)
 }
 
