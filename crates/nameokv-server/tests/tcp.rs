@@ -555,3 +555,78 @@ async fn client_unblock_wakes_a_blocked_pop() {
     )
     .await;
 }
+
+/// Clients on the unix socket and on TCP share one server; socket clients
+/// run on the connection threads like TCP ones.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_next_to_tcp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use nameokv_server::Listener;
+    use nameokv_server::server::bind_unix;
+    use tokio::net::UnixStream;
+
+    let dir = std::env::temp_dir().join(format!("nkv-sock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("k.sock");
+    // A socket file left behind by a server that is gone.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+
+    let unix = bind_unix(&path, 0o770).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o770
+    );
+    // A socket that still answers is not taken over, nor a plain file.
+    assert!(bind_unix(&path, 0).is_err());
+    let plain = dir.join("plain");
+    std::fs::write(&plain, "x").unwrap();
+    assert!(bind_unix(&plain, 0).is_err());
+    assert!(plain.exists());
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    tokio::spawn(nameokv_server::serve_all(
+        vec![Listener::Tcp(tcp), Listener::Unix(unix)],
+        Db::new(),
+        2,
+    ));
+
+    let mut sock = UnixStream::connect(&path).await.unwrap();
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    // Protected mode without a password: socket clients are local.
+    sock.write_all(b"SET k v\r\n").await.unwrap();
+    let mut got = [0u8; 5];
+    sock.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"+OK\r\n");
+    roundtrip(&mut conn, b"GET k\r\n", b"$1\r\nv\r\n").await;
+
+    // CLIENT INFO as the reference server shows a socket client.
+    sock.write_all(b"CLIENT INFO\r\n").await.unwrap();
+    let mut info = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !info.ends_with(b"\n\r\n") {
+        let n = sock.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        info.extend_from_slice(&buf[..n]);
+    }
+    let info = String::from_utf8(info).unwrap();
+    let shown = format!("{}:0", path.display());
+    assert!(
+        info.contains(&format!(" addr={shown} laddr={shown} ")) && info.contains(" flags=U "),
+        "{info}"
+    );
+
+    // A blocked socket client is woken by a TCP one.
+    sock.write_all(b"BLPOP q 5\r\n").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    roundtrip(&mut conn, b"LPUSH q x\r\n", b":1\r\n").await;
+    let expect = b"*2\r\n$1\r\nq\r\n$1\r\nx\r\n";
+    let mut got = vec![0u8; expect.len()];
+    sock.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, expect);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
