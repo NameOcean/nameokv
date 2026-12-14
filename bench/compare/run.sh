@@ -385,7 +385,7 @@ aof() {
 
 startup() {
   # One RDB loaded by every server with a warm page cache; time from exec to
-  # the first PONG. NameoKV writes it (RDB 11, memtier-filled, 100 B values):
+  # the first PONG, then the time SAVE takes to write it back. NameoKV writes it (RDB 11, memtier-filled, 100 B values):
   # Redis 8.12 writes RDB 17, which Valkey 9.2 and NameoKV can't read.
   local rdb="$DATA/startup-nameokv-$STARTUP_KEYS.rdb"
   if [[ ! -f $rdb ]]; then
@@ -412,6 +412,12 @@ startup() {
     valrow "load $(( $(stat -c %s "$rdb") / 1000000 )) MB RDB with $STARTUP_KEYS keys" "$r" \
       "$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')" seconds
     valrow "keys after load" "$r" "$(dbsize)" keys
+    # Then SAVE the same data back (a temp file renamed over the hard
+    # link, so the shared RDB stays as it is); fsync included.
+    t0=$(date +%s.%N)
+    cli save >/dev/null
+    valrow "SAVE $STARTUP_KEYS keys" "$r" \
+      "$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }')" seconds
     stop_server
   done
   rm -rf "${DATA:?}/${CUR:?}"

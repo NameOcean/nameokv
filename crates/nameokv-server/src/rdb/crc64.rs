@@ -61,6 +61,70 @@ pub fn update(mut crc: u64, data: &[u8]) -> u64 {
     crc
 }
 
+/// The CRC of `data` (from 0), split over `threads` threads.
+pub fn update_parallel(data: &[u8], threads: usize) -> u64 {
+    let piece = data.len().div_ceil(threads.max(1)).max(1 << 20);
+    std::thread::scope(|s| {
+        let sums: Vec<_> = data
+            .chunks(piece)
+            .map(|c| (c.len(), s.spawn(move || update(0, c))))
+            .collect();
+        sums.into_iter().fold(0, |crc, (len, h)| {
+            Shift::new(len).apply(crc) ^ h.join().expect("checksum thread")
+        })
+    })
+}
+
+/// A 64x64 matrix over GF(2): column `i` is the image of bit `i`.
+type Matrix = [u64; 64];
+
+fn times(m: &Matrix, mut v: u64) -> u64 {
+    let mut r = 0;
+    let mut i = 0;
+    while v != 0 {
+        if v & 1 == 1 {
+            r ^= m[i];
+        }
+        v >>= 1;
+        i += 1;
+    }
+    r
+}
+
+fn compose(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|i| times(a, b[i]))
+}
+
+/// What `n` zero bytes do to a CRC. The CRC (init 0, no final xor) is
+/// linear, so `crc(A ++ B) = Shift::new(B.len()).apply(crc(A)) ^ crc(B)`:
+/// pieces of a file can be checksummed in parallel and combined.
+pub struct Shift(Matrix);
+
+impl Shift {
+    pub fn new(mut n: usize) -> Shift {
+        let mut result: Matrix = std::array::from_fn(|i| 1u64 << i);
+        // One zero byte, then squared for 2, 4, 8, ... bytes.
+        let mut power: Matrix = std::array::from_fn(|i| {
+            let c = 1u64 << i;
+            TABLE[(c & 0xff) as usize] ^ (c >> 8)
+        });
+        while n > 0 {
+            if n & 1 == 1 {
+                result = compose(&power, &result);
+            }
+            n >>= 1;
+            if n > 0 {
+                power = compose(&power, &power);
+            }
+        }
+        Shift(result)
+    }
+
+    pub fn apply(&self, crc: u64) -> u64 {
+        times(&self.0, crc)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -93,5 +157,22 @@ mod tests {
         let whole = super::update(0, &data);
         let (a, b) = data.split_at(1237);
         assert_eq!(super::update(super::update(0, a), b), whole);
+    }
+
+    #[test]
+    fn pieces_combine_into_the_whole() {
+        let data: Vec<u8> = (0..70_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+            .collect();
+        let whole = super::update(0, &data);
+        for cut in [0, 1, 8, 1000, 65_536, 69_999, 70_000] {
+            let (a, b) = data.split_at(cut);
+            let combined =
+                super::Shift::new(b.len()).apply(super::update(0, a)) ^ super::update(0, b);
+            assert_eq!(combined, whole, "cut at {cut}");
+        }
+        let big: Vec<u8> = (0..5_000_001u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(super::update_parallel(&big, 4), super::update(0, &big));
+        assert_eq!(super::update_parallel(&data, 4), whole);
     }
 }

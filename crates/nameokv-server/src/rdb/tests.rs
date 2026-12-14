@@ -344,3 +344,59 @@ fn large_files_load_in_parallel() {
     // A file cut short is refused too.
     assert!(read(&bytes[..bytes.len() - 100]).is_err());
 }
+
+/// RESIZEDB counts the keys actually written: expired ones that weren't
+/// swept yet are left out of both counts.
+#[test]
+fn resizedb_counts_only_live_keys() {
+    let mut s = Store::default();
+    let past = Some(Instant::now());
+    let future = Some(Instant::now() + Duration::from_secs(3600));
+    for i in 0..3000 {
+        let at = [None, past, future][i % 3];
+        s.set(
+            format!("k{i}").into_bytes(),
+            Entry::with_expiry(Value::Str(b("v")), at),
+        );
+    }
+    let mut bytes = Vec::new();
+    write(&Keyspace::from(s), &mut bytes).unwrap();
+    // SELECTDB 0, RESIZEDB 2000 keys, 1000 with a TTL (14-bit lengths).
+    let header = [0xFE, 0, 0xFB, 0x47, 0xD0, 0x43, 0xE8];
+    assert!(bytes.windows(header.len()).any(|w| w == header));
+    assert_eq!(read(&bytes).unwrap().1.keys, 2000);
+}
+
+/// A writer that fails part way: the error comes back, and no encoding
+/// thread is left waiting.
+#[test]
+fn write_returns_the_writers_error() {
+    struct Failing(usize);
+    impl std::io::Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 < buf.len() {
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.0 -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut s = Store::default();
+    for i in 0..20_000 {
+        s.set(
+            format!("key:{i}").into_bytes(),
+            Entry::new(Value::Str(vec![b'v'; 500])),
+        );
+    }
+    let ks = Keyspace::from(s);
+    for room in [0, 100, 1 << 20] {
+        let err = write(&ks, Failing(room)).unwrap_err();
+        assert_eq!(err.to_string(), "disk full", "room {room}");
+    }
+    let mut bytes = Vec::new();
+    write(&ks, &mut bytes).unwrap();
+    assert_eq!(read(&bytes).unwrap().1.keys, 20_000);
+}

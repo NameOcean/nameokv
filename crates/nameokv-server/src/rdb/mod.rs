@@ -13,7 +13,7 @@ mod packed;
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io;
 use std::path::Path;
 
 use crate::db::Keyspace;
@@ -123,11 +123,10 @@ pub fn save_to_path(ks: &Keyspace, path: &Path) -> io::Result<()> {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!("temp-{}-{n}.rdb", std::process::id()));
     let result = (|| {
+        // Unbuffered: the writer gets whole blocks.
         let file = File::create(&tmp)?;
-        let mut out = BufWriter::new(file);
-        write(ks, &mut out)?;
-        out.flush()?;
-        out.get_ref().sync_all()?;
+        write(ks, &file)?;
+        file.sync_all()?;
         fs::rename(&tmp, path)
     })();
     if result.is_err() {

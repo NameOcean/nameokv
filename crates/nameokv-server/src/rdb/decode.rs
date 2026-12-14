@@ -502,12 +502,13 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError>
         0
     };
     // A plain RDB file ends with its checksum: compute it meanwhile, over
-    // what the body will be if the file is whole. (The check below falls
-    // back to computing it here when the body ends elsewhere.)
+    // what the body will be if the file is whole, on CRC_THREADS threads
+    // (one alone takes about as long as the whole load). The check below
+    // falls back to computing it here when the body ends elsewhere.
     let guessed_end = buf.len().saturating_sub(8);
     std::thread::scope(|s| {
         let crc = (workers > 0 && version >= 5)
-            .then(|| s.spawn(|| crc64::update(0, &buf[..guessed_end])));
+            .then(|| s.spawn(|| crc64::update_parallel(&buf[..guessed_end], CRC_THREADS)));
         loop {
             // Inserting into databases that don't exist yet means adding
             // them, which needs the keyspace to itself: the workers stop
@@ -549,6 +550,8 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError>
 const PARALLEL_FROM: usize = 4 << 20;
 /// Workers for a parallel load: past this, the decoding thread is the limit.
 const MAX_WORKERS: usize = 8;
+/// Threads checksumming a file while it loads.
+const CRC_THREADS: usize = 4;
 /// Keys handed to a worker at a time.
 const BATCH: usize = 256;
 

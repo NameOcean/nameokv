@@ -65,7 +65,7 @@ During a run the CPU governor is `performance` (restored afterwards); THP is
 | `multi` | MULTI + 5 commands + EXEC; `.meta` records EXEC counts as a check |
 | `memory` | 10M strings of 32 B, 1M hashes of 10×32 B fields, 1M sets of 10×32 B members, 1M sets of 10 integers, 1M sorted sets of 10×32 B members: RSS and `used_memory` per key |
 | `aof` | SET with AOF `everysec` (Dragonfly has no AOF: n/a) |
-| `startup` | load a 20M-key RDB (written by NameoKV as RDB 11: Redis 8.12 writes RDB 17, which Valkey 9.2 and NameoKV cannot read), time to first PONG |
+| `startup` | load a 20M-key RDB (written by NameoKV as RDB 11: Redis 8.12 writes RDB 17, which Valkey 9.2 and NameoKV cannot read), time to first PONG; then SAVE it back, timed |
 
 Each timed case runs a 10 s warm-up, then 3 runs of 60 s; the tables show the
 median and half the range. Each row records server CPU (percent of one core)

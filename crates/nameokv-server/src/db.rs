@@ -386,6 +386,17 @@ impl Part {
         self.expiries.len()
     }
 
+    /// Keys and keys with a TTL, leaving out those whose deadline is at
+    /// or before `now` (expired, not swept yet).
+    pub fn live_counts(&self, now: Instant) -> (usize, usize) {
+        let dead = self
+            .expiries
+            .iter()
+            .take_while(|(at, _)| *at <= now)
+            .count();
+        (self.map.len() - dead, self.expiries.len() - dead)
+    }
+
     pub fn keys(&self, pattern: &[u8]) -> Vec<Vec<u8>> {
         let now = Instant::now();
         self.map
@@ -682,7 +693,7 @@ impl Store {
         unsafe { &*self.stripes[stripe_of(key)].part.get() }
     }
 
-    fn parts(&self) -> impl Iterator<Item = &Part> {
+    pub fn parts(&self) -> impl Iterator<Item = &Part> {
         // SAFETY: see `Stripe`.
         self.stripes.iter().map(|s| unsafe { &*s.part.get() })
     }

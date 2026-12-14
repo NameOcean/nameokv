@@ -1,21 +1,34 @@
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use super::*;
 use crate::clock::{instant_to_unix_ms, unix_now};
-use crate::db::{Entry, Keyspace, Value};
+use crate::db::{Entry, Keyspace, Part, Value};
 use crate::stream::{Stream, StreamId};
 
-/// Wraps a writer and keeps a running CRC64 of everything written.
-struct Crc<W> {
-    inner: W,
-    crc: u64,
+/// Where encoded bytes go: a `Vec` for `DUMP`, [`Blocks`] for a file.
+trait Sink {
+    fn put(&mut self, b: &[u8]) -> io::Result<()>;
 }
 
-impl<W: Write> Crc<W> {
+impl Sink for Vec<u8> {
+    fn put(&mut self, b: &[u8]) -> io::Result<()> {
+        self.extend_from_slice(b);
+        Ok(())
+    }
+}
+
+/// The RDB encoding of lengths, strings and the rest, over a [`Sink`].
+struct Enc<S> {
+    out: S,
+}
+
+impl<S: Sink> Enc<S> {
     fn bytes(&mut self, b: &[u8]) -> io::Result<()> {
-        self.crc = crc64::update(self.crc, b);
-        self.inner.write_all(b)
+        self.out.put(b)
     }
 
     fn byte(&mut self, b: u8) -> io::Result<()> {
@@ -28,11 +41,13 @@ impl<W: Write> Crc<W> {
         } else if n < 1 << 14 {
             self.bytes(&[0x40 | (n >> 8) as u8, n as u8])
         } else if n <= u32::MAX as u64 {
-            self.byte(0x80)?;
-            self.bytes(&(n as u32).to_be_bytes())
+            let mut b = [0x80, 0, 0, 0, 0];
+            b[1..].copy_from_slice(&(n as u32).to_be_bytes());
+            self.bytes(&b)
         } else {
-            self.byte(0x81)?;
-            self.bytes(&n.to_be_bytes())
+            let mut b = [0x81, 0, 0, 0, 0, 0, 0, 0, 0];
+            b[1..].copy_from_slice(&n.to_be_bytes());
+            self.bytes(&b)
         }
     }
 
@@ -43,12 +58,12 @@ impl<W: Write> Crc<W> {
                 return self.bytes(&[0xC0, v as u8]);
             }
             if let Ok(v) = i16::try_from(n) {
-                self.byte(0xC1)?;
-                return self.bytes(&v.to_le_bytes());
+                let [a, b] = v.to_le_bytes();
+                return self.bytes(&[0xC1, a, b]);
             }
             if let Ok(v) = i32::try_from(n) {
-                self.byte(0xC2)?;
-                return self.bytes(&v.to_le_bytes());
+                let [a, b, c, d] = v.to_le_bytes();
+                return self.bytes(&[0xC2, a, b, c, d]);
             }
         }
         self.len(s.len() as u64)?;
@@ -56,20 +71,48 @@ impl<W: Write> Crc<W> {
     }
 }
 
-/// `s` as an integer, only if formatting it back gives exactly `s`.
+/// `s` as an integer, only if formatting it back gives exactly `s` (no
+/// sign on zero, no leading zeros, no `+`).
 fn canonical_int(s: &[u8]) -> Option<i64> {
-    if s.is_empty() || s.len() > 11 {
+    let (neg, digits) = match s {
+        [b'-', rest @ ..] => (true, rest),
+        _ => (false, s),
+    };
+    if digits.is_empty() || digits.len() > 10 || (digits[0] == b'0' && (neg || digits.len() > 1)) {
         return None;
     }
-    let n: i64 = std::str::from_utf8(s).ok()?.parse().ok()?;
-    (n.to_string().as_bytes() == s).then_some(n)
+    let mut n: i64 = 0;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (d - b'0') as i64;
+    }
+    Some(if neg { -n } else { n })
 }
 
-/// Serializes every non-empty database of `ks` as an RDB file.
-pub fn write<W: Write>(ks: &Keyspace, out: W) -> io::Result<()> {
-    let mut w = Crc { inner: out, crc: 0 };
-    w.bytes(format!("REDIS{WRITE_VERSION:04}").as_bytes())?;
+/// Threads encoding a file at most.
+const MAX_THREADS: usize = 8;
 
+/// A piece of an RDB file: fixed bytes, or the keys of one stripe.
+enum Piece<'a> {
+    Bytes(Vec<u8>),
+    Part(&'a Part),
+}
+
+/// A piece encoded, with its CRC and what its length does to the CRC
+/// before it.
+struct Encoded {
+    bytes: Vec<u8>,
+    crc: u64,
+    shift: crc64::Shift,
+}
+
+/// The file cut into pieces: header and AUX fields, then per database
+/// its SELECTDB/RESIZEDB and one piece per stripe, then EOF.
+fn pieces(ks: &Keyspace, now: Instant) -> io::Result<Vec<Piece<'_>>> {
+    let mut w = Enc { out: Vec::new() };
+    w.bytes(format!("REDIS{WRITE_VERSION:04}").as_bytes())?;
     let aux: [(&str, String); 5] = [
         ("redis-ver", "7.2.4".into()),
         ("redis-bits", "64".into()),
@@ -82,34 +125,127 @@ pub fn write<W: Write>(ks: &Keyspace, out: W) -> io::Result<()> {
         w.string(key.as_bytes())?;
         w.string(value.as_bytes())?;
     }
-
-    let now = Instant::now();
+    let mut pieces = Vec::new();
     for (index, store) in ks.iter() {
-        let live: Vec<_> = store
-            .entries()
-            .filter(|(_, e)| e.expires_at().is_none_or(|at| at > now))
-            .collect();
-        if live.is_empty() {
+        let (keys, expiring) = store
+            .parts()
+            .map(|p| p.live_counts(now))
+            .fold((0, 0), |(a, b), (k, e)| (a + k, b + e));
+        if keys == 0 {
             continue;
         }
-        let expiring = live
-            .iter()
-            .filter(|(_, e)| e.expires_at().is_some())
-            .count();
         w.byte(OP_SELECTDB)?;
         w.len(index as u64)?;
         w.byte(OP_RESIZEDB)?;
-        w.len(live.len() as u64)?;
+        w.len(keys as u64)?;
         w.len(expiring as u64)?;
-        write_entries(&mut w, live)?;
+        pieces.push(Piece::Bytes(std::mem::take(&mut w.out)));
+        pieces.extend(store.parts().filter(|p| !p.is_empty()).map(Piece::Part));
     }
-
     w.byte(OP_EOF)?;
-    let crc = w.crc;
-    w.inner.write_all(&crc.to_le_bytes())
+    pieces.push(Piece::Bytes(w.out));
+    Ok(pieces)
 }
 
-fn write_entries<W: Write>(w: &mut Crc<W>, live: Vec<(&[u8], &Entry)>) -> io::Result<()> {
+/// Serializes every non-empty database of `ks` as an RDB file. The
+/// stripes are encoded and checksummed on up to [`MAX_THREADS`] threads,
+/// the pieces' CRCs combined, and this thread writes them in order.
+pub fn write<W: Write>(ks: &Keyspace, mut out: W) -> io::Result<()> {
+    let now = Instant::now();
+    let pieces = pieces(ks, now)?;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, MAX_THREADS);
+    // Workers stay at most this many pieces ahead of the writer, which
+    // bounds the memory held by encoded pieces waiting their turn.
+    let window = 4 * threads;
+    let next = AtomicUsize::new(0);
+    let written = (Mutex::new(0usize), Condvar::new());
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = sync_channel::<(usize, io::Result<Encoded>)>(window);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let tx = tx.clone();
+            let (pieces, next, written, stop) = (&pieces, &next, &written, &stop);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(piece) = pieces.get(i) else { break };
+                    {
+                        let (done, turn) = written;
+                        let mut done = done.lock().expect("rdb writer");
+                        while i >= *done + window && !stop.load(Ordering::Relaxed) {
+                            done = turn.wait(done).expect("rdb writer");
+                        }
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let encoded = encode_piece(piece, now);
+                    if tx.send((i, encoded)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let result = (|| {
+            let mut crc = 0;
+            let mut waiting = std::collections::BTreeMap::new();
+            let mut at = 0;
+            while at < pieces.len() {
+                let Some(e) = waiting.remove(&at) else {
+                    let (i, e) = rx
+                        .recv()
+                        .map_err(|_| io::Error::other("an RDB encoding thread stopped"))?;
+                    waiting.insert(i, e?);
+                    continue;
+                };
+                let Encoded {
+                    bytes,
+                    crc: sum,
+                    shift,
+                } = e;
+                out.write_all(&bytes)?;
+                crc = shift.apply(crc) ^ sum;
+                at += 1;
+                *written.0.lock().expect("rdb writer") = at;
+                written.1.notify_all();
+            }
+            out.write_all(&crc.to_le_bytes())?;
+            out.flush()
+        })();
+        // On an error, wake and stop the workers before the scope joins them.
+        stop.store(true, Ordering::Relaxed);
+        written.1.notify_all();
+        drop(rx);
+        result
+    })
+}
+
+fn encode_piece(piece: &Piece, now: Instant) -> io::Result<Encoded> {
+    let bytes = match piece {
+        Piece::Bytes(b) => b.clone(),
+        Piece::Part(part) => {
+            let mut w = Enc { out: Vec::new() };
+            let live = part
+                .entries()
+                .filter(|(_, e)| e.expires_at().is_none_or(|at| at > now));
+            write_entries(&mut w, live)?;
+            w.out
+        }
+    };
+    Ok(Encoded {
+        crc: crc64::update(0, &bytes),
+        shift: crc64::Shift::new(bytes.len()),
+        bytes,
+    })
+}
+
+fn write_entries<'a, S: Sink>(
+    w: &mut Enc<S>,
+    live: impl Iterator<Item = (&'a [u8], &'a Entry)>,
+) -> io::Result<()> {
     for (key, entry) in live {
         if let Some(at) = entry.expires_at() {
             w.byte(OP_EXPIRETIME_MS)?;
@@ -140,7 +276,7 @@ fn value_type(value: &Value) -> u8 {
     }
 }
 
-fn write_value<W: Write>(w: &mut Crc<W>, value: &Value) -> io::Result<()> {
+fn write_value<S: Sink>(w: &mut Enc<S>, value: &Value) -> io::Result<()> {
     match value {
         Value::Str(v) => w.string(v)?,
         Value::List(list) => {
@@ -252,7 +388,7 @@ fn stream_node(
     packed::encode_listpack(items.iter().map(Vec::as_slice))
 }
 
-fn write_stream<W: Write>(w: &mut Crc<W>, st: &Stream) -> io::Result<()> {
+fn write_stream<S: Sink>(w: &mut Enc<S>, st: &Stream) -> io::Result<()> {
     // The nodes as they are in memory, without the entries marked deleted.
     w.len(st.nodes.len() as u64)?;
     for (i, node) in st.nodes.iter().enumerate() {
@@ -316,15 +452,12 @@ fn listpack_score(score: f64) -> Vec<u8> {
 /// version (2 bytes) and a CRC64 of everything before it (8 bytes), both
 /// little-endian.
 pub fn dump(value: &Value) -> Vec<u8> {
-    let mut w = Crc {
-        inner: Vec::new(),
-        crc: 0,
-    };
+    let mut w = Enc { out: Vec::new() };
     // Writing to a Vec can't fail.
     let _ = w.byte(value_type(value));
     let _ = write_value(&mut w, value);
     let _ = w.bytes(&(WRITE_VERSION as u16).to_le_bytes());
-    let crc = w.crc;
-    w.inner.extend_from_slice(&crc.to_le_bytes());
-    w.inner
+    let crc = crc64::update(0, &w.out);
+    w.out.extend_from_slice(&crc.to_le_bytes());
+    w.out
 }
