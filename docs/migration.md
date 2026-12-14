@@ -4,7 +4,9 @@ NameoKV reads the reference server's data files and speaks its protocol, so
 moving over means copying a file (or the keys) and pointing clients at a new
 address. Nothing changes in the clients. Moving back works the same way.
 
-Everything here was tried against the reference server 8.6.
+Everything here was tried against the reference server 8.6. Files from
+Redis 8.8-8.12 and Valkey 9 follow those servers' sources; check yours with
+`scripts/rdb_compat.py` (see "From an RDB snapshot").
 
 ## 1. Check that your data fits
 
@@ -13,14 +15,21 @@ can't be loaded yet:
 
 | Data | How to find it on the old server |
 |---|---|
-| Streams | `redis-cli --scan --type stream \| head` |
-| Hash fields with their own TTL (`HEXPIRE`, 7.4+) | `INFO keyspace`: a `subexpiry=` count above 0 |
+| Hash fields with their own TTL (`HEXPIRE`, `HSETEX`; Redis 7.4+, Valkey 9.0+) | Redis: `INFO keyspace`, a `subexpiry=` count above 0; Valkey: `HTTL` on the hashes that use them |
+| Set members with their own TTL (Redis 8.12) | as above (`subexpiry=`) |
+| Arrays (Redis 8.8+), roaring bitmaps (8.12), path hashes (Valkey 9.2) | `redis-cli --scan --type <type> \| head` |
+| Stream entries given back with `XNACK` (Redis 8.8+) | `XPENDING`: entries no consumer owns |
 | Server-side functions | `FUNCTION LIST` |
 | Module data (vector sets, JSON, search, ...) | `MODULE LIST`, and `redis-cli --scan --type vectorset \| head` for vector sets |
 
-If one of these turns up, startup stops with a message naming it (for
-example `unsupported in this version: streams (RDB type 21)`), and the file is
-left untouched.
+If one of these turns up, startup stops with a message naming it and the
+key (for example `unsupported in this version: hash fields with their own
+TTL (HEXPIRE, HSETEX) in key "sessions"`), and the file is left untouched.
+Field and member TTLs that have already passed are no obstacle: those
+fields are dropped while loading, as the old server would have expired
+them, and the startup log counts them. Module data is no obstacle either
+when it is empty (a module loaded but unused) or its module marks it as
+safe to drop.
 
 Also check the old server's commands against
 [commands.md](commands.md): the usual gaps are `SORT`, `FUNCTION`/`FCALL`,
@@ -68,8 +77,21 @@ cp /var/lib/redis/dump.rdb /var/lib/nameokv/dump.rdb
 nameokv-server --dir /var/lib/nameokv
 ```
 
-RDB versions 1 to 13 load (servers from 2.x to 8.x). The startup log says
-how many keys were read and how many had already expired. A dump with keys in
+RDB versions 1 to 17 load (`REDIS0001` to `REDIS0017`: servers from 2.x to
+Redis 8.12), and so do Valkey 9's `VALKEY080` (9.0, 9.1) and `VALKEY081`
+(9.2). A Valkey 9.2 file saved with `rdbcompression lz4` or `zstd` is
+compressed as a whole and doesn't load: set `rdbcompression yes` on the old
+server and `SAVE` again. The startup log says how many keys were read and
+how many had already expired.
+
+To check a server version against this one before moving, run its binary
+through `scripts/rdb_compat.py`: it fills a scratch instance with every type
+and encoding, saves, and compares every key NameoKV reads (from the file
+and by `RESTORE` of `DUMP` payloads) with the old server's replies.
+
+```bash
+python3 scripts/rdb_compat.py /usr/bin/valkey-server --nameokv /usr/bin/nameokv-server
+``` A dump with keys in
 database 20 needs `--databases 21` or more; NameoKV stops rather than drop them.
 
 ### From an AOF directory

@@ -872,7 +872,15 @@ build, not on 0.1.0).
    Not done: `unixsocketgroup` (commented out in the stock file; still a
    bad directive). Next: move ownCloud on hizir off redis:6 once 0.2.0 is
    out.
-2. **Load newer RDB files**: Redis 7.4-8.x (RDB 12-17; Redis 8.12 writes 17)
+2. ~~**Load newer RDB files**~~: done 2026-12-15 (in `[Unreleased]`):
+   RDB 12-17 and `VALKEY080`/`VALKEY081` (Valkey 9.2 writes 81). Compared
+   live (`scripts/rdb_compat.py`) only against Redis 8.6.2, the one at
+   hand; Redis 8.8-8.12 and Valkey 9 formats are covered by files built
+   after their sources in `rdb/newer_tests.rs`. Still to do: run
+   `scripts/rdb_compat.py` against real Redis 8.12 and Valkey 9.0/9.2
+   binaries (Docker or a source build), and against `redis:8` with its
+   bundled modules (their aux data is refused when not empty). Was:
+   Redis 7.4-8.x (RDB 12-17; Redis 8.12 writes 17)
    and Valkey 9 (`VALKEY080` magic, RDB 80). Without it there is no
    migration from a current Redis or Valkey; our glitchtip and immich run
    Valkey 9. Reading only (we keep writing 11, which every one of them

@@ -9,6 +9,25 @@ All notable changes to NameoKV. The format follows
 
 ### Added
 
+- **RDB files and `DUMP` payloads of Redis 7.4-8.12 and Valkey 9 load**
+  (RDB 12-17, `VALKEY080` and `VALKEY081`; 13 was the newest before).
+  New in them and read now: hashes that had field TTLs (Redis types
+  22-25, Valkey's 22), sets with member TTLs (Redis 8.12, types 34-35),
+  streams of Redis 8.6 and 8.8 (types 26-27), Redis 8.10 template hashes
+  (types 29-32 and their template records), the no-evict mark and
+  ignorable module metadata of a key, Valkey's slot import records, and
+  the shorter listpack back-lengths Redis 8.8-8.10 wrote. Type codes past
+  21 mean different things in the two servers' files; the magic (or the
+  `DUMP` version: 80 and up is Valkey) decides. Fields and members whose
+  own TTL has passed are dropped while loading. What NameoKV can't hold
+  yet stops the load with a message naming the key: a live field or
+  member TTL, arrays, roaring bitmaps, path hashes, entries given back
+  with `XNACK`, module metadata that can't be dropped, non-empty module
+  data (naming the module), Valkey's whole-file compression. `RESTORE`
+  replies `ERR unsupported in this version: ...` for those, and accepts
+  a zero checksum as Redis 8 does. An AOF base with a `VALKEY` preamble
+  loads too. `scripts/rdb_compat.py` checks a server's dump and `DUMP`
+  payloads key by key against NameoKV.
 - **Unix socket listener** (`unixsocket`, `unixsocketperm`). The server
   listens on the socket next to TCP (`port 0`: on the socket only), with
   the same connection threads. A stale socket file is replaced at start,
