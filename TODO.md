@@ -571,7 +571,12 @@ compare `nameokv-dev` with the previous build on `getset` and `types`
   startup (10.2 s vs 6.4-8.7; item 8). Next: one hot key (what Redis
   io8 does faster on a single thread: the stripe lock handoff between 8
   threads), and a full run to replace `docs/benchmarks.md`'s first look.
-- One hot key, tried twice and reverted. Profile (SADD+SISMEMBER on one
+- One hot key: done 2026-12-15 (`730ebd9`) with flat combining
+  (`Store::with_stripe`: waiters queue jobs on the stripe, the holder runs
+  them). Laptop `-P 16`: SADD 0.55M -> 1.4M (client-bound; Redis io8
+  1.41M), ZADD 0.28M -> 0.80M (Redis io8 0.42-0.48M). To do on hizir
+  after the soak: types workload against `1231248` and the rivals
+  (memtier isn't client-bound there). Earlier: tried twice and reverted. Profile (SADD+SISMEMBER on one
   key, `-P 16`, 1M members): 2.9 of 8 cores busy, waiters asleep on the
   stripe's futex (`lock_contended` 8.3%, syscalls ~10%). (1) Spinning on
   `try_lock` with backoff before sleeping (`8f27ef1`): 8 cores busy but

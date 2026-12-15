@@ -63,6 +63,12 @@ All notable changes to NameoKV. The format follows
   3.0 GB with 25.3M keys: 18 s in 0.1.0, about 1 s now (Redis 8.6: 19.5
   s). `BGSAVE` and AOF rewrites use the same writer; loading checksums on
   4 threads.
+- **One hot key is no longer a bottleneck.** A command that finds its
+  key's stripe busy queues for the thread holding it, which runs the
+  queue before letting go, instead of sleeping on the lock. Pipelined
+  SADD/SISMEMBER on one key went from 0.53-0.65M to 1.3-1.5M ops/s on a
+  laptop (Redis with 8 I/O threads 1.4-1.5M), ZADD from 0.28M to 0.80M
+  (Redis 0.42-0.48M).
 - **`BGSAVE` no longer stops clients.** It copied the whole keyspace
   under the lock first (3.9 s for 25M keys on a laptop); now the snapshot
   shares the data and a stripe is copied only when it is changed before

@@ -49,8 +49,10 @@ single-threaded Redis. Pipelined `MULTI`/`EXEC`, behind in that run, leads
 since 2026-12-12 (`f581380`, not released yet: 5.8M ops/s against 3.6M for
 Dragonfly; see "Transactions in parallel" below). Loading a large RDB,
 also behind then, takes a sixth of the time since `0c900f4` (1.45 s
-against 6.6-9.1 s; "Loading an RDB in parallel"). It is behind on
-one hot key pipelined and in memory per string key (~20% more than Redis).
+against 6.6-9.1 s; "Loading an RDB in parallel"). One hot key pipelined,
+behind then, ran 1.5-2.8x faster on a laptop since `730ebd9` ("One hot
+key: commands queue for the stripe's holder"; hizir numbers to come). It
+is behind in memory per string key (~20% more than Redis).
 The slow single requests it seemed to have while the keyspace grows were
 the client's, not the server's (see "Latency while the keyspace grows").
 
@@ -224,6 +226,33 @@ raw CSV `bench/compare/results/dev-perf/startup-rivals-0c900f4.csv`:
 
 6.7x the release, 4.6x Dragonfly. On a laptop (M3 Max, 3.0 GB, 25.3M
 keys) 15-19 s became 2.3-2.5 s.
+
+### One hot key: commands queue for the stripe's holder (2026-12-15)
+
+When every connection writes the same key, every command needs the same
+stripe. They used to wait on its mutex: asleep, woken one at a time, the
+key's data moving to each one's core in turn (2-3 of 8 cores busy).
+Holding the lock across a pipeline's commands and spinning on the lock
+both made it slower (2026-12-09). Since `730ebd9` a command that finds
+its stripe taken (one stripe only; commands on several lock as before)
+puts itself in the stripe's queue and waits on a flag of its own; the
+thread holding the stripe runs the queue, oldest first, before letting
+go (flat combining). The key's data stays on one core, the waiting
+threads wake while it keeps working, and a command still sees nothing of
+another half done. Uncontended commands pay one load to see the queue is
+empty: server CPU for the same GET/SET work over 1M keys was unchanged
+(43.0-43.8 s before, 43.1-44.2 s after).
+
+Laptop (M3 Max, the machine busy), 200 connections, `-P 16`, 8 connection
+threads, `redis-benchmark` (which tops out near 1.4M ops/s here, so the
+set commands hit the client's limit), ops/s:
+
+| one key | NameoKV `1231248` | NameoKV `730ebd9` | Redis 8.6 io8 |
+|---|---:|---:|---:|
+| SADD | 0.53-0.57M | 1.33-1.41M | 1.41M |
+| SISMEMBER | 0.65M | 1.41-1.50M | 1.41-1.50M |
+| ZADD | 0.28M | 0.80M | 0.42-0.48M |
+| ZRANGEBYSCORE ... LIMIT 0 10 | 0.26M | 0.57-0.61M | 0.40-0.47M |
 
 ### Saving an RDB in parallel (2026-12-15)
 
