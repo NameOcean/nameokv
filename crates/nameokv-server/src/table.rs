@@ -2,9 +2,10 @@
 //! hashes, sets and the sorted-set index.
 //!
 //! Entries live densely in fixed-size chunks; a slot array of
-//! `(32-bit hash, entry index)` finds them. A slot's home is the top bits
-//! of the hash, collisions go to the next free slot (linear probing, no
-//! wrap-around), and slots stay sorted by hash. That order gives what a
+//! `(32-bit hash, entry index)` finds them. A slot's home is the hash
+//! scaled to the array (`h * homes >> 32`, so any size works and arrays
+//! grow by half, not double), collisions go to the next free slot
+//! (linear probing, no wrap-around), and slots stay sorted by hash. That order gives what a
 //! general-purpose map can't:
 //!
 //! - SCAN in O(COUNT): a cursor is a point in hash space and its home slot
@@ -172,23 +173,23 @@ fn is_free(s: Slot) -> bool {
     s as u32 == 0
 }
 
-/// `2^bits` home slots plus any overflow at the end, sorted by hash.
+/// `homes` home slots plus any overflow at the end, sorted by hash.
 #[derive(Debug, Clone, Default)]
 struct Slots {
     s: Vec<Slot>,
-    bits: u32,
+    homes: usize,
 }
 
 impl Slots {
-    fn new(bits: u32) -> Slots {
+    fn new(homes: usize) -> Slots {
         Slots {
-            s: vec![0; 1 << bits],
-            bits,
+            s: vec![0; homes],
+            homes,
         }
     }
 
     fn homes(&self) -> usize {
-        1 << self.bits
+        self.homes
     }
 
     /// Appends past the last home. A plain `push` on a full array would
@@ -202,11 +203,7 @@ impl Slots {
     }
 
     fn home(&self, h: u32) -> usize {
-        if self.bits == 0 {
-            0
-        } else {
-            (h >> (32 - self.bits)) as usize
-        }
+        ((h as u64 * self.homes as u64) >> 32) as usize
     }
 
     /// The position of the slot with hash `h` whose entry `is` the one.
@@ -279,8 +276,8 @@ impl Slots {
     }
 
     /// Builds slots for already sorted ones.
-    fn build(bits: u32, sorted: impl Iterator<Item = Slot>) -> Slots {
-        let mut t = Slots::new(bits);
+    fn build(homes: usize, sorted: impl Iterator<Item = Slot>) -> Slots {
+        let mut t = Slots::new(homes);
         let mut next = 0;
         for s in sorted {
             // Hash order keeps homes non-decreasing, so each slot goes at
@@ -306,9 +303,11 @@ struct Old {
 }
 
 impl Old {
-    /// Hashes below this live in the new array.
+    /// Hashes below this live in the new array: those whose old home is
+    /// below `next_home` (`h * homes < next_home << 32`).
     fn boundary(&self) -> u64 {
-        (self.next_home as u64) << (32 - self.slots.bits)
+        let homes = self.slots.homes as u64;
+        ((self.next_home as u64) << 32).div_ceil(homes)
     }
 }
 
@@ -426,15 +425,15 @@ impl<T: Keyed> Table<T> {
         }
     }
 
-    /// Starts moving to `2^bits` homes (at once for small arrays).
-    fn resize(&mut self, bits: u32) {
+    /// Starts moving to `homes` homes (at once for small arrays).
+    fn resize(&mut self, homes: usize) {
         self.migrate(usize::MAX);
-        let old = std::mem::replace(&mut self.slots, Slots::new(bits));
+        let old = std::mem::replace(&mut self.slots, Slots::new(homes));
         self.old = Some(Box::new(Old {
             slots: old,
             next_home: 0,
         }));
-        let step = if (1usize << bits) <= SYNC_RESIZE {
+        let step = if homes <= SYNC_RESIZE {
             usize::MAX
         } else {
             MIGRATE_STEP
@@ -456,12 +455,13 @@ impl<T: Keyed> Table<T> {
             .map(|(i, e)| slot(hash32(e.key()), i))
             .collect();
         sorted.sort_unstable();
-        self.slots = Slots::build(Self::bits_for(self.entries.len), sorted.into_iter());
+        self.slots = Slots::build(Self::homes_for(self.entries.len), sorted.into_iter());
     }
 
-    /// Smallest `bits` with room for `n` entries at most 3/4 full.
-    fn bits_for(n: usize) -> u32 {
-        (n * 4 / 3 + 1).next_power_of_two().trailing_zeros()
+    /// Homes for `n` entries: at most 3/4 full, and room to grow by a
+    /// third before the next resize (as after growing by half).
+    fn homes_for(n: usize) -> usize {
+        (n * 4 / 3 + 1) * 3 / 2
     }
 
     /// Adds an entry whose key isn't in the table.
@@ -477,8 +477,10 @@ impl<T: Keyed> Table<T> {
         };
         self.migrate(MIGRATE_STEP);
         self.side_mut(h).place(slot(h, idx));
+        // Full past 3/4: half again as many homes, so a table is 1/2 to
+        // 3/4 full (doubling left it 3/8 to 3/4, ~3 bytes a key more).
         if self.entries.len * 4 > 3 * self.slots.homes() {
-            self.resize(self.slots.bits + 1);
+            self.resize(self.slots.homes() * 3 / 2 + 1);
         }
     }
 
@@ -543,8 +545,8 @@ impl<T: Keyed> Table<T> {
         if n <= LINEAR_MAX / 2 {
             self.old = None;
             self.slots = Slots::default();
-        } else if n * 8 < self.slots.homes() && self.slots.bits > 4 {
-            self.resize(self.slots.bits - 1);
+        } else if n * 8 < self.slots.homes() && self.slots.homes() > 16 {
+            self.resize(self.slots.homes() / 2);
         }
         Some(item)
     }
@@ -725,7 +727,8 @@ mod tests {
         let mut overflowed = 0;
         for t in 0..300 {
             let mut table: Table<(Vec<u8>, u32)> = Table::default();
-            for i in 0..3000u32 {
+            // Sizes from ~1/2 to 3/4 full, so some tables are nearly full.
+            for i in 0..2000 + 7 * t as u32 {
                 table.insert((format!("t{t}-k{i}").into_bytes(), i));
             }
             let homes = table.slots.homes();
