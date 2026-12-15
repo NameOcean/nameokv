@@ -50,7 +50,7 @@ since 2026-12-12 (`f581380`, not released yet: 5.8M ops/s against 3.6M for
 Dragonfly; see "Transactions in parallel" below). Loading a large RDB,
 also behind then, takes a sixth of the time since `0c900f4` (1.45 s
 against 6.6-9.1 s; "Loading an RDB in parallel"). One hot key pipelined,
-behind then, ran 1.5-2.8x faster on a laptop since `730ebd9` ("One hot
+behind then, runs 2.2-2.9x faster on a laptop since `730ebd9` ("One hot
 key: commands queue for the stripe's holder"; hizir numbers to come). It
 is behind in memory per string key (~20% more than Redis).
 The slow single requests it seemed to have while the keyspace grows were
