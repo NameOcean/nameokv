@@ -142,9 +142,13 @@ Steps: KB `runbooks/nameokv-launch.md`.
   nameocean on neo (cache, Django sessions and RQ moved: neo is
   **aarch64**, so `fab dist` now fetches both architectures; neo2 has
   NameoKV installed and off as the standby, failover.py/neo2.py start it on
-  a takeover). Left: rspamd's own Valkey on neo2 (port 6380, Lua-heavy) and
-  emailengine (BullMQ): both on the v0.1.1 build after its soak (TODO.md
-  "Next releases"). Third-party containers (glitchtip, immich: Valkey 9;
+  a takeover). 0.1.1 on all of them since 2026-12-15 (tto-a restarted onto
+  it at 22:20 UTC: `redis_local.py` now restarts a process older than the
+  installed binary). rspamd's own server on neo2 (port 6380, EVALSHA) moved
+  2026-12-15 22:05 UTC on 0.1.1 (nameocean-fwd `nameokv-rspamd`; 21 keys,
+  mail smoke test passed). Left: emailengine (BullMQ), waiting for the
+  CrowdSec ban of the laptop's IP on proxmox3 to end (2026-12-16 ~01:40
+  UTC). Third-party containers (glitchtip, immich: Valkey 9;
   owncloud on hizir: unix socket) wait for v0.2.0 items 1-2. KB:
   `runbooks/nameokv-in-projects.md`.
 - [ ] Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
