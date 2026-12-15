@@ -80,8 +80,7 @@ impl ExpireCondition {
                 _ => {
                     return Err(Frame::error(format!(
                         "ERR Unsupported option {}",
-                        // A line break would end the error reply early.
-                        String::from_utf8_lossy(o).replace(['\r', '\n'], " ")
+                        String::from_utf8_lossy(o)
                     )));
                 }
             }
