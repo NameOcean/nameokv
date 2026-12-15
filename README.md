@@ -50,9 +50,9 @@ musl and mimalloc, no dependencies) and macOS binaries (Apple Silicon and
 Intel), with `SHA256SUMS`:
 
 ```bash
-curl -LO https://github.com/nameocean/nameokv/releases/download/v0.1.0/nameokv-0.1.0-x86_64-unknown-linux-musl.tar.gz
-tar xzf nameokv-0.1.0-x86_64-unknown-linux-musl.tar.gz
-./nameokv-0.1.0-x86_64-unknown-linux-musl/nameokv-server --version
+curl -LO https://github.com/nameocean/nameokv/releases/download/v0.1.1/nameokv-0.1.1-x86_64-unknown-linux-musl.tar.gz
+tar xzf nameokv-0.1.1-x86_64-unknown-linux-musl.tar.gz
+./nameokv-0.1.1-x86_64-unknown-linux-musl/nameokv-server --version
 ```
 
 **Homebrew** (macOS and Linux; Homebrew 7 asks you to trust a tap's formula
