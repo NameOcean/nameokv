@@ -188,7 +188,6 @@ fn expire_errors() {
             "ERR GT and LT options at the same time are not compatible",
         );
         err(&["100", "Bogus"], "ERR Unsupported option Bogus");
-        err(&["100", "a\r\nb"], "ERR Unsupported option a  b");
         // The options are checked before the time.
         err(&["abc", "NX", "XX"], nx);
         assert_eq!(run(&db, &[cmd, "k", "abc", "NX"]), not_integer());

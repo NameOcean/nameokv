@@ -32,6 +32,10 @@ All notable changes to NameoKV. The format follows
 
 ### Fixed
 
+- **A line break in an error or status reply no longer splits it.** Errors
+  that quote an argument (`unknown command`) or come from a script sent it
+  as it was, so the client read the rest as another reply. It is now a
+  space, as in the reference server.
 - **An `EXPIRE` that changes nothing is no longer a write.** On a missing
   key it was logged to the AOF, counted toward snapshots and aborted
   transactions watching the key. A time that overflows is an error in

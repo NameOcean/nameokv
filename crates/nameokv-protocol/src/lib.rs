@@ -303,8 +303,8 @@ impl Frame {
     /// Appends this frame to `out` in RESP3 if `resp3`, else in RESP2.
     pub fn encode(&self, out: &mut Vec<u8>, resp3: bool) {
         match self {
-            Frame::Simple(s) => line(out, b'+', s.as_bytes()),
-            Frame::Error(s) => line(out, b'-', s.as_bytes()),
+            Frame::Simple(s) => text_line(out, b'+', s),
+            Frame::Error(s) => text_line(out, b'-', s.trim_end_matches(['\r', '\n'])),
             Frame::Integer(n) => line(out, b':', n.to_string().as_bytes()),
             Frame::Bulk(b) => blob(out, b'$', b),
             Frame::Null if resp3 => out.extend_from_slice(b"_\r\n"),
@@ -347,7 +347,7 @@ impl Frame {
                 out.extend_from_slice(b"\r\n");
             }
             Frame::Verbatim(text) => blob(out, b'$', text),
-            Frame::BigNumber(n) if resp3 => line(out, b'(', n.as_bytes()),
+            Frame::BigNumber(n) if resp3 => text_line(out, b'(', n),
             Frame::BigNumber(n) => blob(out, b'$', n.as_bytes()),
             Frame::Push(items) => aggregate(out, if resp3 { b'>' } else { b'*' }, items, resp3),
         }
@@ -413,6 +413,22 @@ fn aggregate(out: &mut Vec<u8>, kind: u8, items: &[Frame], resp3: bool) {
     }
 }
 
+/// A line of text that may hold what a client or a script sent: a line
+/// break in it would end the reply early, so each `\r` and `\n` becomes a
+/// space, as in the reference server.
+fn text_line(out: &mut Vec<u8>, kind: u8, text: &str) {
+    out.push(kind);
+    let start = out.len();
+    out.extend_from_slice(text.as_bytes());
+    for b in &mut out[start..] {
+        if matches!(b, b'\r' | b'\n') {
+            *b = b' ';
+        }
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+/// `body` must not hold a line break (see [`text_line`]).
 fn line(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
     out.push(kind);
     out.extend_from_slice(body);
@@ -425,6 +441,17 @@ mod tests {
 
     fn bulk(s: &str) -> Frame {
         Frame::Bulk(s.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn line_breaks_cannot_end_a_reply_early() {
+        let error = Frame::error("ERR no 'a\r\n+OK' here\r\n");
+        assert_eq!(error.to_bytes(), b"-ERR no 'a  +OK' here\r\n");
+        let simple = Frame::Simple("a\nb".into());
+        assert_eq!(simple.to_bytes(), b"+a b\r\n");
+        let mut out = Vec::new();
+        Frame::Array(vec![Frame::BigNumber("1\r2".into()), bulk("a\r\nb")]).encode(&mut out, true);
+        assert_eq!(out, b"*2\r\n(1 2\r\n$4\r\na\r\nb\r\n");
     }
 
     #[test]
