@@ -209,16 +209,16 @@ collections being deleted, RESP3 reply types) is described in the
 | `DEL` | ✅ supported |  |
 | `DUMP` | 🟡 partial | Writes RDB 11 payloads, which servers from 7.2 on load. |
 | `EXISTS` | ✅ supported |  |
-| `EXPIRE` | ✅ supported | `NX`, `XX`, `GT` and `LT` since the release after 0.1.0. |
-| `EXPIREAT` | ✅ supported | `NX`, `XX`, `GT` and `LT` since the release after 0.1.0. |
+| `EXPIRE` | ✅ supported | `NX`, `XX`, `GT` and `LT` since 0.1.1. |
+| `EXPIREAT` | ✅ supported | `NX`, `XX`, `GT` and `LT` since 0.1.1. |
 | `EXPIRETIME` | ✅ supported |  |
 | `KEYS` | ✅ supported |  |
 | `MIGRATE` | ❌ missing | Moving keys between servers: use `DUMP`/`RESTORE`. |
 | `MOVE` | ✅ supported |  |
 | `OBJECT` | 🟡 partial | `OBJECT FREQ`: Needs an LFU `maxmemory-policy`, as on the reference server. |
 | `PERSIST` | ✅ supported |  |
-| `PEXPIRE` | ✅ supported | `NX`, `XX`, `GT` and `LT` since the release after 0.1.0. |
-| `PEXPIREAT` | ✅ supported | `NX`, `XX`, `GT` and `LT` since the release after 0.1.0. |
+| `PEXPIRE` | ✅ supported | `NX`, `XX`, `GT` and `LT` since 0.1.1. |
+| `PEXPIREAT` | ✅ supported | `NX`, `XX`, `GT` and `LT` since 0.1.1. |
 | `PEXPIRETIME` | ✅ supported |  |
 | `PTTL` | ✅ supported |  |
 | `RANDOMKEY` | ✅ supported |  |

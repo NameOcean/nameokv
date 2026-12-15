@@ -869,13 +869,16 @@ thread is quiet), so the order below is "what blocks the next team trying
 NameoKV on an existing setup", plus the two non-project servers of ours
 that still can't move.
 
-**v0.1.1 (patch, from `main` as it is):** the Lua number precision and
-`*SCAN` COUNT fixes (BullMQ's own suite passes only with them), EXEC on the
-shared path, parallel RDB load. Gate: the 24-hour soak of release run
-49397797325 (`05ad180`) on hizir, started 2026-12-14 21:44 UTC (log
-`/opt/kvbench/logs/soak-2026-12-14-214420.log`). Then tag, `fab dist`, and
-`fab setup-redis` in every project (rspamd and emailengine move on this
-build, not on 0.1.0).
+**v0.1.1: released 2026-12-15** from branch `release-0.1.1`, not from
+`main`: `05ad180` (Lua number precision and `*SCAN` COUNT fixes, EXEC on the
+shared path, parallel RDB load) plus the `EXPIRE` options (`ab8792b`) and the
+line break fix (`4c67cae`). Tagged on the user's word before the 24-hour soak
+of `05ad180` (release run 49397797325) ended; it was clean at 18.8 h. Check
+its end (2026-12-15 ~21:45 UTC, hizir
+`/opt/kvbench/logs/soak-2026-12-14-214420.log`). neo runs 0.1.1 since
+2026-12-15. Left: `fab setup-redis` in the other projects (`dist/` holds
+0.1.1), rspamd and emailengine. Everything else in `[Unreleased]` has had no
+soak yet.
 
 **v0.2.0, in this order:**
 1. ~~**Unix socket listener** (`unixsocket`, `unixsocketperm`)~~: done

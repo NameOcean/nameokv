@@ -28,10 +28,6 @@ All notable changes to NameoKV. The format follows
   a zero checksum as Redis 8 does. An AOF base with a `VALKEY` preamble
   loads too. `scripts/rdb_compat.py` checks a server's dump and `DUMP`
   payloads key by key against NameoKV.
-- **`NX`, `XX`, `GT` and `LT` on `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
-  `PEXPIREAT`**, with the reference server's replies and errors. They
-  were refused with `wrong number of arguments`. The AOF gets only
-  deadlines that were set, as absolute times without the condition.
 - **Unix socket listener** (`unixsocket`, `unixsocketperm`). The server
   listens on the socket next to TCP (`port 0`: on the socket only), with
   the same connection threads. A stale socket file is replaced at start,
@@ -54,19 +50,6 @@ All notable changes to NameoKV. The format follows
   table slot arrays grow by half instead of doubling. 2M keys with 32 B
   values: 122 -> 103 bytes per key by `used_memory` (Redis 94); with 8 B
   values 98 -> 71 (Redis 62). No measurable cost in speed.
-- **Transactions run in parallel.** `EXEC` locks only the stripes of the
-  transaction's keys and watched keys instead of the whole keyspace, when
-  every queued command names its keys in its arguments; `WATCH` and
-  `UNWATCH` no longer take the keyspace. Pipelined `MULTI`/`EXEC` went
-  from 1.33M to 5.80M ops/s on 8 cores (Dragonfly 3.64M, Valkey with 8
-  I/O threads 2.56M); see docs/benchmarks.md. Transactions with
-  keyspace-wide commands, scripts, blocking commands or `SELECT` still run
-  alone. `EXEC`'s time now shows in `INFO commandstats`.
-- **Large RDB files load in parallel.** Keys are decoded on one thread
-  and inserted by up to 8 workers, and the checksum is computed meanwhile
-  (eight bytes per step, which speeds up `SAVE` too). A 2.4 GB RDB with
-  20M keys loads in 1.45 s instead of 9.8 s (Redis 7.9 s, Dragonfly
-  6.6 s).
 - **`SAVE` is parallel.** Each stripe is encoded and checksummed on one
   of up to 8 threads and the CRCs are combined; the file is the same.
   3.0 GB with 25.3M keys: 18 s in 0.1.0, about 1 s now (Redis 8.6: 19.5
@@ -87,6 +70,36 @@ All notable changes to NameoKV. The format follows
 
 ### Fixed
 
+- **`SHUTDOWN` removes the pid file.** Only a signal did; the command
+  exited without it.
+
+## [0.1.1] - 2026-12-15
+
+### Added
+
+- **`NX`, `XX`, `GT` and `LT` on `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
+  `PEXPIREAT`**, with the reference server's replies and errors. They
+  were refused with `wrong number of arguments`. The AOF gets only
+  deadlines that were set, as absolute times without the condition.
+
+### Changed
+
+- **Transactions run in parallel.** `EXEC` locks only the stripes of the
+  transaction's keys and watched keys instead of the whole keyspace, when
+  every queued command names its keys in its arguments; `WATCH` and
+  `UNWATCH` no longer take the keyspace. Pipelined `MULTI`/`EXEC` went
+  from 1.33M to 5.80M ops/s on 8 cores (Dragonfly 3.64M, Valkey with 8
+  I/O threads 2.56M); see docs/benchmarks.md. Transactions with
+  keyspace-wide commands, scripts, blocking commands or `SELECT` still run
+  alone. `EXEC`'s time now shows in `INFO commandstats`.
+- **Large RDB files load in parallel.** Keys are decoded on one thread
+  and inserted by up to 8 workers, and the checksum is computed meanwhile
+  (eight bytes per step, which speeds up `SAVE` too). A 2.4 GB RDB with
+  20M keys loads in 1.45 s instead of 9.8 s (Redis 7.9 s, Dragonfly
+  6.6 s).
+
+### Fixed
+
 - **A line break in an error or status reply no longer splits it.** Errors
   that quote an argument (`unknown command`) or come from a script sent it
   as it was, so the client read the rest as another reply. It is now a
@@ -97,8 +110,6 @@ All notable changes to NameoKV. The format follows
   `PEXPIRE` too, and the error names the command that was called.
 - **`PEXPIRETIME` and saved deadlines are exact.** They could come back
   1 ms early, and `EXPIRETIME` a whole second.
-- **`SHUTDOWN` removes the pid file.** Only a signal did; the command
-  exited without it.
 - **Numbers passed from Lua to `redis.call` keep their precision.** They
   were converted with Lua's `%.14g`, so `1797122799835123` became
   `1.7971227998351e+15`; now a whole number is written as an integer and

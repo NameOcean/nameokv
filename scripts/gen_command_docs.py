@@ -40,7 +40,7 @@ PARTIAL = {
 # Notes on fully supported commands.
 NOTES = {}
 for _c in ("EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"):
-    NOTES[_c] = "`NX`, `XX`, `GT` and `LT` since the release after 0.1.0."
+    NOTES[_c] = "`NX`, `XX`, `GT` and `LT` since 0.1.1."
 
 # Why single commands are missing (the rest are self-explanatory or listed
 # per group below).
