@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::sharded::{ReadGuard, ShardedRwLock, WriteGuard};
@@ -644,7 +644,32 @@ struct Stripe {
     /// is the only reference to its data.
     shared: AtomicBool,
     part: std::cell::UnsafeCell<Arc<Part>>,
+    /// Commands waiting for this stripe, for whoever holds it to run
+    /// ([`Store::with_stripe`]); a stack, newest first.
+    queue: AtomicPtr<Job>,
 }
+
+/// A command waiting for its stripe, on the waiting thread's stack: the
+/// thread holding the stripe runs it, so one hot key's data stays on one
+/// core while the waiters' wake-ups happen off the critical path (flat
+/// combining). Holding the lock across a pipeline's commands, or
+/// spinning on the lock, both made a hot key slower (2026-12-09).
+struct Job {
+    next: *mut Job,
+    /// The command, its lifetime erased: its thread waits until `done`.
+    run: *mut (dyn for<'v> FnMut(&mut StripeView<'v>) + Send),
+    /// The command's panic, to resume on its own thread.
+    panic: Option<Box<dyn std::any::Any + Send>>,
+    done: AtomicBool,
+    waiter: std::thread::Thread,
+}
+
+/// Spins (checking its job) before a waiter parks: long enough for a
+/// combiner's round, short next to a wake-up.
+const JOB_SPINS: u32 = 4000;
+/// Rounds of the queue a combiner runs before letting go, so its own
+/// connection isn't kept waiting forever.
+const COMBINE_ROUNDS: usize = 16;
 
 impl Stripe {
     /// The part to read. SAFETY: as for any access (see above).
@@ -699,6 +724,7 @@ impl Default for Store {
             stripes: (0..STRIPES)
                 .map(|_| Stripe {
                     lock: Mutex::new(()),
+                    queue: AtomicPtr::new(std::ptr::null_mut()),
                     shared: AtomicBool::new(true),
                     part: std::cell::UnsafeCell::new(Arc::clone(&empty)),
                 })
@@ -722,6 +748,7 @@ impl Clone for Store {
                     s.shared.store(true, Ordering::Relaxed);
                     Stripe {
                         lock: Mutex::new(()),
+                        queue: AtomicPtr::new(std::ptr::null_mut()),
                         shared: AtomicBool::new(true),
                         // SAFETY: see above.
                         part: std::cell::UnsafeCell::new(Arc::clone(unsafe { &*s.part.get() })),
@@ -790,6 +817,152 @@ impl Store {
             mask,
             _one: one,
             _many: guards,
+        }
+    }
+
+    /// Runs `f` with stripe `i` locked, for a command running with the
+    /// keyspace held shared. If another thread holds the stripe, `f` waits
+    /// in the stripe's queue and that thread runs it; whoever gets the
+    /// stripe runs the queue before letting go. `f` may run on another
+    /// thread, while this one waits.
+    pub fn with_stripe<F: for<'v> FnMut(&mut StripeView<'v>) + Send>(&self, i: usize, mut f: F) {
+        let stripe = &self.stripes[i];
+        if let Some(mut view) = self.try_stripe(i) {
+            f(&mut view);
+            self.combine(i, view);
+            return;
+        }
+        let run: &mut (dyn for<'v> FnMut(&mut StripeView<'v>) + Send) = &mut f;
+        let mut job = Job {
+            next: std::ptr::null_mut(),
+            // SAFETY: only the lifetime changes; this function returns
+            // only once the job is done, so `f` outlives every use.
+            run: unsafe {
+                std::mem::transmute::<_, *mut (dyn for<'v> FnMut(&mut StripeView<'v>) + Send)>(run)
+            },
+            panic: None,
+            done: AtomicBool::new(false),
+            waiter: std::thread::current(),
+        };
+        let job_ptr: *mut Job = &mut job;
+        let mut head = stripe.queue.load(Ordering::Relaxed);
+        loop {
+            job.next = head;
+            match stripe.queue.compare_exchange_weak(
+                head,
+                job_ptr,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(h) => head = h,
+            }
+        }
+        // Pairs with the fence in `combine` after unlocking: either the
+        // holder sees this job when it looks again, or the try below sees
+        // the stripe free.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // Try the stripe right after queueing (see the fence), then now and
+        // again: a holder that doesn't run queues (several stripes locked)
+        // or stopped after `COMBINE_ROUNDS` leaves jobs behind.
+        let mut try_now = true;
+        let mut spins = 0;
+        loop {
+            // SAFETY: `job` stays put until done; combiners only set
+            // `done` (Release) after writing `panic`.
+            if unsafe { (*job_ptr).done.load(Ordering::Acquire) } {
+                if let Some(p) = unsafe { (*job_ptr).panic.take() } {
+                    std::panic::resume_unwind(p);
+                }
+                return;
+            }
+            if try_now {
+                if let Some(view) = self.try_stripe(i) {
+                    self.combine(i, view);
+                    continue;
+                }
+            }
+            if spins < JOB_SPINS {
+                spins += 1;
+                try_now = spins % 512 == 0;
+                std::hint::spin_loop();
+            } else {
+                std::thread::park_timeout(Duration::from_micros(50));
+                try_now = true;
+            }
+        }
+    }
+
+    fn try_stripe(&self, i: usize) -> Option<StripeView<'_>> {
+        let g = match self.stripes[i].lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(StripeView {
+            store: self,
+            mask: StripeMask::of(i),
+            _one: Some(g),
+            _many: Vec::new(),
+        })
+    }
+
+    /// Runs the jobs queued on stripe `i` (held through `view`), oldest
+    /// first, then lets go of it; looks again after unlocking (see
+    /// `with_stripe`).
+    fn combine<'s>(&'s self, i: usize, mut view: StripeView<'s>) {
+        let queue = &self.stripes[i].queue;
+        loop {
+            let mut emptied = false;
+            for _ in 0..COMBINE_ROUNDS {
+                // A plain load first: usually nothing is queued, and a
+                // swap would write the stripe's line every command.
+                let mut head = if queue.load(Ordering::Relaxed).is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    queue.swap(std::ptr::null_mut(), Ordering::Acquire)
+                };
+                if head.is_null() {
+                    emptied = true;
+                    break;
+                }
+                let mut list: *mut Job = std::ptr::null_mut();
+                while !head.is_null() {
+                    // SAFETY: queued jobs are alive until marked done.
+                    let next = unsafe { (*head).next };
+                    unsafe { (*head).next = list };
+                    list = head;
+                    head = next;
+                }
+                while !list.is_null() {
+                    // SAFETY: as above; after `done` is set the job may be
+                    // gone, so everything is read before.
+                    let job = unsafe { &mut *list };
+                    list = job.next;
+                    let run = job.run;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: the job's thread waits for `done`.
+                        unsafe { (*run)(&mut view) }
+                    }));
+                    job.panic = result.err();
+                    let waiter = job.waiter.clone();
+                    job.done.store(true, Ordering::Release);
+                    waiter.unpark();
+                }
+            }
+            drop(view);
+            // Stopped at the round limit: let the waiters take a turn.
+            if !emptied {
+                return;
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if queue.load(Ordering::Relaxed).is_null() {
+                return;
+            }
+            match self.try_stripe(i) {
+                Some(v) => view = v,
+                None => return,
+            }
         }
     }
 
@@ -1706,6 +1879,81 @@ impl Shared<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads hammering one stripe through `with_stripe`: every command
+    /// runs exactly once, whichever thread runs it, and each thread's
+    /// commands run in its own order.
+    #[test]
+    fn with_stripe_runs_every_queued_command_once() {
+        let store = Store::default();
+        let i = stripe_of(b"hot");
+        let threads = 8;
+        let per = 20_000;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let store = &store;
+                s.spawn(move || {
+                    for n in 0..per {
+                        let mut seen = None;
+                        store.with_stripe(i, |v| {
+                            // One shared counter and one per thread, both
+                            // on the hot key's stripe.
+                            let total = v.get(b"hot").map_or(0, |e| match &e.value {
+                                Value::Str(b) => {
+                                    std::str::from_utf8(b).unwrap().parse::<u64>().unwrap()
+                                }
+                                _ => unreachable!(),
+                            });
+                            v.set(
+                                b"hot".to_vec(),
+                                Entry::new(Value::Str((total + 1).to_string().into_bytes())),
+                            );
+                            seen = Some(total);
+                        });
+                        assert!(seen.is_some(), "thread {t} command {n} didn't run");
+                    }
+                });
+            }
+        });
+        let mut store = store;
+        let total = match &store.get(b"hot").unwrap().value {
+            Value::Str(b) => String::from_utf8(b.to_vec()).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(total, (threads * per).to_string());
+    }
+
+    /// A command that panics on another thread's turn panics in its own.
+    #[test]
+    fn with_stripe_panics_on_the_callers_thread() {
+        let store = Store::default();
+        let i = 7;
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let store = &store;
+            let stop = &stop;
+            // Keeps the stripe busy so the others queue.
+            s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    store.with_stripe(i, |_| std::thread::yield_now());
+                }
+            });
+            let panicked = (0..200)
+                .filter(|n| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        store.with_stripe(i, |_| {
+                            if n % 2 == 0 {
+                                panic!("command {n}");
+                            }
+                        })
+                    }))
+                    .is_err()
+                })
+                .count();
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(panicked, 100);
+        });
+    }
 
     #[test]
     fn stripes_and_parts_keep_to_their_cache_lines() {

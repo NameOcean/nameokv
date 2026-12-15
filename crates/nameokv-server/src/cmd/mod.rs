@@ -42,7 +42,7 @@ use std::sync::atomic::Ordering;
 
 use nameokv_protocol::Frame;
 
-use crate::db::{Db, Entry, Keys, Keyspace, Value};
+use crate::db::{Db, Entry, Keys, Keyspace, StripeView, Value};
 use crate::pubsub::Client;
 
 /// What the connection should do after a command.
@@ -546,24 +546,36 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
     let shared = db.shared();
     let store = shared.store(current)?;
     let start = crate::clock::mono_ns();
-    let mut keys = store.lock_stripes(mask);
-    crate::clock::begin_command();
-    let reply = dispatch(name, a, &mut keys, p);
-    crate::clock::end_command();
-    if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
-        p.record_write();
-        let signals = shared.signals();
-        touched_keys(name, a, |k| signals.touch(current, k));
-        if let Some(aof) = p.aof() {
-            for entry in aof_entries(name, a, &reply) {
-                // Still holding the key's stripe: writes to one key are
-                // logged in the order they ran (other keys' order doesn't
-                // change what replay builds).
-                aof.feed(current, &entry);
+    let signals = shared.signals();
+    // Everything that needs the stripes held; it may run on the thread
+    // that holds a single stripe when this one finds it taken
+    // (`Store::with_stripe`), so it uses nothing of the client's.
+    let locked = |keys: &mut StripeView| {
+        crate::clock::begin_command();
+        let reply = dispatch(name, a, keys, p);
+        crate::clock::end_command();
+        if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
+            p.record_write();
+            touched_keys(name, a, |k| signals.touch(current, k));
+            if let Some(aof) = p.aof() {
+                for entry in aof_entries(name, a, &reply) {
+                    // Still holding the key's stripe: writes to one key are
+                    // logged in the order they ran (other keys' order
+                    // doesn't change what replay builds).
+                    aof.feed(current, &entry);
+                }
             }
         }
-    }
-    drop(keys);
+        reply
+    };
+    let reply = if mask.len() == 1 {
+        let mut reply = None;
+        let i = mask.iter().next().expect("one stripe");
+        store.with_stripe(i, |keys| reply = Some(locked(keys)));
+        reply.expect("the stripe's command ran")
+    } else {
+        locked(&mut store.lock_stripes(mask))
+    };
     let pending = shared.signals().pending();
     drop(shared);
     if pending {
