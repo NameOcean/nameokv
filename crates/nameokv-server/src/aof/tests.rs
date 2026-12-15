@@ -546,6 +546,84 @@ fn shared_path_scripts_are_logged_as_their_effects() {
     assert_eq!(get(&mut ks, "u").as_deref(), Some("v"));
 }
 
+/// `EXPIRE` options: only what changed is logged, without the condition,
+/// on every path a command can run on.
+#[test]
+fn logs_conditional_expiries() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("expireoptions");
+    let config = Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    };
+    let db = Db::with_config(config.clone());
+    crate::persist::load_on_startup(&db).unwrap();
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut run = |parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+        match cmd::execute(frame, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (at, later) = ("4102444800000", "4102444805000");
+    run(&["SET", "k", "v"]);
+    let unmet: &[&[&str]] = &[
+        &["PEXPIREAT", "k", later, "NX"],
+        &["EXPIRE", "k", "10", "GT"],
+        &["PEXPIREAT", "k", later, "LT"],
+        &["EXPIRE", "missing", "10"],
+    ];
+    assert_eq!(run(&["PEXPIREAT", "k", at, "NX"]), Frame::Integer(1));
+    for c in unmet {
+        assert_eq!(run(c), Frame::Integer(0), "{c:?}");
+    }
+    // EXEC with the keyspace shared, then exclusively (DBSIZE).
+    for whole in [false, true] {
+        run(&["MULTI"]);
+        for c in unmet {
+            run(c);
+        }
+        if whole {
+            run(&["DBSIZE"]);
+        }
+        run(&["PEXPIREAT", "k", at, "XX"]);
+        run(&["EXEC"]);
+    }
+    // Scripts, on the shared and on the exclusive path.
+    for script in [
+        "return redis.call('EXPIRE', KEYS[1], 10, 'NX')",
+        "redis.call('DBSIZE') return redis.call('EXPIRE', KEYS[1], 10, 'NX')",
+    ] {
+        assert_eq!(run(&["EVAL", script, "1", "k"]), Frame::Integer(0));
+    }
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    for option in ["NX", "XX", "GT", "LT"] {
+        assert!(!text.contains(&format!("\r\n{option}\r\n")), "{text}");
+    }
+    assert_eq!(text.matches("PEXPIREAT").count(), 3, "{text}");
+    assert!(!text.contains(later) && !text.contains("missing"), "{text}");
+    drop(db);
+    let (mut ks, _) = load(&tmp.0.join("appendonlydir"), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    let deadline = ks.db(0).get(b"k").unwrap().expires_at().unwrap();
+    assert_eq!(
+        crate::clock::instant_to_unix_ms(deadline).to_string(),
+        at,
+        "the deadline survives a replay"
+    );
+}
+
 #[test]
 fn upgrades_a_single_file_aof() {
     // Plain commands, as written by servers before 7.0.

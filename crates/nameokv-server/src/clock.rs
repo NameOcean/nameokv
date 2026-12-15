@@ -154,7 +154,9 @@ pub fn instant_from_unix(at: Duration) -> Instant {
     }
 }
 
-/// The Unix time in milliseconds of a monotonic instant.
+/// The Unix time in milliseconds of a monotonic instant. Rounded, not
+/// truncated: deadlines are whole milliseconds, but going through two
+/// clocks and back can come out some microseconds early.
 pub fn instant_to_unix_ms(at: Instant) -> u64 {
     let now = Instant::now();
     let unix = unix_now();
@@ -163,5 +165,5 @@ pub fn instant_to_unix_ms(at: Instant) -> u64 {
     } else {
         unix.saturating_sub(now - at)
     };
-    unix_at.as_millis() as u64
+    (unix_at + Duration::from_micros(500)).as_millis() as u64
 }

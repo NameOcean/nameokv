@@ -28,6 +28,10 @@ All notable changes to NameoKV. The format follows
   a zero checksum as Redis 8 does. An AOF base with a `VALKEY` preamble
   loads too. `scripts/rdb_compat.py` checks a server's dump and `DUMP`
   payloads key by key against NameoKV.
+- **`NX`, `XX`, `GT` and `LT` on `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
+  `PEXPIREAT`**, with the reference server's replies and errors. They
+  were refused with `wrong number of arguments`. The AOF gets only
+  deadlines that were set, as absolute times without the condition.
 - **Unix socket listener** (`unixsocket`, `unixsocketperm`). The server
   listens on the socket next to TCP (`port 0`: on the socket only), with
   the same connection threads. A stale socket file is replaced at start,
@@ -83,6 +87,12 @@ All notable changes to NameoKV. The format follows
 
 ### Fixed
 
+- **An `EXPIRE` that changes nothing is no longer a write.** On a missing
+  key it was logged to the AOF, counted toward snapshots and aborted
+  transactions watching the key. A time that overflows is an error in
+  `PEXPIRE` too, and the error names the command that was called.
+- **`PEXPIRETIME` and saved deadlines are exact.** They could come back
+  1 ms early, and `EXPIRETIME` a whole second.
 - **`SHUTDOWN` removes the pid file.** Only a signal did; the command
   exited without it.
 - **Numbers passed from Lua to `redis.call` keep their precision.** They

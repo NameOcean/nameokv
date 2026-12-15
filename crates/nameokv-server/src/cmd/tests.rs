@@ -106,6 +106,126 @@ fn keys_and_expiry() {
 }
 
 #[test]
+fn expire_options() {
+    let db = Db::new();
+    let int = |parts: &[&str], n: i64| assert_eq!(run(&db, parts), Frame::Integer(n), "{parts:?}");
+    for (cmd, ttl, unit) in [("EXPIRE", "TTL", 1), ("PEXPIRE", "TTL", 1000)] {
+        let t = |secs: i64| (secs * unit).to_string();
+        run(&db, &["SET", "k", "v"]);
+        // Without a TTL: as if it were infinite.
+        int(&[cmd, "k", &t(100), "XX"], 0);
+        int(&[cmd, "k", &t(100), "GT"], 0);
+        int(&[cmd, "k", &t(100), "XX", "LT"], 0);
+        int(&[ttl, "k"], -1);
+        int(&[cmd, "k", &t(100), "LT"], 1);
+        int(&[ttl, "k"], 100);
+        // With one.
+        int(&[cmd, "k", &t(200), "nx"], 0);
+        int(&[cmd, "k", &t(200), "lt"], 0);
+        int(&[cmd, "k", &t(50), "gt"], 0);
+        int(&[ttl, "k"], 100);
+        int(&[cmd, "k", &t(200), "XX", "GT"], 1);
+        int(&[ttl, "k"], 200);
+        int(&[cmd, "k", &t(150), "LT", "XX", "LT"], 1);
+        int(&[ttl, "k"], 150);
+        int(&[cmd, "k", &t(300), "XX"], 1);
+        int(&[ttl, "k"], 300);
+        run(&db, &["PERSIST", "k"]);
+        int(&[cmd, "k", &t(100), "NX"], 1);
+        int(&[ttl, "k"], 100);
+        // A time in the past deletes the key, if the condition is met.
+        int(&[cmd, "k", "-1", "NX"], 0);
+        int(&[cmd, "k", "-1", "GT"], 0);
+        int(&["EXISTS", "k"], 1);
+        int(&[cmd, "k", "-1", "LT"], 1);
+        int(&["EXISTS", "k"], 0);
+        for option in ["NX", "XX", "GT", "LT"] {
+            int(&[cmd, "k", &t(100), option], 0);
+        }
+    }
+
+    // The same absolute deadline is neither greater nor less.
+    let at = (crate::clock::unix_now().as_secs() + 1000) as i64;
+    for (cmd, read, unit) in [
+        ("EXPIREAT", "EXPIRETIME", 1),
+        ("PEXPIREAT", "PEXPIRETIME", 1000),
+    ] {
+        let t = |secs: i64| ((at + secs) * unit).to_string();
+        run(&db, &["SET", "k", "v"]);
+        int(&[cmd, "k", &t(0), "GT"], 0);
+        int(&[cmd, "k", &t(0), "NX"], 1);
+        int(&[cmd, "k", &t(5), "NX"], 0);
+        for _ in 0..200 {
+            int(&[cmd, "k", &t(0), "GT"], 0);
+            int(&[cmd, "k", &t(0), "LT"], 0);
+        }
+        int(&[cmd, "k", &t(5), "GT"], 1);
+        int(&[read, "k"], (at + 5) * unit);
+        int(&[cmd, "k", &t(1), "LT"], 1);
+        int(&[read, "k"], (at + 1) * unit);
+        int(&[cmd, "k", "1", "GT"], 0);
+        int(&[cmd, "k", "1", "XX"], 1);
+        int(&["EXISTS", "k"], 0);
+    }
+}
+
+#[test]
+fn expire_errors() {
+    let db = Db::new();
+    run(&db, &["SET", "k", "v"]);
+    for cmd in ["EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"] {
+        let err = |rest: &[&str], msg: &str| {
+            let parts = [&[cmd, "k"], rest].concat();
+            assert_eq!(run(&db, &parts), Frame::error(msg), "{parts:?}");
+        };
+        let nx = "ERR NX and XX, GT or LT options at the same time are not compatible";
+        err(&["100", "NX", "XX"], nx);
+        err(&["100", "GT", "NX"], nx);
+        err(&["100", "NX", "LT"], nx);
+        err(&["100", "NX", "GT", "LT"], nx);
+        err(
+            &["100", "GT", "XX", "LT"],
+            "ERR GT and LT options at the same time are not compatible",
+        );
+        err(&["100", "Bogus"], "ERR Unsupported option Bogus");
+        err(&["100", "a\r\nb"], "ERR Unsupported option a  b");
+        // The options are checked before the time.
+        err(&["abc", "NX", "XX"], nx);
+        assert_eq!(run(&db, &[cmd, "k", "abc", "NX"]), not_integer());
+        assert_eq!(run(&db, &[cmd, "k"]), wrong_args(cmd.as_bytes()));
+        let max = i64::MAX.to_string();
+        if cmd != "PEXPIREAT" {
+            err(
+                &[&max, "NX"],
+                &format!(
+                    "ERR invalid expire time in '{}' command",
+                    cmd.to_lowercase()
+                ),
+            );
+        }
+    }
+    assert_eq!(run(&db, &["TTL", "k"]), Frame::Integer(-1));
+}
+
+#[test]
+fn unmet_expire_is_not_a_write() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    let mut exec_after = |touch: &[&str]| {
+        run(&db, &["SET", "k", "v", "EX", "100"]);
+        run_as(&db, &mut c, &["WATCH", "k"]);
+        run(&db, touch);
+        run_as(&db, &mut c, &["MULTI"]);
+        run_as(&db, &mut c, &["PING"]);
+        run_as(&db, &mut c, &["EXEC"])
+    };
+    let ran = Frame::Array(vec![Frame::Simple("PONG".into())]);
+    assert_eq!(exec_after(&["EXPIRE", "k", "200", "NX"]), ran);
+    assert_eq!(exec_after(&["EXPIRE", "k", "50", "GT"]), ran);
+    assert_ne!(exec_after(&["EXPIRE", "k", "200", "GT"]), ran);
+}
+
+#[test]
 fn strings_misc() {
     let db = Db::new();
     assert_eq!(run(&db, &["APPEND", "a", "foo"]), Frame::Integer(3));
@@ -737,6 +857,17 @@ fn aof_forms_are_deterministic() {
     assert_eq!(n[3], b"PXAT");
     let n = normalize(args(&["pexpire", "k", "5"]));
     assert_eq!(n[0], b"PEXPIREAT");
+    let n = normalize(args(&["EXPIRE", "k", "5", "NX"]));
+    assert_eq!((&n[0][..], &n[3][..]), (&b"PEXPIREAT"[..], &b"NX"[..]));
+    assert_eq!(
+        aof_entry(
+            b"PEXPIREAT",
+            &args(&["PEXPIREAT", "k", "5", "NX"]),
+            &Frame::Integer(1)
+        ),
+        Some(args(&["PEXPIREAT", "k", "5"])),
+        "a met condition is not logged"
+    );
     let n = normalize(args(&["GET", "k"]));
     assert_eq!(n, args(&["GET", "k"]));
     let n = normalize(args(&["SETEX", "k", "0", "v"]));

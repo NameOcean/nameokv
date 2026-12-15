@@ -452,7 +452,7 @@ fn note_locked_write(
     db: &Db,
     client: &mut Client,
 ) {
-    if matches!(reply, Frame::Error(_)) || is_plain_read(name, a) {
+    if !wrote(name, a, reply) {
         return;
     }
     let p = db.persistence();
@@ -554,7 +554,7 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
         crate::clock::begin_command();
         let reply = dispatch(name, a, keys, p);
         crate::clock::end_command();
-        if flags & WRITE != 0 && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
+        if flags & WRITE != 0 && wrote(name, a, &reply) {
             p.record_write();
             touched_keys(name, a, |k| signals.touch(current, k));
             if let Some(aof) = p.aof() {
@@ -652,6 +652,18 @@ fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
 fn touched_keys(name: &[u8], a: &Args, f: impl FnMut(&[u8])) {
     if name != b"XREADGROUP" {
         written_keys(name, a, f);
+    }
+}
+
+/// Whether a write command that replied `reply` counts as a write: it is
+/// then counted, logged and seen by `WATCH`. Not if it failed, only read,
+/// or is an `EXPIRE` that changed nothing (no such key, or its `NX`, `XX`,
+/// `GT` or `LT` condition wasn't met).
+fn wrote(name: &[u8], a: &Args, reply: &Frame) -> bool {
+    match (name, reply) {
+        (_, Frame::Error(_)) => false,
+        (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", Frame::Integer(0)) => false,
+        _ => !is_plain_read(name, a),
     }
 }
 
@@ -755,10 +767,10 @@ fn dispatch(
         b"EXISTS" => arity(a, 2, ANY, |a| keys::exists(s, a)),
         b"TYPE" => arity(a, 2, 2, |a| keys::type_of(s, a)),
         b"KEYS" => arity(a, 2, 2, |a| keys::keys(s, a)),
-        b"EXPIRE" => arity(a, 3, 3, |a| keys::expire(s, a, 1000)),
-        b"PEXPIRE" => arity(a, 3, 3, |a| keys::expire(s, a, 1)),
-        b"EXPIREAT" => arity(a, 3, 3, |a| keys::expire_at(s, a, 1000)),
-        b"PEXPIREAT" => arity(a, 3, 3, |a| keys::expire_at(s, a, 1)),
+        b"EXPIRE" => arity(a, 3, ANY, |a| keys::expire(s, a, 1000, unix_ms())),
+        b"PEXPIRE" => arity(a, 3, ANY, |a| keys::expire(s, a, 1, unix_ms())),
+        b"EXPIREAT" => arity(a, 3, ANY, |a| keys::expire(s, a, 1000, 0)),
+        b"PEXPIREAT" => arity(a, 3, ANY, |a| keys::expire(s, a, 1, 0)),
         b"EXPIRETIME" => arity(a, 2, 2, |a| keys::expire_time(s, a, 1000)),
         b"PEXPIRETIME" => arity(a, 2, 2, |a| keys::expire_time(s, a, 1)),
         b"TTL" => arity(a, 2, 2, |a| keys::ttl(s, a, 1000)),
@@ -922,6 +934,9 @@ fn aof_entry(name: &[u8], args: &Args, reply: &Frame) -> Option<Vec<Vec<u8>>> {
             ]);
         }
         (b"SPOP", _) => {}
+        // Its condition was met (`wrote`): replay sets the deadline
+        // whatever the key's state is by then.
+        (b"EXPIREAT" | b"PEXPIREAT", _) => return Some(args[..3].to_vec()),
         // The ID that was used: replay must not pick another.
         (b"XADD", Frame::Bulk(id)) => {
             let mut entry = args.to_vec();
@@ -973,7 +988,7 @@ fn normalize_relative_expiry(args: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<&'s
         Some(at.to_string().into_bytes())
     };
     match name {
-        b"EXPIRE" | b"PEXPIRE" if args.len() == 3 => {
+        b"EXPIRE" | b"PEXPIRE" if args.len() >= 3 => {
             let unit = if name == b"EXPIRE" { 1000 } else { 1 };
             if let Some(at) = absolute(&args[2], unit) {
                 args[0] = b"PEXPIREAT".to_vec();
@@ -1032,6 +1047,11 @@ fn normalize_relative_expiry(args: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<&'s
         _ => {}
     }
     None
+}
+
+/// The current Unix time in milliseconds.
+fn unix_ms() -> i64 {
+    crate::clock::unix_now().as_millis() as i64
 }
 
 /// Commands that may change the keyspace; each successful call counts
