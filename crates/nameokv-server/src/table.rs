@@ -59,7 +59,7 @@ impl<V> Keyed for (Vec<u8>, V) {
     }
 }
 
-impl<V> Keyed for (Box<[u8]>, V) {
+impl<V> Keyed for (crate::key::Key, V) {
     fn key(&self) -> &[u8] {
         &self.0
     }

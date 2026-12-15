@@ -186,7 +186,7 @@ pub struct Part {
     pub misses: u64,
     /// Keys and entries, in a table whose hash order serves SCAN and
     /// RANDOMKEY directly.
-    map: Table<(Box<[u8]>, Entry)>,
+    map: Table<(crate::key::Key, Entry)>,
     /// Exactly one `(deadline, key)` per key that has a TTL.
     expiries: BTreeSet<(Instant, Vec<u8>)>,
     /// Keys deleted because their TTL passed.
@@ -311,7 +311,7 @@ impl Part {
             }
             None => {
                 entry.access = crate::evict::on_store(entry.access, None, crate::evict::now());
-                self.map.push_new((key.into_boxed_slice(), entry));
+                self.map.push_new((crate::key::Key::from(key), entry));
             }
         }
     }
