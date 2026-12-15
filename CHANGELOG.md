@@ -7,6 +7,8 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-15
+
 ### Added
 
 - **`NX`, `XX`, `GT` and `LT` on `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
