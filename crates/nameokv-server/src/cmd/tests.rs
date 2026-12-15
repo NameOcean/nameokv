@@ -2269,7 +2269,7 @@ fn a_script_moving_after_a_write_leaves_nothing_behind() {
             .unwrap()
             .lock_stripes(crate::db::StripeMask::of(stripe_of(hi.as_bytes())));
         let entry = view.get(hi.as_bytes()).unwrap();
-        assert!(matches!(&entry.value, Value::Str(v) if v == b"old"));
+        assert!(matches!(&entry.value, Value::Str(v) if &v[..] == b"old"));
     }
     assert!(!script.is_finished());
     drop(held);

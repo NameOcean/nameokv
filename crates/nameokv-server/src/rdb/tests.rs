@@ -14,14 +14,14 @@ fn b(s: &str) -> Vec<u8> {
 
 fn sample_store() -> Store {
     let mut s = Store::default();
-    s.set(b("str"), Entry::new(Value::Str(b("hello"))));
-    s.set(b("int"), Entry::new(Value::Str(b("-12345"))));
-    s.set(b("not-canonical"), Entry::new(Value::Str(b("007"))));
-    s.set(b("big"), Entry::new(Value::Str(vec![b'x'; 20_000])));
+    s.set(b("str"), Entry::new(Value::Str(b("hello").into())));
+    s.set(b("int"), Entry::new(Value::Str(b("-12345").into())));
+    s.set(b("not-canonical"), Entry::new(Value::Str(b("007").into())));
+    s.set(b("big"), Entry::new(Value::Str(vec![b'x'; 20_000].into())));
     s.set(
         b("ttl"),
         Entry::with_expiry(
-            Value::Str(b("soon")),
+            Value::Str(b("soon").into()),
             Some(Instant::now() + Duration::from_secs(3600)),
         ),
     );
@@ -179,9 +179,9 @@ fn skips_expired_keys() {
     let mut s = Store::default();
     s.set(
         b("gone"),
-        Entry::with_expiry(Value::Str(b("x")), Some(Instant::now())),
+        Entry::with_expiry(Value::Str(b("x").into()), Some(Instant::now())),
     );
-    s.set(b("kept"), Entry::new(Value::Str(b("y"))));
+    s.set(b("kept"), Entry::new(Value::Str(b("y").into())));
     let mut bytes = Vec::new();
     write(&Keyspace::from(s), &mut bytes).unwrap();
     let (loaded, stats) = read(&bytes).unwrap();
@@ -288,9 +288,12 @@ fn save_is_atomic_and_loadable() {
 #[test]
 fn roundtrips_several_databases() {
     let mut ks = Keyspace::default();
-    ks.db(0).set(b("a"), Entry::new(Value::Str(b("zero"))));
-    ks.db(5).set(b("a"), Entry::new(Value::Str(b("five"))));
-    ks.db(15).set(b("z"), Entry::new(Value::Str(b("last"))));
+    ks.db(0)
+        .set(b("a"), Entry::new(Value::Str(b("zero").into())));
+    ks.db(5)
+        .set(b("a"), Entry::new(Value::Str(b("five").into())));
+    ks.db(15)
+        .set(b("z"), Entry::new(Value::Str(b("last").into())));
     let mut bytes = Vec::new();
     write(&ks, &mut bytes).unwrap();
     let (mut loaded, stats) = read(&bytes).unwrap();
@@ -314,16 +317,16 @@ fn large_files_load_in_parallel() {
         let db = [0, 3, 20][i as usize % 3];
         let entry = if i % 7 == 0 {
             Entry::with_expiry(
-                Value::Str(value.clone()),
+                Value::Str(value.clone().into()),
                 Some(Instant::now() + Duration::from_secs(3600)),
             )
         } else {
-            Entry::new(Value::Str(format!("{i}").into_bytes()))
+            Entry::new(Value::Str(format!("{i}").into_bytes().into()))
         };
         ks.db(db).set(format!("key:{i}").into_bytes(), entry);
     }
     ks.db(3)
-        .set(b("big"), Entry::new(Value::Str(vec![b'x'; 4 << 20])));
+        .set(b("big"), Entry::new(Value::Str(vec![b'x'; 4 << 20].into())));
     let mut bytes = Vec::new();
     write(&ks, &mut bytes).unwrap();
     assert!(
@@ -358,7 +361,7 @@ fn resizedb_counts_only_live_keys() {
         let at = [None, past, future][i % 3];
         s.set(
             format!("k{i}").into_bytes(),
-            Entry::with_expiry(Value::Str(b("v")), at),
+            Entry::with_expiry(Value::Str(b("v").into()), at),
         );
     }
     let mut bytes = Vec::new();
@@ -390,7 +393,7 @@ fn write_returns_the_writers_error() {
     for i in 0..20_000 {
         s.set(
             format!("key:{i}").into_bytes(),
-            Entry::new(Value::Str(vec![b'v'; 500])),
+            Entry::new(Value::Str(vec![b'v'; 500].into())),
         );
     }
     let ks = Keyspace::from(s);
@@ -415,18 +418,19 @@ fn snapshot_is_copy_on_write() {
     for i in 0..5000 {
         ks.db(0).set(
             format!("key:{i}").into_bytes(),
-            Entry::new(Value::Str(b("old"))),
+            Entry::new(Value::Str(b("old").into())),
         );
     }
     let snapshot = ks.clone();
     for i in (0..5000).step_by(2) {
         ks.db(0).set(
             format!("key:{i}").into_bytes(),
-            Entry::new(Value::Str(b("new"))),
+            Entry::new(Value::Str(b("new").into())),
         );
     }
     ks.db(0).remove(b"key:1");
-    ks.db(0).set(b("added"), Entry::new(Value::Str(b("x"))));
+    ks.db(0)
+        .set(b("added"), Entry::new(Value::Str(b("x").into())));
 
     let mut bytes = Vec::new();
     super::encode::write_snapshot(snapshot, &mut bytes).unwrap();

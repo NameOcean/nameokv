@@ -58,7 +58,7 @@ pub fn usage(key: &[u8], entry: &Entry, samples: usize) -> usize {
         sum * len / take
     };
     total += match &entry.value {
-        Value::Str(s) => s.capacity(),
+        Value::Str(s) => s.heap_bytes(),
         Value::List(l) => {
             l.capacity() * size_of::<Bytes>() + sampled(l.len(), &mut l.iter().map(Vec::capacity))
         }

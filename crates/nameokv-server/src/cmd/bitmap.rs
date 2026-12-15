@@ -15,7 +15,7 @@ fn bad_offset() -> Frame {
 }
 
 fn new_str() -> Value {
-    Value::Str(Vec::new())
+    Value::Str(Default::default())
 }
 
 /// A bit offset, or with `#` (`BITFIELD` only) an index in units of `bits`.
@@ -52,7 +52,7 @@ fn set_bit(bytes: &mut [u8], bit: u64, on: bool) {
 
 /// The string at `key` for reading: `None` if missing.
 fn read<'a>(s: &'a mut dyn Keys, key: &[u8]) -> Result<Option<&'a mut Vec<u8>>, Frame> {
-    lookup(s, key, Value::as_str_mut)
+    lookup(s, key, Value::as_vec_mut)
 }
 
 /// `SETBIT key offset value`
@@ -63,7 +63,7 @@ pub(super) fn setbit(s: &mut dyn Keys, a: &Args) -> Frame {
         b"1" => true,
         _ => return Frame::error("ERR bit is not an integer or out of range"),
     };
-    let bytes = tri!(lookup_or_create(s, &a[1], Value::as_str_mut, new_str));
+    let bytes = tri!(lookup_or_create(s, &a[1], Value::as_vec_mut, new_str));
     let need = (bit >> 3) as usize + 1;
     if bytes.len() < need {
         bytes.resize(need, 0);
@@ -244,7 +244,7 @@ pub(super) fn bitop(s: &mut dyn Keys, a: &Args) -> Frame {
     if result.is_empty() {
         s.remove(&a[2]);
     } else {
-        s.set(a[2].clone(), Entry::new(Value::Str(result)));
+        s.set(a[2].clone(), Entry::new(Value::Str(result.into())));
     }
     Frame::Integer(len as i64)
 }
@@ -421,7 +421,7 @@ pub(super) fn bitfield(s: &mut dyn Keys, a: &Args, read_only: bool) -> Frame {
         // Writes create the key and grow it to the furthest field, even if
         // they then fail on overflow (as upstream).
         Some(last) => {
-            let bytes = tri!(lookup_or_create(s, &a[1], Value::as_str_mut, new_str));
+            let bytes = tri!(lookup_or_create(s, &a[1], Value::as_vec_mut, new_str));
             let need = (last >> 3) as usize + 1;
             if bytes.len() < need {
                 bytes.resize(need, 0);

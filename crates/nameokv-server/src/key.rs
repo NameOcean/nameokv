@@ -127,3 +127,130 @@ mod tests {
         assert_eq!(&*k, &[0xFF; 15]);
     }
 }
+
+/// A string value: up to [`STR_INLINE`] bytes inline, longer ones in a
+/// `Vec`. 24 bytes either way, like the `Vec` it replaces, and `Value`
+/// stays 24 (the inline form sits beside the `Vec`'s capacity, whose
+/// spare values tag the variants). Counters, flags and short tokens then
+/// take no allocation. A string that's changed in place ([`Str::vec_mut`])
+/// moves to a `Vec` and stays there.
+#[derive(Clone)]
+pub enum Str {
+    Inline { len: u8, bytes: [u8; STR_INLINE] },
+    Heap(Vec<u8>),
+}
+
+/// Longest string value stored inline.
+pub const STR_INLINE: usize = 15;
+
+impl Str {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Str::Inline { len, bytes } => &bytes[..*len as usize],
+            Str::Heap(v) => v,
+        }
+    }
+
+    /// The bytes as a `Vec` to change in place (APPEND, SETRANGE, SETBIT,
+    /// PFADD, ...); an inline string moves to one first.
+    pub fn vec_mut(&mut self) -> &mut Vec<u8> {
+        if let Str::Inline { .. } = self {
+            *self = Str::Heap(self.as_bytes().to_vec());
+        }
+        match self {
+            Str::Heap(v) => v,
+            Str::Inline { .. } => unreachable!("moved to a Vec above"),
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Str::Inline { .. } => self.as_bytes().to_vec(),
+            Str::Heap(v) => v,
+        }
+    }
+
+    /// Bytes allocated outside the value itself (`MEMORY USAGE`).
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Str::Inline { .. } => 0,
+            Str::Heap(v) => v.capacity(),
+        }
+    }
+}
+
+impl Default for Str {
+    fn default() -> Str {
+        Str::Inline {
+            len: 0,
+            bytes: [0; STR_INLINE],
+        }
+    }
+}
+
+impl From<&[u8]> for Str {
+    fn from(b: &[u8]) -> Str {
+        if b.len() <= STR_INLINE {
+            let mut bytes = [0; STR_INLINE];
+            bytes[..b.len()].copy_from_slice(b);
+            return Str::Inline {
+                len: b.len() as u8,
+                bytes,
+            };
+        }
+        Str::Heap(b.to_vec())
+    }
+}
+
+impl From<Vec<u8>> for Str {
+    fn from(v: Vec<u8>) -> Str {
+        if v.len() <= STR_INLINE {
+            return Str::from(v.as_slice());
+        }
+        Str::Heap(v)
+    }
+}
+
+impl std::ops::Deref for Str {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for Str {
+    fn eq(&self, other: &Str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Str {}
+
+impl fmt::Debug for Str {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(self.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod str_tests {
+    use super::{STR_INLINE, Str};
+
+    #[test]
+    fn short_strings_are_inline_and_move_to_a_vec_when_changed() {
+        assert_eq!(size_of::<Str>(), 24);
+        assert_eq!(size_of::<crate::db::Value>(), 24);
+        for len in [0, 1, STR_INLINE, STR_INLINE + 1, 1000] {
+            let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let s = Str::from(bytes.clone());
+            assert_eq!(matches!(s, Str::Inline { .. }), len <= STR_INLINE);
+            assert_eq!(&*s, bytes.as_slice());
+            assert_eq!(s.clone().into_vec(), bytes);
+        }
+        let mut s = Str::from(&b"12"[..]);
+        s.vec_mut().extend_from_slice(b"345");
+        assert!(matches!(s, Str::Heap(_)));
+        assert_eq!(&*s, b"12345");
+    }
+}

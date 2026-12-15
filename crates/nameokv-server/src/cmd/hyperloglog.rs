@@ -8,7 +8,7 @@ use crate::hll;
 
 /// The HyperLogLog at `key`: `None` if missing, an error if it isn't one.
 fn hll_at<'a>(s: &'a mut dyn Keys, key: &[u8]) -> Result<Option<&'a mut Vec<u8>>, Frame> {
-    match lookup(s, key, Value::as_str_mut)? {
+    match lookup(s, key, Value::as_vec_mut)? {
         Some(v) if !hll::is_valid(v) => Err(Frame::error(hll::NOT_HLL)),
         found => Ok(found),
     }
@@ -23,7 +23,7 @@ pub(super) fn pfadd(s: &mut dyn Keys, a: &Args) -> Frame {
     let created = match tri!(hll_at(s, &a[1])) {
         Some(_) => false,
         None => {
-            s.set(a[1].clone(), Entry::new(Value::Str(hll::new())));
+            s.set(a[1].clone(), Entry::new(Value::Str(hll::new().into())));
             true
         }
     };
@@ -71,7 +71,7 @@ pub(super) fn pfmerge(s: &mut dyn Keys, a: &Args) -> Frame {
         }
     }
     if tri!(hll_at(s, &a[1])).is_none() {
-        s.set(a[1].clone(), Entry::new(Value::Str(hll::new())));
+        s.set(a[1].clone(), Entry::new(Value::Str(hll::new().into())));
     }
     let v = tri!(hll_at(s, &a[1])).expect("just ensured");
     match hll::store_registers(v, &acc, dense) {

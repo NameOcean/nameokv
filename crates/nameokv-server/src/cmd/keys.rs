@@ -183,9 +183,7 @@ pub(super) fn swapdb(ks: &mut Keyspace, a: &Args) -> Frame {
 fn encoding(value: &Value) -> &'static str {
     match value {
         Value::Str(v) => {
-            if v.len() <= 20
-                && parse_i64(v).is_some_and(|n| n.to_string().as_bytes() == v.as_slice())
-            {
+            if v.len() <= 20 && parse_i64(v).is_some_and(|n| n.to_string().as_bytes() == &v[..]) {
                 "int"
             } else if v.len() <= 44 {
                 "embstr"

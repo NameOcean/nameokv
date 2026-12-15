@@ -145,7 +145,7 @@ impl<'a> Reader<'a> {
             return self.valkey_value(kind);
         }
         Ok(match kind {
-            TYPE_STRING => Value::Str(self.string()?),
+            TYPE_STRING => Value::Str(self.string()?.into()),
             TYPE_LIST => {
                 let n = self.count()?;
                 let mut list = VecDeque::with_capacity(n.min(1 << 16));

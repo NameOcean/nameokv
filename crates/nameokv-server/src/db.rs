@@ -22,7 +22,7 @@ pub type Bytes = Vec<u8>;
 
 #[derive(Debug, Clone)]
 pub enum Value {
-    Str(Bytes),
+    Str(crate::key::Str),
     // The bigger collections are boxed so every key's map slot stays small
     // (most keys are strings).
     Hash(Dict),
@@ -57,7 +57,16 @@ impl Value {
         }
     }
 
-    pub fn as_str_mut(&mut self) -> Option<&mut Bytes> {
+    /// The string's bytes as a `Vec`, to change in place (an inline
+    /// string moves to a `Vec`).
+    pub fn as_vec_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Value::Str(v) => Some(v.vec_mut()),
+            _ => None,
+        }
+    }
+
+    pub fn as_str_mut(&mut self) -> Option<&mut crate::key::Str> {
         match self {
             Value::Str(v) => Some(v),
             _ => None,
@@ -1906,7 +1915,7 @@ mod tests {
                             });
                             v.set(
                                 b"hot".to_vec(),
-                                Entry::new(Value::Str((total + 1).to_string().into_bytes())),
+                                Entry::new(Value::Str((total + 1).to_string().into_bytes().into())),
                             );
                             seen = Some(total);
                         });
@@ -2028,7 +2037,7 @@ mod tests {
     use std::time::Duration;
 
     fn s(v: &str) -> Value {
-        Value::Str(v.as_bytes().to_vec())
+        Value::Str(v.as_bytes().to_vec().into())
     }
 
     #[test]
@@ -2096,10 +2105,10 @@ mod tests {
                     .store(0)
                     .unwrap()
                     .lock_stripes(StripeMask::of(stripe_of(&kb)));
-                vb.set(kb, Entry::new(Value::Str(b"2".to_vec())));
+                vb.set(kb, Entry::new(Value::Str(b"2".to_vec().into())));
             });
             other.join().unwrap();
-            va.set(a.clone(), Entry::new(Value::Str(b"1".to_vec())));
+            va.set(a.clone(), Entry::new(Value::Str(b"1".to_vec().into())));
             assert!(db.inner.lock.try_write().is_none());
         }
         let mut ks = db.lock();

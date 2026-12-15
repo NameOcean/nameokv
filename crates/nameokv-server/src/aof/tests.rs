@@ -40,7 +40,7 @@ fn creates_logs_and_reloads() {
     let mut seed = Store::default();
     seed.set(
         b"seed".to_vec(),
-        Entry::new(Value::Str(b"from-rdb".to_vec())),
+        Entry::new(Value::Str(b"from-rdb".to_vec().into())),
     );
 
     let aof = Aof::open_or_create(
@@ -144,7 +144,10 @@ fn rewrite_compacts_and_keeps_new_writes() {
         aof.feed(0, &cmd(&["SET", "counter", &i.to_string()]));
     }
     aof.flush().unwrap();
-    store.set(b"counter".to_vec(), Entry::new(Value::Str(b"99".to_vec())));
+    store.set(
+        b"counter".to_vec(),
+        Entry::new(Value::Str(b"99".to_vec().into())),
+    );
 
     aof.start_rewrite(&Keyspace::from(store.clone())).unwrap();
     // A write that lands while the rewrite runs must survive it.
@@ -573,7 +576,7 @@ fn upgrades_a_single_file_aof() {
     // With an RDB preamble (aof-use-rdb-preamble yes).
     let tmp = TempDir::new("legacy-rdb");
     let mut seed = Store::default();
-    seed.set(b"k".to_vec(), Entry::new(Value::Str(b"v".to_vec())));
+    seed.set(b"k".to_vec(), Entry::new(Value::Str(b"v".to_vec().into())));
     let mut bytes = Vec::new();
     crate::rdb::write(&Keyspace::from(seed), &mut bytes).unwrap();
     bytes.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\nm\r\n$1\r\nn\r\n");

@@ -11,7 +11,7 @@ use crate::db::{Entry, Keys, Value};
 
 pub(super) fn get(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
-        Some(v) => Frame::Bulk(v.clone()),
+        Some(v) => Frame::Bulk(v.to_vec()),
         None => Frame::Null,
     }
 }
@@ -22,7 +22,7 @@ pub(super) fn mget(s: &mut dyn Keys, a: &Args) -> Frame {
         a[1..]
             .iter()
             .map(|k| match s.get(k).and_then(|e| e.value.as_str_mut()) {
-                Some(v) => Frame::Bulk(v.clone()),
+                Some(v) => Frame::Bulk(v.to_vec()),
                 None => Frame::Null,
             })
             .collect(),
@@ -34,20 +34,23 @@ pub(super) fn mset(s: &mut dyn Keys, a: &Args) -> Frame {
         return wrong_args(&a[0]);
     }
     for pair in a[1..].chunks_exact(2) {
-        s.set(pair[0].clone(), Entry::new(Value::Str(pair[1].clone())));
+        s.set(
+            pair[0].clone(),
+            Entry::new(Value::Str(pair[1].clone().into())),
+        );
     }
     Frame::ok()
 }
 
 pub(super) fn append(s: &mut dyn Keys, a: &Args) -> Frame {
     let (key, extra) = (&a[1], &a[2]);
-    match tri!(lookup(s, key, Value::as_str_mut)) {
+    match tri!(lookup(s, key, Value::as_vec_mut)) {
         Some(bytes) => {
             bytes.extend_from_slice(extra);
             Frame::Integer(bytes.len() as i64)
         }
         None => {
-            s.set(key.clone(), Entry::new(Value::Str(extra.clone())));
+            s.set(key.clone(), Entry::new(Value::Str(extra.clone().into())));
             Frame::Integer(extra.len() as i64)
         }
     }
@@ -80,8 +83,8 @@ pub(super) fn incr_by(s: &mut dyn Keys, key: &[u8], delta: i64) -> Frame {
     let new_value = next.to_string().into_bytes();
     // Update in place so the key keeps its TTL.
     match s.get(key).and_then(|e| e.value.as_str_mut()) {
-        Some(bytes) => *bytes = new_value,
-        None => s.set(key.to_vec(), Entry::new(Value::Str(new_value))),
+        Some(bytes) => *bytes = new_value.into(),
+        None => s.set(key.to_vec(), Entry::new(Value::Str(new_value.into()))),
     }
     Frame::Integer(next)
 }
@@ -134,7 +137,7 @@ pub(super) fn set(s: &mut dyn Keys, a: &Args) -> Frame {
         Some(e) => {
             let old_expiry = e.expires_at();
             let old_value = match (&e.value, get_old) {
-                (Value::Str(v), true) => Some(v.clone()),
+                (Value::Str(v), true) => Some(v.to_vec()),
                 (_, true) => return wrong_type(),
                 (_, false) => None,
             };
@@ -150,7 +153,7 @@ pub(super) fn set(s: &mut dyn Keys, a: &Args) -> Frame {
     let expiry = if keep_ttl { old_expiry } else { expires_at };
     s.set(
         key.clone(),
-        Entry::with_expiry(Value::Str(value.clone()), expiry),
+        Entry::with_expiry(Value::Str(value.clone().into()), expiry),
     );
     if get_old { old_reply() } else { Frame::ok() }
 }
@@ -169,7 +172,7 @@ pub(super) fn getset(s: &mut dyn Keys, a: &Args) -> Frame {
 pub(super) fn getdel(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
         Some(v) => {
-            let v = std::mem::take(v);
+            let v = std::mem::take(v).into_vec();
             s.remove(&a[1]);
             Frame::Bulk(v)
         }
@@ -205,7 +208,7 @@ pub(super) fn getex(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(v) = tri!(lookup(s, &a[1], Value::as_str_mut)) else {
         return Frame::Null;
     };
-    let v = v.clone();
+    let v = v.to_vec();
     match change {
         Some(Some(at)) if at <= Instant::now() => {
             s.remove(&a[1]);
@@ -222,7 +225,7 @@ pub(super) fn setnx(s: &mut dyn Keys, a: &Args) -> Frame {
     if s.contains(&a[1]) {
         return Frame::Integer(0);
     }
-    s.set(a[1].clone(), Entry::new(Value::Str(a[2].clone())));
+    s.set(a[1].clone(), Entry::new(Value::Str(a[2].clone().into())));
     Frame::Integer(1)
 }
 
@@ -241,7 +244,7 @@ pub(super) fn setex(s: &mut dyn Keys, a: &Args, unit_ms: u64) -> Frame {
     let at = deadline_in(Duration::from_millis(ms));
     s.set(
         a[1].clone(),
-        Entry::with_expiry(Value::Str(a[3].clone()), Some(at)),
+        Entry::with_expiry(Value::Str(a[3].clone().into()), Some(at)),
     );
     Frame::ok()
 }
@@ -254,7 +257,10 @@ pub(super) fn msetnx(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     }
     for pair in a[1..].chunks_exact(2) {
-        s.set(pair[0].clone(), Entry::new(Value::Str(pair[1].clone())));
+        s.set(
+            pair[0].clone(),
+            Entry::new(Value::Str(pair[1].clone().into())),
+        );
     }
     Frame::Integer(1)
 }
@@ -273,11 +279,11 @@ pub(super) fn setrange(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::error("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
     }
     if current_len == 0 && s.get(&a[1]).is_none() {
-        s.set(a[1].clone(), Entry::new(Value::Str(Vec::new())));
+        s.set(a[1].clone(), Entry::new(Value::Str(Vec::new().into())));
     }
     let bytes = s
         .get(&a[1])
-        .and_then(|e| e.value.as_str_mut())
+        .and_then(|e| e.value.as_vec_mut())
         .expect("string just looked up or created");
     let end = offset + value.len();
     if bytes.len() < end {
@@ -317,8 +323,11 @@ pub(super) fn incrbyfloat(s: &mut dyn Keys, a: &Args) -> Frame {
     }
     let new_value = fmt_f64(next);
     match s.get(&a[1]).and_then(|e| e.value.as_str_mut()) {
-        Some(bytes) => *bytes = new_value.clone(),
-        None => s.set(a[1].clone(), Entry::new(Value::Str(new_value.clone()))),
+        Some(bytes) => *bytes = new_value.as_slice().into(),
+        None => s.set(
+            a[1].clone(),
+            Entry::new(Value::Str(new_value.clone().into())),
+        ),
     }
     Frame::Bulk(new_value)
 }
