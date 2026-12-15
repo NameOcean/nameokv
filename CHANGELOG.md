@@ -45,6 +45,11 @@ All notable changes to NameoKV. The format follows
 
 ### Changed
 
+- **Less memory per string key.** Keys and string values of up to 15
+  bytes are stored inline instead of in their own allocations, and hash
+  table slot arrays grow by half instead of doubling. 2M keys with 32 B
+  values: 122 -> 103 bytes per key by `used_memory` (Redis 94); with 8 B
+  values 98 -> 71 (Redis 62). No measurable cost in speed.
 - **Transactions run in parallel.** `EXEC` locks only the stripes of the
   transaction's keys and watched keys instead of the whole keyspace, when
   every queued command names its keys in its arguments; `WATCH` and

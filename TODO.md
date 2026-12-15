@@ -743,6 +743,13 @@ Ordered by expected gain for the effort:
    checked against the entry on expiry). Goal: at or below Redis (106),
    ideally near Valkey. This replaces the "Lower memory per key" item in
    "After MVP"; task B does the hashes.
+   **Partly done 2026-12-15**: keys and string values up to 15 bytes
+   inline (`9fd922c`, `0a2f430`), slot arrays grow 1.5x (`ab9c772`).
+   Laptop, 2M keys, `used_memory`/key: 32 B values 122 -> 103 (Redis 94),
+   8 B values 98 -> 71 (Redis 62). Still to do: RSS on hizir (the laptop
+   uses the macOS malloc); the expiry index's key copy; `Entry` is 40 B
+   (value 24, `expires_at` 8, `access` 4, padded): an expiry as a u32
+   offset or kept only in the index would make it 32.
 8. **Done 2026-12-12** (`0c900f4`): decoding thread + up to 8 insert
    workers by stripe, checksum on its own thread (slice-by-8). hizir
    startup workload: 9.77 s -> 1.45 s (Redis 7.94, Valkey 9.05, Dragonfly
@@ -899,7 +906,8 @@ build, not on 0.1.0).
    load such hashes only once this exists; until then refuse with a clear
    error). Medium to large.
 5. **Memory per string key** (Task C item 7: 128 vs Redis 106 bytes).
-   Medium.
+   Medium. Partly done 2026-12-15 (inline keys and small values, 1.5x
+   slot growth; laptop 122 -> 103 vs Redis 94); hizir RSS still to do.
 
 **Later (v0.3+):** TLS, ACL users, replication (zero-downtime migration),
 client-side caching, cluster. apt/dnf packages wait for the operator's

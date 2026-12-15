@@ -52,7 +52,9 @@ also behind then, takes a sixth of the time since `0c900f4` (1.45 s
 against 6.6-9.1 s; "Loading an RDB in parallel"). One hot key pipelined,
 behind then, runs 2.2-2.9x faster on a laptop since `730ebd9` ("One hot
 key: commands queue for the stripe's holder"; hizir numbers to come). It
-is behind in memory per string key (~20% more than Redis).
+was behind in memory per string key (~20% more than Redis); since
+`ab9c772` the gap is ~10% by `used_memory` on a laptop ("Memory per
+string key: short keys and values inline"; hizir numbers to come).
 The slow single requests it seemed to have while the keyspace grows were
 the client's, not the server's (see "Latency while the keyspace grows").
 
@@ -226,6 +228,37 @@ raw CSV `bench/compare/results/dev-perf/startup-rivals-0c900f4.csv`:
 
 6.7x the release, 4.6x Dragonfly. On a laptop (M3 Max, 3.0 GB, 25.3M
 keys) 15-19 s became 2.3-2.5 s.
+
+### Memory per string key: short keys and values inline (2026-12-15)
+
+Three changes, none of which grows anything:
+
+- A key of up to 15 bytes is stored inline in the 16 bytes its pointer
+  took (`9fd922c`); before, every key was a separate allocation. Most keys
+  are that short (`user:12345`, `memtier-1234567`).
+- A string value of up to 15 bytes is stored inline in the 24 bytes of
+  its `Vec` (`0a2f430`), and a value is still 24 bytes. Counters, flags and
+  short tokens take no allocation. A command that changes a string in
+  place (`APPEND`, `SETRANGE`, `SETBIT`, `PFADD`...) moves it to a `Vec`.
+- The slot array of a table grows by half instead of doubling
+  (`ab9c772`), so a table is 1/2 to 3/4 full instead of 3/8 to 3/4.
+
+Laptop (Apple M-series), 2M keys `memtier-N`, `used_memory` bytes per key
+(how much a change saves depends on where a table's size falls):
+
+| | 32 B values | 8 B values |
+|---|---:|---:|
+| before (`730ebd9`) | 122 | 98 |
+| keys inline | 107 | 83 |
+| and values inline | 107 | 75 |
+| and slots grow by half | **103** | **71** |
+| Redis 8.6 | 94 | 62 |
+
+NameoKV's `used_memory` counts the bytes requested, and Redis's counts
+jemalloc's size classes, so the gap is a little wider than the table
+shows. The laptop's RSS isn't comparable (NameoKV uses the macOS malloc
+there, mimalloc on Linux); the RSS numbers on hizir come with the next
+run. Server CPU for the same GET/SET work was unchanged (6 runs each).
 
 ### One hot key: commands queue for the stripe's holder (2026-12-15)
 
