@@ -37,6 +37,11 @@ PARTIAL = {
     "INFO": "Sections `server`, `clients`, `memory`, `persistence`, `stats`, `replication`, `cpu`, `modules`, `errorstats`, `cluster`, `keyspace`; the fields NameoKV has no equivalent for are left out.",
 }
 
+# Notes on fully supported commands.
+NOTES = {}
+for _c in ("EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"):
+    NOTES[_c] = "`NX`, `XX`, `GT` and `LT` since the release after 0.1.0."
+
 # Why single commands are missing (the rest are self-explanatory or listed
 # per group below).
 MISSING = {
@@ -148,7 +153,7 @@ def main():
         elif upper in PARTIAL:
             status, note = "partial", PARTIAL[upper]
         else:
-            status, note = "yes", ""
+            status, note = "yes", NOTES.get(upper, "")
         counts[status] += 1
         if group not in rows:
             group = "server"

@@ -40,7 +40,7 @@ with the reference server, in RESP2 and RESP3:
 
     redis-server --port 6379 --save "" &
     target/release/nameokv-server --port 6390 --save "" &
-    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt compat/diff/groups.txt
+    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt compat/diff/groups.txt compat/diff/expire.txt
 
 ## Fuzzing and soak
 

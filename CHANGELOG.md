@@ -7,6 +7,13 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`NX`, `XX`, `GT` and `LT` on `EXPIRE`, `PEXPIRE`, `EXPIREAT` and
+  `PEXPIREAT`**, with the reference server's replies and errors. They
+  were refused with `wrong number of arguments`. The AOF gets only
+  deadlines that were set, as absolute times without the condition.
+
 ### Changed
 
 - **Transactions run in parallel.** `EXEC` locks only the stripes of the
@@ -25,6 +32,12 @@ All notable changes to NameoKV. The format follows
 
 ### Fixed
 
+- **An `EXPIRE` that changes nothing is no longer a write.** On a missing
+  key it was logged to the AOF, counted toward snapshots and aborted
+  transactions watching the key. A time that overflows is an error in
+  `PEXPIRE` too, and the error names the command that was called.
+- **`PEXPIRETIME` and saved deadlines are exact.** They could come back
+  1 ms early, and `EXPIRETIME` a whole second.
 - **Numbers passed from Lua to `redis.call` keep their precision.** They
   were converted with Lua's `%.14g`, so `1797122799835123` became
   `1.7971227998351e+15`; now a whole number is written as an integer and

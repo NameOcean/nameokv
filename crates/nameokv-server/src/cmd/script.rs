@@ -7,9 +7,9 @@ use nameokv_protocol::Frame;
 use std::sync::Arc;
 
 use super::{
-    Args, SHARED, WRITE, aof_entries, bulk_array, command_flags, dispatch, introspect,
-    is_plain_read, may_write, normalize_relative_expiry, note_locked_write, parse_i64, run_locked,
-    table, touched_keys, written_keys,
+    Args, SHARED, WRITE, aof_entries, bulk_array, command_flags, dispatch, introspect, may_write,
+    normalize_relative_expiry, note_locked_write, parse_i64, run_locked, table, touched_keys,
+    written_keys, wrote,
 };
 use crate::db::{Db, Entry, Keys, Keyspace, Signals, StripeView, Value as DbValue};
 use crate::evict;
@@ -381,7 +381,7 @@ impl SharedRun<'_> {
         }
         let p = db.persistence();
         let reply = dispatch(name, a, &mut self.view, p);
-        if info.write && !matches!(reply, Frame::Error(_)) && !is_plain_read(name, a) {
+        if info.write && wrote(name, a, &reply) {
             self.writes += 1;
             control.note_write();
             touched_keys(name, a, |k| self.signals.touch(self.db, k));

@@ -5,9 +5,9 @@ use std::time::Instant;
 use nameokv_protocol::Frame;
 
 use super::{
-    Args, SHARED, aof_entries, command_flags, dispatch, introspect, is_plain_read, is_write,
-    may_write, normalize_relative_expiry, run_locked, stream, table, touched_keys, unknown_command,
-    wrong_args,
+    Args, SHARED, aof_entries, command_flags, dispatch, introspect, is_write, may_write,
+    normalize_relative_expiry, run_locked, stream, table, touched_keys, unknown_command,
+    wrong_args, wrote,
 };
 use crate::db::{Db, Keys, Keyspace, StripeMask, stripe_of};
 use crate::pubsub::Client;
@@ -198,7 +198,7 @@ fn exec_shared(
                 name = renamed.to_vec();
             }
             let reply = dispatch(&name, args, &mut keys, p);
-            if is_write(&name) && !matches!(reply, Frame::Error(_)) && !is_plain_read(&name, args) {
+            if is_write(&name) && wrote(&name, args, &reply) {
                 writes += 1;
                 touched_keys(&name, args, |k| signals.touch(current, k));
                 if aof.is_some() {

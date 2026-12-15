@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use nameokv_protocol::Frame;
 
 use super::{Args, bulk_array, not_integer, parse_i64, syntax_error};
-use crate::clock::{deadline_in, instant_from_unix, instant_to_unix_ms, unix_now};
+use crate::clock::{instant_from_unix, instant_to_unix_ms, unix_now};
 use crate::db::{Entry, Keys, Keyspace, Value};
 
 pub(super) fn del(s: &mut dyn Keys, a: &Args) -> Frame {
@@ -23,19 +23,97 @@ pub(super) fn keys(s: &mut dyn Keys, a: &Args) -> Frame {
     bulk_array(s.store().keys(&a[1]))
 }
 
-/// `EXPIRE`/`PEXPIRE`; `unit_ms` is 1000 for seconds and 1 for milliseconds.
-pub(super) fn expire(s: &mut dyn Keys, a: &Args, unit_ms: i64) -> Frame {
+/// `EXPIRE`/`PEXPIRE` (`base_ms`: the current Unix time) and
+/// `EXPIREAT`/`PEXPIREAT` (`base_ms`: 0), `key time [NX | XX | GT | LT]`.
+/// `unit_ms` is 1000 for seconds and 1 for milliseconds. Replies 1 if the
+/// deadline was set (or had passed, which deletes the key), and 0 if
+/// nothing changed: no such key, or the condition wasn't met.
+pub(super) fn expire(s: &mut dyn Keys, a: &Args, unit_ms: i64, base_ms: i64) -> Frame {
+    let only_if = match ExpireCondition::parse(&a[3..]) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let Some(n) = parse_i64(&a[2]) else {
         return not_integer();
     };
-    let Some(ms) = n.checked_mul(unit_ms) else {
-        return Frame::error("ERR invalid expire time in 'expire' command");
+    let Some(at_ms) = n
+        .checked_mul(unit_ms)
+        .and_then(|ms| ms.checked_add(base_ms))
+    else {
+        return Frame::error(format!(
+            "ERR invalid expire time in '{}' command",
+            String::from_utf8_lossy(&a[0]).to_lowercase()
+        ));
     };
-    if ms <= 0 {
+    let Some(entry) = s.get(&a[1]) else {
+        return Frame::Integer(0);
+    };
+    if !only_if.met(at_ms, entry.expires_at()) {
+        return Frame::Integer(0);
+    }
+    if at_ms <= unix_now().as_millis() as i64 {
         return Frame::Integer(s.remove(&a[1]) as i64);
     }
-    let at = deadline_in(Duration::from_millis(ms as u64));
+    let at = instant_from_unix(Duration::from_millis(at_ms as u64));
     Frame::Integer(s.set_expiry(&a[1], Some(at)) as i64)
+}
+
+/// The options of the `EXPIRE` family: when to set the new deadline. `XX`
+/// goes with `GT` or `LT`; the other combinations are errors.
+#[derive(Default)]
+struct ExpireCondition {
+    nx: bool,
+    xx: bool,
+    gt: bool,
+    lt: bool,
+}
+
+impl ExpireCondition {
+    fn parse(options: &Args) -> Result<Self, Frame> {
+        let mut c = Self::default();
+        for o in options {
+            match o.to_ascii_uppercase().as_slice() {
+                b"NX" => c.nx = true,
+                b"XX" => c.xx = true,
+                b"GT" => c.gt = true,
+                b"LT" => c.lt = true,
+                _ => {
+                    return Err(Frame::error(format!(
+                        "ERR Unsupported option {}",
+                        // A line break would end the error reply early.
+                        String::from_utf8_lossy(o).replace(['\r', '\n'], " ")
+                    )));
+                }
+            }
+        }
+        if c.nx && (c.xx || c.gt || c.lt) {
+            return Err(Frame::error(
+                "ERR NX and XX, GT or LT options at the same time are not compatible",
+            ));
+        }
+        if c.gt && c.lt {
+            return Err(Frame::error(
+                "ERR GT and LT options at the same time are not compatible",
+            ));
+        }
+        Ok(c)
+    }
+
+    /// Whether a key whose deadline is `current` may get the deadline
+    /// `at_ms`. No deadline counts as an infinite one for `GT` and `LT`.
+    fn met(&self, at_ms: i64, current: Option<Instant>) -> bool {
+        let Some(current) = current else {
+            return !self.xx && !self.gt;
+        };
+        if self.nx {
+            return false;
+        }
+        if !self.gt && !self.lt {
+            return true; // no clock read for the plain form
+        }
+        let current_ms = instant_to_unix_ms(current) as i64;
+        (!self.gt || at_ms > current_ms) && (!self.lt || at_ms < current_ms)
+    }
 }
 
 /// `TTL`/`PTTL`: -2 if missing, -1 if no TTL, otherwise time left.
@@ -59,21 +137,6 @@ pub(super) fn persist(s: &mut dyn Keys, a: &Args) -> Frame {
         s.set_expiry(&a[1], None);
     }
     Frame::Integer(had_ttl as i64)
-}
-
-/// `EXPIREAT`/`PEXPIREAT`: absolute Unix deadline; `unit_ms` as for `expire`.
-pub(super) fn expire_at(s: &mut dyn Keys, a: &Args, unit_ms: i64) -> Frame {
-    let Some(n) = parse_i64(&a[2]) else {
-        return not_integer();
-    };
-    let Some(at_ms) = n.checked_mul(unit_ms) else {
-        return Frame::error("ERR invalid expire time in 'expireat' command");
-    };
-    if at_ms <= unix_now().as_millis() as i64 {
-        return Frame::Integer(s.remove(&a[1]) as i64);
-    }
-    let at = instant_from_unix(Duration::from_millis(at_ms as u64));
-    Frame::Integer(s.set_expiry(&a[1], Some(at)) as i64)
 }
 
 /// `EXPIRETIME`/`PEXPIRETIME`: the absolute deadline, -1 without TTL, -2 if missing.
