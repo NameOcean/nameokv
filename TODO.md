@@ -875,9 +875,9 @@ shared path, parallel RDB load) plus the `EXPIRE` options (`ab8792b`) and the
 line break fix (`4c67cae`). Tagged on the user's word at 18.8 h of the
 24-hour soak of `05ad180` (release run 49397797325), which then **passed**
 (2026-12-15 21:44 UTC, 617M operations, RSS -1.6%, AOF and RDB restarts
-intact; hizir `/opt/kvbench/logs/soak-2026-12-14-214420.log`). neo runs 0.1.1 since
-2026-12-15. Left: `fab setup-redis` in the other projects (`dist/` holds
-0.1.1), rspamd and emailengine. Everything else in `[Unreleased]` has had no
+intact; hizir `/opt/kvbench/logs/soak-2026-12-14-214420.log`). Every project of
+ours and neo2's rspamd run 0.1.1 since 2026-12-15 (checked on the running
+processes 2026-12-16). Left: emailengine. Everything else in `[Unreleased]` has had no
 soak yet.
 
 **v0.2.0, in this order:**
