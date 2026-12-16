@@ -905,8 +905,15 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
 - [x] Fuzzing, 2026-12-16: the weekly run of 2026-12-13 had failed unseen
   (`rdb`, memory: a file naming database 14456). Fixed, as was the `resp`
   target's own check, outdated since line breaks became spaces. The fix is
-  newer than the soaked build: it only touches loading. Full run on the
-  fixed code: see the `Fuzz and soak` workflow.
+  newer than the soaked build.
+- [x] Found by the runs of 2026-12-16 (`c0b8950`): the saved file was
+  unreadable after `XREADGROUP` with an empty consumer name (`rdb` target),
+  and a push right after a blocked client's disconnect was lost (RPC soak,
+  a 30 s timeout). Both fixed with tests that fail on the old code; both
+  are in 0.1.1. The soak job's RSS limit failed too (222 -> 338 MB,
+  `used_memory` -2.5%): it ran a glibc build; it runs the musl one now.
+- [ ] Full `Fuzz and soak` run on that code, and the 24-hour soak again:
+  blocking commands changed.
 - [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
   bad directive). Small; can slip.
 - [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with

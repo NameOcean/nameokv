@@ -469,3 +469,24 @@ fn snapshot_is_copy_on_write() {
     assert_eq!(str_of(ks.db(0).get(b"key:3")), Some("old".into()));
     assert!(ks.db(0).get(b"key:1").is_none());
 }
+
+#[test]
+fn a_consumer_may_have_an_empty_name() {
+    let mut ks = Keyspace::new(16);
+    let mut st = sample_stream();
+    for g in st.groups.values_mut() {
+        let Some((_, c)) = g.consumers.pop_first() else {
+            continue;
+        };
+        for id in &c.pending {
+            g.pending.get_mut(id).unwrap().consumer = Vec::new();
+        }
+        g.consumers.insert(Vec::new(), c);
+    }
+    ks.db(0)
+        .set(b("s"), Entry::new(Value::Stream(Box::new(st))));
+    let mut out = Vec::new();
+    write(&ks, &mut out).unwrap();
+    let (mut again, _) = read(&out, 16).unwrap();
+    assert_eq!(dump(again.db(0)), dump(ks.db(0)));
+}

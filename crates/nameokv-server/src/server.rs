@@ -696,12 +696,18 @@ async fn wait_for<R: AsyncRead + Unpin>(
                 // Served just as the timeout fired: the reply is waiting.
                 return Ok(Some(wait.rx.try_recv().unwrap_or(wait.timeout_reply)));
             }
+            // Gone: unregistered while the socket is still open, so its
+            // number can't be another connection's yet (`Waiter::is_gone`).
             read = reader.read_buf(input) => {
-                if read? == 0 {
-                    return Ok(None); // `disconnect` cancels the wait
+                if !matches!(read, Ok(1..)) {
+                    cmd::cancel(db, client, wait.id);
+                    return read.map(|_| None);
                 }
             }
-            () = kill.notified() => return Ok(None),
+            () = kill.notified() => {
+                cmd::cancel(db, client, wait.id);
+                return Ok(None);
+            }
         }
     }
 }

@@ -82,6 +82,17 @@ All notable changes to NameoKV. The format follows
   a set of one, deleted and recreated the key, which lost its TTL.
 - **Keyspace hits and misses count inside `EXEC` and scripts**, as in the
   reference server; only commands sent on their own did.
+- **A push right after a blocked client left is no longer lost.** When a
+  client waiting in `BLPOP` and the like closed its connection or was
+  killed, an element pushed within the next moment could still be handed
+  to it: 9% of the time on an idle laptop, most of the time on a busy one
+  (Redis: never). The server now checks the connection before it pops for
+  it. Found by the RPC part of the soak test.
+- **A stream consumer with an empty name no longer makes the saved file
+  unreadable.** `XREADGROUP GROUP g ""` is allowed, but with an entry
+  pending for such a consumer the RDB file or AOF base was refused as
+  corrupt at the next start, and so was `RESTORE` of the key. Files
+  written by earlier versions load. Found by fuzzing.
 - **A file naming a high database no longer takes memory before it is
   refused.** Loading an RDB file or AOF base created every database up to
   the highest one in it, some 50 KB each, and only then compared with

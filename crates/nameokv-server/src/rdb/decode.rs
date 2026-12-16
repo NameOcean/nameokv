@@ -603,6 +603,9 @@ impl<'a> Reader<'a> {
                     },
                 );
             }
+            // Counted rather than told by an empty `consumer`: that is a name
+            // a client may use.
+            let mut owned_total = 0;
             let consumers = self.count()?;
             for _ in 0..consumers {
                 let cname = self.string()?;
@@ -626,7 +629,10 @@ impl<'a> Reader<'a> {
                     nack.consumer = cname.clone();
                     c.pending.insert(id);
                 }
-                g.consumers.insert(cname, c);
+                owned_total += c.pending.len();
+                if g.consumers.insert(cname, c).is_some() {
+                    return Err(RdbError::Corrupt("duplicate stream consumer"));
+                }
             }
             if kind >= TYPE_STREAM_LISTPACKS_5 {
                 // Redis 8.8 XNACK: PEL entries given back, owned by no
@@ -638,8 +644,15 @@ impl<'a> Reader<'a> {
                     ));
                 }
             }
-            if g.pending.values().any(|p| p.consumer.is_empty()) {
-                return Err(RdbError::Corrupt("group PEL entry without a consumer"));
+            let held = |(id, p): (&StreamId, &Pending)| {
+                g.consumers
+                    .get(&p.consumer)
+                    .is_some_and(|c| c.pending.contains(id))
+            };
+            if owned_total != g.pending.len() || !g.pending.iter().all(held) {
+                return Err(RdbError::Corrupt(
+                    "group PEL entry without a consumer, or with two",
+                ));
             }
             st.groups.insert(name, g);
         }

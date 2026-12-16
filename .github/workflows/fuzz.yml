@@ -52,11 +52,21 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+      # The build we ship: static, with mimalloc. Memory depends on it: with
+      # glibc's malloc RSS keeps climbing for hours at a steady used_memory.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -r compat/python/requirements.txt
-      - run: cargo build --release --bin nameokv-server
-      - run: python scripts/soak.py --hours ${{ inputs.soak-hours || '4' }}
+      - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl --bin nameokv-server
+      - run: >-
+          python scripts/soak.py --hours ${{ inputs.soak-hours || '4' }}
+          --bin target/x86_64-unknown-linux-musl/release/nameokv-server

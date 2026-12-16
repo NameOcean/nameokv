@@ -11,6 +11,7 @@
 //! lock, so no push can slip in between. Whoever later writes to a key with
 //! waiters serves them, oldest first, before releasing the lock.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
@@ -410,6 +411,7 @@ pub(super) fn start(
         keys: spec.keys.clone(),
         args,
         tx,
+        client: Arc::clone(&client.info),
     });
     client.waiter = Some(id);
     Outcome::Block(Wait {
@@ -445,6 +447,10 @@ pub(super) fn serve_ready(ks: &mut Keyspace, db: &Db) {
             let Ok(spec) = parse(&name, &args) else {
                 continue;
             };
+            // Its connection is about to unregister it.
+            if ks.waiter(id).is_none_or(|w| w.is_gone()) {
+                continue;
+            }
             let (client, _) = helper.get_or_insert_with(|| Client::new(db.hub().clone()));
             client.db = d;
             if let Some(reply) = try_serve(&spec, ks, db, client, true) {

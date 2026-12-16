@@ -221,6 +221,36 @@ mod blocking {
         roundtrip(&mut c3, b"EXISTS q\r\n", b":0\r\n").await;
     }
 
+    /// The server may learn of a closed or killed connection after the
+    /// push that follows; the element still isn't given to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_right_after_a_disconnect_is_not_lost() {
+        let addr = server().await;
+        let mut c = connect(addr).await;
+        for i in 0..300 {
+            let mut gone = Vec::new();
+            for _ in 0..3 {
+                let mut g = connect(addr).await;
+                roundtrip(&mut g, b"CLIENT SETNAME gone\r\n", b"+OK\r\n").await;
+                g.write_all(b"BLPOP q 0\r\n").await.unwrap();
+                gone.push(g);
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            if i % 2 == 0 {
+                drop(gone);
+                roundtrip(&mut c, b"RPUSH q x\r\n", b":1\r\n").await;
+            } else {
+                roundtrip(
+                    &mut c,
+                    b"CLIENT KILL TYPE normal\r\nRPUSH q x\r\n",
+                    b":3\r\n:1\r\n",
+                )
+                .await;
+            }
+            roundtrip(&mut c, b"LLEN q\r\nDEL q\r\n", b":1\r\n:1\r\n").await;
+        }
+    }
+
     #[tokio::test]
     async fn moves_chain_through_waiters() {
         let addr = server().await;
