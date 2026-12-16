@@ -912,8 +912,7 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   a 30 s timeout). Both fixed with tests that fail on the old code; both
   are in 0.1.1. The soak job's RSS limit failed too (222 -> 338 MB,
   `used_memory` -2.5%): it ran a glibc build; it runs the musl one now.
-- [ ] Full `Fuzz and soak` run on that code, and the 24-hour soak again:
-  blocking commands changed.
+- [ ] Full `Fuzz and soak` run on that code (run 49885070133).
 - [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
   bad directive). Small; can slip.
 - [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with
@@ -923,8 +922,9 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   jobs pile up and are drained, every job exactly once) and has
   keyspace notifications on (`KEA`, a client on the expired events).
   RPC over lists (pyredisrpc, `scripts/soak_rpc.py`) runs next to it.
-  Running since 2026-12-16 17:01 UTC on `1dac540` (release run
-  49832657123), hizir `/opt/kvbench/logs/soak-2026-12-16-170116.log`.
+  Running since 2026-12-16 19:57 UTC on `ee29251` (release run
+  49889846315), hizir `/opt/kvbench/logs/soak-2026-12-16-195737.log`; the
+  one of `1dac540` was stopped after 2.9 clean hours for it.
 - [ ] Release: version, changelog section, tag (on the user's word), then
   our projects through `fab dist`.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
