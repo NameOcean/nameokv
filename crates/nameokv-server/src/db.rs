@@ -1685,15 +1685,6 @@ impl Keyspace {
         &self.dbs[index]
     }
 
-    /// Database `index`, adding databases if needed (used when loading
-    /// files that may come from a server with more databases).
-    pub fn db_growing(&mut self, index: usize) -> &mut Store {
-        if index >= self.dbs.len() {
-            self.dbs.resize_with(index + 1, Store::default);
-        }
-        &mut self.dbs[index]
-    }
-
     /// `(index, store)` for every database, empty ones included.
     pub fn iter(&self) -> impl Iterator<Item = (usize, &Store)> {
         self.dbs.iter().enumerate()
@@ -1722,17 +1713,6 @@ impl Keyspace {
 
     pub fn is_empty(&self) -> bool {
         self.dbs.iter().all(Store::is_empty)
-    }
-
-    /// Changes the number of databases. Fails with the first non-empty
-    /// database that would be dropped.
-    pub fn set_databases(&mut self, n: usize) -> Result<(), usize> {
-        if let Some(i) = (n..self.dbs.len()).find(|&i| !self.dbs[i].is_empty()) {
-            return Err(i);
-        }
-        self.dbs
-            .resize_with(n.clamp(1, MAX_DATABASES), Store::default);
-        Ok(())
     }
 
     pub fn swap(&mut self, a: usize, b: usize) {

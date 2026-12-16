@@ -5,7 +5,9 @@ DUMP payloads, compared key by key against that server's own replies.
     python scripts/rdb_compat.py <redis-server or valkey-server binary> \
         [--nameokv target/release/nameokv-server] [--keep DIR] [--fixture-dir DIR]
 
-It starts the given server in a temporary directory, fills it with every
+    python scripts/rdb_compat.py --docker valkey/valkey:9.2
+
+It starts the given server (or the image's, with its modules) in a temporary directory, fills it with every
 data type in every encoding (streams with consumer groups included), saves,
 and reads every key back from it. Then:
 
@@ -95,13 +97,14 @@ def free_port():
 
 
 def wait_port(port, proc, log):
-    for _ in range(300):
+    for _ in range(600):
         if proc.poll() is not None:
             raise RuntimeError("server exited:\n" + open(log).read())
         try:
-            socket.create_connection(("127.0.0.1", port)).close()
-            return
-        except OSError:
+            # Docker accepts connections before the server in it listens.
+            if Conn(port)("PING") == "PONG":
+                return
+        except (OSError, EOFError):
             time.sleep(0.05)
     raise RuntimeError("server didn't start:\n" + open(log).read())
 
@@ -110,6 +113,14 @@ def start(cmd, port, log):
     proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT)
     wait_port(port, proc, log)
     return proc
+
+
+def docker_command(image, port, data):
+    """Runs the image's server on our port and directory, as our user."""
+    name = "valkey-server" if "valkey" in image else "redis-server"
+    return ["docker", "run", "--rm", "--user", "%d:%d" % (os.getuid(), os.getgid()),
+            "-p", "127.0.0.1:%d:%d" % (port, port), "-v", "%s:/data" % data, image,
+            name, "--dir", "/data", "--bind", "0.0.0.0", "--protected-mode", "no"]
 
 
 def stop(proc):
@@ -285,12 +296,17 @@ def rdb_version(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("server")
+    ap.add_argument("server", nargs="?")
+    ap.add_argument("--docker", metavar="IMAGE",
+                    help="run the server of this image (the working directory, see --keep, "
+                         "must be one Docker can mount)")
     ap.add_argument("--nameokv", default="target/release/nameokv-server")
     ap.add_argument("--keep")
     ap.add_argument("--fixture-dir")
     a = ap.parse_args()
-    work = a.keep or tempfile.mkdtemp(prefix="rdb-compat-")
+    if bool(a.server) == bool(a.docker):
+        ap.error("give a server binary or --docker IMAGE")
+    work = a.keep and os.path.abspath(a.keep) or tempfile.mkdtemp(prefix="rdb-compat-")
     os.makedirs(work, exist_ok=True)
     src_dir = os.path.join(work, "source")
     os.makedirs(src_dir, exist_ok=True)
@@ -298,7 +314,8 @@ def main():
     good = True
 
     port = free_port()
-    src = start([a.server, "--port", str(port), "--dir", src_dir, "--save", "",
+    command = docker_command(a.docker, port, src_dir) if a.docker else [a.server, "--dir", src_dir]
+    src = start(command + ["--port", str(port), "--save", "",
                  "--appendonly", "no", "--enable-debug-command", "yes"],
                 port, os.path.join(work, "source.log"))
     try:

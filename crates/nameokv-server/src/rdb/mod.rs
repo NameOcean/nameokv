@@ -153,6 +153,11 @@ pub enum RdbError {
     },
     /// A value type or feature NameoKV does not support yet.
     Unsupported(String),
+    /// A key in a database past the configured ones.
+    NoDatabase {
+        db: u64,
+        databases: usize,
+    },
 }
 
 impl fmt::Display for RdbError {
@@ -174,6 +179,11 @@ impl fmt::Display for RdbError {
                 "checksum mismatch (file says {expected:016x}, computed {actual:016x})"
             ),
             RdbError::Unsupported(what) => write!(f, "unsupported in this version: {what}"),
+            RdbError::NoDatabase { db, databases } => write!(
+                f,
+                "it has keys in database {db}, but only {databases} databases are configured \
+                 (use --databases)"
+            ),
         }
     }
 }
@@ -215,9 +225,9 @@ pub fn save_snapshot_to_path(ks: Keyspace, path: &Path) -> io::Result<()> {
     result
 }
 
-pub fn load_from_path(path: &Path) -> Result<(Keyspace, LoadStats), RdbError> {
+pub fn load_from_path(path: &Path, databases: usize) -> Result<(Keyspace, LoadStats), RdbError> {
     let bytes = fs::read(path)?;
-    read(&bytes)
+    read(&bytes, databases)
 }
 
 #[cfg(test)]

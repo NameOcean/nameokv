@@ -8,10 +8,10 @@ use nameokv_server::rdb;
 
 fuzz_target!(|data: &[u8]| {
     let _ = rdb::restore(data);
-    if let Ok((ks, _)) = rdb::read(data) {
+    if let Ok((ks, _)) = rdb::read(data, 16) {
         let mut out = Vec::new();
         rdb::write(&ks, &mut out).expect("write to memory");
-        let (again, _) = rdb::read(&out).expect("re-read our own RDB output");
+        let (again, _) = rdb::read(&out, 16).expect("re-read our own RDB output");
         assert_eq!(again.len(), ks.len());
     }
 });

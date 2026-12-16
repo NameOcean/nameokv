@@ -195,16 +195,8 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
         let path = cfg.rdb_path();
         if path.exists() {
             let start = Instant::now();
-            let (mut ks, stats) =
-                rdb::load_from_path(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            ks.set_databases(cfg.databases).map_err(|i| {
-                format!(
-                    "{} has keys in database {i}, but only {} databases are configured \
-                     (use --databases)",
-                    path.display(),
-                    cfg.databases
-                )
-            })?;
+            let (ks, stats) = rdb::load_from_path(&path, cfg.databases)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             report.lines.push(format!(
                 "DB loaded from {} (RDB v{}): {} keys in {} ms",
                 path.display(),

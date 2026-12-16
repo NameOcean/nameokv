@@ -82,6 +82,11 @@ All notable changes to NameoKV. The format follows
   a set of one, deleted and recreated the key, which lost its TTL.
 - **Keyspace hits and misses count inside `EXEC` and scripts**, as in the
   reference server; only commands sent on their own did.
+- **A file naming a high database no longer takes memory before it is
+  refused.** Loading an RDB file or AOF base created every database up to
+  the highest one in it, some 50 KB each, and only then compared with
+  `databases`; a damaged file of 27 KB took 720 MB (found by fuzzing). It
+  stops at the first such key now, with the same advice.
 - **`SHUTDOWN` removes the pid file.** Only a signal did; the command
   exited without it.
 

@@ -49,7 +49,7 @@ fn payload(body: &[u8], version: u16) -> Vec<u8> {
 }
 
 fn unsupported(bytes: &[u8]) -> String {
-    match read(bytes) {
+    match read(bytes, 16) {
         Err(RdbError::Unsupported(what)) => what,
         Err(other) => panic!("not refused as unsupported: {other}"),
         Ok(_) => panic!("loaded"),
@@ -87,7 +87,7 @@ fn kv(pairs: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[test]
 fn loads_a_redis_8_6_file() {
-    let (mut ks, stats) = read(include_bytes!("fixtures/redis-8.6.rdb")).unwrap();
+    let (mut ks, stats) = read(include_bytes!("fixtures/redis-8.6.rdb"), 16).unwrap();
     assert_eq!(stats.version, 13);
     assert_eq!(stats.keys, 9);
     // One field each of a type 25 (listpack) and a type 24 (table) hash had
@@ -187,7 +187,7 @@ fn reads_valkey_9_files() {
     body.extend(&valkey_hash(&[("keep", "1", -1), ("gone", "2", 1000)])[1..]);
     body.extend([TYPE_STRING, 1, b's', 1, b'v']);
     for magic in [&b"VALKEY080"[..], b"VALKEY081"] {
-        let (mut ks, stats) = read(&file(magic, &body)).unwrap();
+        let (mut ks, stats) = read(&file(magic, &body), 16).unwrap();
         assert_eq!(stats.keys, 2);
         assert_eq!(stats.expired_fields, 1);
         assert_eq!(hash(&mut ks, "h"), kv(&[("keep", "1")]));
@@ -211,20 +211,23 @@ fn reads_valkey_9_files() {
     // The same code from a Redis file is Redis's pre-GA listpack hash.
     let mut redis23 = vec![TYPE_HASH_LISTPACK_EX_PRE_GA, 1, b'h'];
     s(&mut redis23, &lp(&[b"f", b"v", b"0"]));
-    let (mut ks, _) = read(&file(b"REDIS0012", &redis23)).unwrap();
+    let (mut ks, _) = read(&file(b"REDIS0012", &redis23), 16).unwrap();
     assert_eq!(hash(&mut ks, "h"), kv(&[("f", "v")]));
 
     // Versions: Valkey's magic only from 80, Redis's only up to 17.
     for bad in [&b"VALKEY011"[..], b"VALKEY082", b"REDIS0018", b"REDIS0080"] {
         assert!(
-            matches!(read(&file(bad, &[])), Err(RdbError::UnsupportedVersion(_))),
+            matches!(
+                read(&file(bad, &[]), 16),
+                Err(RdbError::UnsupportedVersion(_))
+            ),
             "{}",
             String::from_utf8_lossy(bad)
         );
     }
     // Valkey 9.2's whole-file compression.
     assert!(unsupported(b"VCS\x01\x02\x03\x04\x05\x06").contains("rdbcompression"));
-    assert!(matches!(read(b"VALKEY"), Err(RdbError::Truncated)));
+    assert!(matches!(read(b"VALKEY", 16), Err(RdbError::Truncated)));
 }
 
 #[test]
@@ -307,7 +310,7 @@ fn reads_redis_8_8_to_8_12_additions() {
     body.extend(0x1234u64.to_be_bytes());
     body.extend([2, 2, 0]);
 
-    let (mut ks, stats) = read(&file(b"REDIS0017", &body)).unwrap();
+    let (mut ks, stats) = read(&file(b"REDIS0017", &body), 16).unwrap();
     assert_eq!(stats.keys, 7);
     assert_eq!(stats.expired_fields, 2);
     assert_eq!(hash(&mut ks, "t1"), kv(&[("a", "1"), ("b", "2")]));
@@ -322,7 +325,7 @@ fn reads_redis_8_8_to_8_12_additions() {
     // An unknown template, and a template reference in a DUMP payload.
     let mut orphan = vec![TYPE_HASH_TMPL_ARRAY_REF, 1, b'h', 9, 1, b'x', 1, b'y'];
     assert!(matches!(
-        read(&file(b"REDIS0017", &orphan)),
+        read(&file(b"REDIS0017", &orphan), 16),
         Err(RdbError::Corrupt(_))
     ));
     orphan.splice(1..3, []);
@@ -428,14 +431,14 @@ fn reads_the_short_backlens_of_rdb_14_and_15() {
     let mut body = vec![TYPE_LIST_QUICKLIST_2, 1, b'l', 1, 2];
     s(&mut body, &short);
     for magic in [&b"REDIS0014"[..], b"REDIS0015"] {
-        let (mut ks, _) = read(&file(magic, &body)).unwrap();
+        let (mut ks, _) = read(&file(magic, &body), 16).unwrap();
         let Value::List(l) = &ks.db(0).get(b"l").unwrap().value else {
             panic!("list")
         };
         assert_eq!(l.len(), 2);
         assert_eq!(l[1], b"next");
     }
-    assert!(read(&file(b"REDIS0013", &body)).is_err());
+    assert!(read(&file(b"REDIS0013", &body), 16).is_err());
 }
 
 #[test]

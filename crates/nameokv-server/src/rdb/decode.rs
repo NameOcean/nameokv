@@ -4,7 +4,7 @@ use std::time::Duration;
 use super::packed::{self, Item};
 use super::*;
 use crate::clock::{instant_from_unix, unix_now};
-use crate::db::{Entry, Keyspace, MAX_DATABASES, Value};
+use crate::db::{Entry, Keyspace, Value};
 use crate::dict::Dict;
 use crate::members::Members;
 use crate::stream::{Consumer, Group, Pending, Stream, StreamId};
@@ -860,24 +860,26 @@ fn type_name(kind: u8, family: Family) -> String {
     format!("{name} (RDB type {kind})")
 }
 
-/// Parses a whole RDB file.
-pub fn read(buf: &[u8]) -> Result<(Keyspace, LoadStats), RdbError> {
-    read_prefix(buf).map(|(ks, stats, _)| (ks, stats))
+/// Parses a whole RDB file into a keyspace of `databases` databases.
+pub fn read(buf: &[u8], databases: usize) -> Result<(Keyspace, LoadStats), RdbError> {
+    read_prefix(buf, databases).map(|(ks, stats, _)| (ks, stats))
 }
 
 /// Parses an RDB image at the start of `buf` and also returns how many
-/// bytes it used (an AOF file may continue with commands after it).
+/// bytes it used (an AOF file may continue with commands after it). A key
+/// in a database past the last one is an error: databases are never added
+/// for it, since each costs some 50 KB and the number is the file's word.
 ///
 /// Large files load in parallel: this thread decodes (the format can only
 /// be read in order) and hands each key to the worker that owns its
 /// stripe, so table inserts and allocations, most of the time, run on
 /// several cores; the checksum is computed on another thread meanwhile.
-pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError> {
+pub fn read_prefix(buf: &[u8], databases: usize) -> Result<(Keyspace, LoadStats, usize), RdbError> {
     let (family, version) = header(buf)?;
     let mut r = Reader::new(buf, version, family, false);
     r.pos = 9; // REDISnnnn, VALKEYnnn
 
-    let mut ks = Keyspace::default();
+    let mut ks = Keyspace::new(databases);
     let mut d = Decoder {
         stats: LoadStats {
             version,
@@ -903,23 +905,12 @@ pub fn read_prefix(buf: &[u8]) -> Result<(Keyspace, LoadStats, usize), RdbError>
     std::thread::scope(|s| {
         let crc = (workers > 0 && version >= 5)
             .then(|| s.spawn(|| crc64::update_parallel(&buf[..guessed_end], CRC_THREADS)));
-        loop {
-            // Inserting into databases that don't exist yet means adding
-            // them, which needs the keyspace to itself: the workers stop
-            // for that (rare: a database past the configured count).
-            let grow = if workers == 0 {
-                d.run(&mut r, ks.databases(), |db, key, entry| {
-                    ks.db(db).set(key, entry);
-                })?
-            } else {
-                d.run_parallel(&mut r, &ks, workers)?
-            };
-            match grow {
-                Some(db) => {
-                    ks.db_growing(db);
-                }
-                None => break,
-            }
+        if workers == 0 {
+            d.run(&mut r, ks.databases(), |db, key, entry| {
+                ks.db(db).set(key, entry);
+            })?;
+        } else {
+            d.run_parallel(&mut r, &ks, workers)?;
         }
 
         // Version 5+ ends with a CRC64 of everything before it (0 = disabled).
@@ -983,7 +974,7 @@ const BATCH: usize = 256;
 
 type Batch = Vec<(usize, Vec<u8>, Entry)>;
 
-/// The state of the main loop of [`read_prefix`], kept across its pauses.
+/// The state of the main loop of [`read_prefix`].
 struct Decoder {
     stats: LoadStats,
     now_unix: Duration,
@@ -997,20 +988,18 @@ struct Decoder {
 
 impl Decoder {
     /// Reads opcodes and keys, giving each key to load to `insert`, until
-    /// the end (`None`) or until a key would go to a database at or past
-    /// `databases` (`Some(that database)`; the caller adds it and calls
-    /// again).
+    /// the end. A live key in a database at or past `databases` is an error.
     fn run(
         &mut self,
         r: &mut Reader<'_>,
         databases: usize,
         mut insert: impl FnMut(usize, Vec<u8>, Entry),
-    ) -> R<Option<usize>> {
+    ) -> R<()> {
         let redis = r.family == Family::Redis;
         loop {
             let op = r.u8()?;
             match op {
-                OP_EOF => return Ok(None),
+                OP_EOF => return Ok(()),
                 OP_KEY_NOEVICT if redis => {}
                 OP_HASH_TEMPLATE if redis => r.template_record()?,
                 OP_KEY_META if redis => self.key_meta = r.key_meta()?,
@@ -1026,12 +1015,7 @@ impl Decoder {
                         "inline replication commands (Valkey forkless sync)".into(),
                     ));
                 }
-                OP_SELECTDB => {
-                    self.db = r.len()?;
-                    if self.db >= MAX_DATABASES as u64 {
-                        return Err(RdbError::Corrupt("database number out of range"));
-                    }
-                }
+                OP_SELECTDB => self.db = r.len()?,
                 OP_RESIZEDB => {
                     r.len()?;
                     r.len()?;
@@ -1060,12 +1044,6 @@ impl Decoder {
                     return Err(RdbError::Unsupported("server-side functions".into()));
                 }
                 kind => {
-                    let db = self.db as usize;
-                    if db >= databases {
-                        // Read the key again once the database exists.
-                        r.pos -= 1;
-                        return Ok(Some(db));
-                    }
                     let key = r.string()?;
                     if let Some(class) = self.key_meta.take() {
                         return Err(RdbError::Unsupported(format!(
@@ -1083,6 +1061,13 @@ impl Decoder {
                     if expires.is_some_and(|at| at <= self.now_unix) {
                         self.stats.expired += 1;
                     } else if !value.is_empty_collection() {
+                        let db = usize::try_from(self.db)
+                            .ok()
+                            .filter(|&db| db < databases)
+                            .ok_or(RdbError::NoDatabase {
+                                db: self.db,
+                                databases,
+                            })?;
                         let at = expires.map(instant_from_unix);
                         insert(db, key, Entry::with_expiry(value, at));
                         self.stats.keys += 1;
@@ -1096,12 +1081,7 @@ impl Decoder {
     /// [`Decoder::run`] with `workers` threads inserting into `ks`, each
     /// into its own share of the stripes (so they never wait for each
     /// other's locks).
-    fn run_parallel(
-        &mut self,
-        r: &mut Reader<'_>,
-        ks: &Keyspace,
-        workers: usize,
-    ) -> R<Option<usize>> {
+    fn run_parallel(&mut self, r: &mut Reader<'_>, ks: &Keyspace, workers: usize) -> R<()> {
         use crate::db::{Keys, StripeMask, stripe_of};
         std::thread::scope(|s| {
             let mut senders = Vec::with_capacity(workers);

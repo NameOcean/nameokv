@@ -91,7 +91,10 @@ and by `RESTORE` of `DUMP` payloads) with the old server's replies.
 
 ```bash
 python3 scripts/rdb_compat.py /usr/bin/valkey-server --nameokv /usr/bin/nameokv-server
-``` A dump with keys in
+python3 scripts/rdb_compat.py --docker valkey/valkey:9.2 --nameokv /usr/bin/nameokv-server
+```
+
+A dump with keys in
 database 20 needs `--databases 21` or more; NameoKV stops rather than drop them.
 
 ### From an AOF directory

@@ -164,7 +164,7 @@ fn roundtrips_every_type() {
     write(&Keyspace::from(original.clone()), &mut bytes).unwrap();
     assert!(bytes.starts_with(b"REDIS0011"));
 
-    let (mut loaded, stats) = read(&bytes).unwrap();
+    let (mut loaded, stats) = read(&bytes, 16).unwrap();
     assert_eq!(stats.keys, 11);
     assert_eq!(dump(loaded.db(0)), dump(&mut original));
 
@@ -184,7 +184,7 @@ fn skips_expired_keys() {
     s.set(b("kept"), Entry::new(Value::Str(b("y").into())));
     let mut bytes = Vec::new();
     write(&Keyspace::from(s), &mut bytes).unwrap();
-    let (loaded, stats) = read(&bytes).unwrap();
+    let (loaded, stats) = read(&bytes, 16).unwrap();
     assert_eq!(stats.keys, 1);
     assert_eq!(loaded.len(), 1);
 }
@@ -196,15 +196,15 @@ fn detects_corruption() {
 
     let mut flipped = bytes.clone();
     flipped[20] ^= 0xff;
-    assert!(read(&flipped).is_err());
+    assert!(read(&flipped, 16).is_err());
 
     assert!(matches!(
-        read(&bytes[..bytes.len() - 3]),
+        read(&bytes[..bytes.len() - 3], 16),
         Err(RdbError::Truncated)
     ));
-    assert!(matches!(read(b"NOTREDIS0011"), Err(RdbError::BadMagic)));
+    assert!(matches!(read(b"NOTREDIS0011", 16), Err(RdbError::BadMagic)));
     assert!(matches!(
-        read(b"REDIS0099\xff"),
+        read(b"REDIS0099\xff", 16),
         Err(RdbError::UnsupportedVersion(99))
     ));
 
@@ -212,7 +212,7 @@ fn detects_corruption() {
     let mut no_crc = bytes.clone();
     let n = no_crc.len();
     no_crc[n - 8..].fill(0);
-    assert!(read(&no_crc).is_ok());
+    assert!(read(&no_crc, 16).is_ok());
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn reads_compact_encodings_and_old_opcodes() {
     let crc = crc64::update(0, &f);
     f.extend(crc.to_le_bytes());
 
-    let (mut store, stats) = read(&f).unwrap();
+    let (mut store, stats) = read(&f, 16).unwrap();
     assert_eq!(stats.keys, 4);
     assert_eq!(stats.max_db, 1);
     assert_eq!(dump(store.db(1)), vec![("x".into(), "str:y".into())]);
@@ -259,7 +259,7 @@ fn reads_compact_encodings_and_old_opcodes() {
 fn reports_unsupported_types() {
     let mut f = b"REDIS0011".to_vec();
     f.extend([7, 1, b'k', 0]); // a module value
-    match read(&f) {
+    match read(&f, 16) {
         Err(RdbError::Unsupported(msg)) => {
             assert!(msg.contains("module") && msg.contains("\"k\""), "{msg}")
         }
@@ -274,7 +274,7 @@ fn save_is_atomic_and_loadable() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("dump.rdb");
     save_to_path(&Keyspace::from(sample_store()), &path).unwrap();
-    let (store, _) = load_from_path(&path).unwrap();
+    let (store, _) = load_from_path(&path, 16).unwrap();
     assert_eq!(store.len(), 11);
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -296,22 +296,46 @@ fn roundtrips_several_databases() {
         .set(b("z"), Entry::new(Value::Str(b("last").into())));
     let mut bytes = Vec::new();
     write(&ks, &mut bytes).unwrap();
-    let (mut loaded, stats) = read(&bytes).unwrap();
+    let (mut loaded, stats) = read(&bytes, 16).unwrap();
     assert_eq!((stats.keys, stats.max_db), (3, 15));
     assert_eq!(dump(loaded.db(5)), vec![("a".into(), "str:five".into())]);
     assert_eq!(loaded.db(1).len(), 0);
     // Too few databases configured for this file:
-    assert_eq!(loaded.set_databases(8), Err(15));
-    assert!(loaded.set_databases(16).is_ok());
+    assert!(matches!(
+        read(&bytes, 8),
+        Err(RdbError::NoDatabase {
+            db: 15,
+            databases: 8
+        })
+    ));
+}
+
+/// Found by fuzzing: a file naming a high database used to get every
+/// database up to it before it was refused. Keys that have expired don't
+/// count.
+#[test]
+fn a_database_past_the_last_is_refused() {
+    let with = |expire_ms: u64| {
+        let mut f = b"REDIS0011".to_vec();
+        f.extend([OP_SELECTDB, 0x81]);
+        f.extend((u64::MAX - 1).to_be_bytes());
+        f.push(OP_EXPIRETIME_MS);
+        f.extend(expire_ms.to_le_bytes());
+        f.extend([TYPE_STRING, 1, b'k', 1, b'v', OP_EOF]);
+        let crc = crc64::update(0, &f);
+        f.extend(crc.to_le_bytes());
+        f
+    };
+    let e = read(&with(u64::MAX / 4), 16).err().unwrap();
+    assert!(e.to_string().contains("18446744073709551614"), "{e}");
+    assert_eq!(read(&with(1000), 16).unwrap().1.expired, 1);
 }
 
 /// A file large enough to load with worker threads: every key arrives,
-/// in its own database (one past the default 16 included, which pauses the
-/// workers to add it), with its TTL, and a corrupt file is still refused.
+/// in its own database (one past the default 16 included), with its TTL, and a corrupt file is still refused.
 #[test]
 fn large_files_load_in_parallel() {
-    let mut ks = Keyspace::default();
-    ks.db_growing(20);
+    let mut ks = Keyspace::new(21);
     let value = vec![b'v'; 40];
     for i in 0..60_000u32 {
         let db = [0, 3, 20][i as usize % 3];
@@ -335,7 +359,7 @@ fn large_files_load_in_parallel() {
         bytes.len()
     );
 
-    let (mut loaded, stats) = read(&bytes).unwrap();
+    let (mut loaded, stats) = read(&bytes, 21).unwrap();
     assert_eq!((stats.keys, stats.max_db), (60_001, 20));
     for db in [0, 3, 20] {
         assert_eq!(dump(loaded.db(db)), dump(ks.db(db)), "database {db}");
@@ -345,9 +369,9 @@ fn large_files_load_in_parallel() {
     let mut flipped = bytes.clone();
     let at = bytes.len() / 2;
     flipped[at] ^= 0x01;
-    assert!(read(&flipped).is_err());
+    assert!(read(&flipped, 21).is_err());
     // A file cut short is refused too.
-    assert!(read(&bytes[..bytes.len() - 100]).is_err());
+    assert!(read(&bytes[..bytes.len() - 100], 21).is_err());
 }
 
 /// RESIZEDB counts the keys actually written: expired ones that weren't
@@ -369,7 +393,7 @@ fn resizedb_counts_only_live_keys() {
     // SELECTDB 0, RESIZEDB 2000 keys, 1000 with a TTL (14-bit lengths).
     let header = [0xFE, 0, 0xFB, 0x47, 0xD0, 0x43, 0xE8];
     assert!(bytes.windows(header.len()).any(|w| w == header));
-    assert_eq!(read(&bytes).unwrap().1.keys, 2000);
+    assert_eq!(read(&bytes, 16).unwrap().1.keys, 2000);
 }
 
 /// A writer that fails part way: the error comes back, and no encoding
@@ -403,7 +427,7 @@ fn write_returns_the_writers_error() {
     }
     let mut bytes = Vec::new();
     write(&ks, &mut bytes).unwrap();
-    assert_eq!(read(&bytes).unwrap().1.keys, 20_000);
+    assert_eq!(read(&bytes, 16).unwrap().1.keys, 20_000);
 }
 
 /// A snapshot (BGSAVE's) shares the stripes and keeps what they held:
@@ -434,7 +458,7 @@ fn snapshot_is_copy_on_write() {
 
     let mut bytes = Vec::new();
     super::encode::write_snapshot(snapshot, &mut bytes).unwrap();
-    let (mut saved, _) = read(&bytes).unwrap();
+    let (mut saved, _) = read(&bytes, 16).unwrap();
     assert_eq!(saved.db(0).len(), 5000);
     assert_eq!(str_of(saved.db(0).get(b"key:0")), Some("old".into()));
     assert_eq!(str_of(saved.db(0).get(b"key:1")), Some("old".into()));

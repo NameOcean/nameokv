@@ -895,10 +895,18 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   every class of Redis 8.6, events and their order compared with it
   (`scripts/diff_events.py`, `compat/diff/events.txt`, 0 differences).
   No measurable cost while off (laptop, one server thread).
-- [ ] `scripts/rdb_compat.py` against real Redis 8.12 and Valkey 9.0/9.2
-  binaries, and `redis:8` with its bundled modules. So far only Redis
-  8.6.2 was compared live; the rest is covered by files built after their
-  sources (`rdb/newer_tests.rs`).
+- [x] `scripts/rdb_compat.py` against real Redis 8.12 and Valkey 9.0/9.2,
+  2026-12-16 (`--docker redis:8.12`, `valkey/valkey:9.0`, `:9.2`): every
+  key the same from the file and by `RESTORE`. By hand with 8.12: template
+  hashes, sets that had member TTLs and IDMP streams load; arrays, live
+  member TTLs and `XNACK`ed entries are refused naming the key. Its bundled
+  modules don't matter while unused; JSON, Bloom, time series, vector set
+  and search data are refused naming the module.
+- [x] Fuzzing, 2026-12-16: the weekly run of 2026-12-13 had failed unseen
+  (`rdb`, memory: a file naming database 14456). Fixed, as was the `resp`
+  target's own check, outdated since line breaks became spaces. The fix is
+  newer than the soaked build: it only touches loading. Full run on the
+  fixed code: see the `Fuzz and soak` workflow.
 - [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
   bad directive). Small; can slip.
 - [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with

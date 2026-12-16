@@ -47,15 +47,8 @@ pub fn load(
         // A base is an RDB file, or AOF commands optionally preceded by an
         // RDB image (the "RDB preamble").
         let rest = if bytes.starts_with(b"REDIS") || bytes.starts_with(b"VALKEY") {
-            let (mut ks, _, used) =
-                rdb::read_prefix(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            ks.set_databases(databases).map_err(|i| {
-                format!(
-                    "{} has keys in database {i}, but only {databases} databases are \
-                     configured (use --databases)",
-                    path.display()
-                )
-            })?;
+            let (ks, _, used) = rdb::read_prefix(&bytes, databases)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             *db.lock() = ks;
             &bytes[used..]
         } else {

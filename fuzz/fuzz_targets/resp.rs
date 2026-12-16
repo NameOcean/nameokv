@@ -1,5 +1,6 @@
 //! The RESP parser: never panics, never reads past what it reports using,
-//! and a parsed frame survives an encode/parse round trip.
+//! and a parsed frame survives an encode/parse round trip (but for line
+//! breaks in one-line replies, which are written as spaces).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -14,7 +15,11 @@ fuzz_target!(|data: &[u8]| {
         match parse(&bytes) {
             Ok(Some((again, n))) => {
                 assert_eq!(n, bytes.len());
-                assert_eq!(again, frame);
+                assert_eq!(again.to_bytes(), bytes);
+                let text = format!("{frame:?}");
+                if !text.contains("\\r") && !text.contains("\\n") {
+                    assert_eq!(again, frame);
+                }
             }
             other => panic!("re-encoded frame did not parse: {other:?}"),
         }
