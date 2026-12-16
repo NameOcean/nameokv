@@ -50,9 +50,19 @@ KEYS = 20000
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port below the range the system picks client ports from. A client
+    connecting to a port of that range where nothing listens can be given the
+    same port as its own: it is then connected to itself and reads its own
+    commands as replies. So clients also say 127.0.0.1: `localhost` may mean
+    ::1 first, where the server doesn't listen."""
+    while True:
+        port = random.randrange(20000, 30000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 def rss_kb(pid):
@@ -62,7 +72,7 @@ def rss_kb(pid):
 
 def worker(port, stop, errors, seed):
     rnd = random.Random(seed)
-    r = redis.Redis(port=port, protocol=2)
+    r = redis.Redis(host="127.0.0.1", port=port, protocol=2)
     script = r.register_script(
         "local v = redis.call('incr', KEYS[1]) redis.call('expire', KEYS[1], 30) return v"
     )
@@ -120,7 +130,7 @@ def worker(port, stop, errors, seed):
                 r.setbit(f"bits:{k % 100}", rnd.randrange(8000), 1)
                 r.expire(f"bits:{k % 100}", 600)
             elif op == 14:
-                c = redis.Redis(port=port, protocol=2)
+                c = redis.Redis(host="127.0.0.1", port=port, protocol=2)
                 c.client_setname(f"short-{k}")
                 c.ping()
                 c.close()
@@ -272,7 +282,7 @@ def restart_check(r, server, start_server, rq_port=None):
 
 
 def subscriber(port, stop):
-    r = redis.Redis(port=port, protocol=2)
+    r = redis.Redis(host="127.0.0.1", port=port, protocol=2)
     p = r.pubsub()
     p.psubscribe("chan:*", "__keyevent@0__:expired", "__keyevent@0__:evicted")
     expired = 0
@@ -309,7 +319,7 @@ def main():
              "--auto-aof-rewrite-min-size", "16mb", "--notify-keyspace-events", "KEA"],
             stdout=open(os.path.join(data, log), "w"), stderr=subprocess.STDOUT,
         )
-        c = redis.Redis(port=port, protocol=2)
+        c = redis.Redis(host="127.0.0.1", port=port, protocol=2)
         deadline = time.time() + 120  # loading a large AOF takes a while
         while time.time() < deadline and p.poll() is None:
             try:

@@ -66,9 +66,12 @@ def slow(wave, i):
     mark("ok", wave, i)
 
 
+EXPECTED = "a failing job of the soak test"
+
+
 def fail(wave, i):
     mark("failed", wave, i)
-    raise ValueError("a failing job of the soak test")
+    raise ValueError(EXPECTED)
 
 
 def flaky(wave, i):
@@ -105,7 +108,7 @@ def kill(worker):
 class Driver:
     def __init__(self, args):
         self.args = args
-        self.r = redis.Redis(port=args.port, protocol=2)
+        self.r = redis.Redis(host="127.0.0.1", port=args.port, protocol=2)
         self.queues = [rq.Queue(n, connection=self.r) for n in QUEUES]
         self.workers = []
         self.stopping = False
@@ -217,10 +220,10 @@ class Driver:
         found = []
         for q in self.queues:
             for job in rq.job.Job.fetch_many(FailedJobRegistry(queue=q).get_job_ids(), self.r):
-                if job and job.func_name != "soak_rq.fail" and job.args[0] == wave:
-                    result = job.latest_result()
+                result = job and job.args[0] == wave and job.latest_result()
+                if result and EXPECTED not in (result.exc_string or ""):
                     found.append(f"{job.func_name}{job.args} on {q.name}, worker {job.worker_name}, "
-                                 f"{job.started_at} - {job.ended_at}: {result and result.exc_string}")
+                                 f"{job.started_at} - {job.ended_at}: {result.exc_string}")
         return found
 
     def wait_drained(self, wave, want):
@@ -332,7 +335,7 @@ def drain_final(port, r):
 def worker(args):
     # RQ starts its scheduler as a process; macOS's default (spawn) fails on it.
     multiprocessing.set_start_method("fork")
-    r = redis.Redis(port=args.port, protocol=2)
+    r = redis.Redis(host="127.0.0.1", port=args.port, protocol=2)
     cls = rq.SimpleWorker if args.simple else rq.Worker
     # Failing jobs are part of the test, so their tracebacks aren't logged;
     # the driver counts every job.
