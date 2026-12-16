@@ -20,8 +20,16 @@ measured window, if the key count drifts, or if the server stops. At the
 end it writes control keys (strings, a stream and a group reading it),
 saves, and restarts the
 server twice on the same directory, from the AOF and then from the RDB;
-the test fails unless every control key comes back. Needs
-redis-py (compat/python/requirements.txt).
+the test fails unless every control key comes back.
+
+Next to it, scripts/soak_rq.py runs real RQ workers: jobs pile up while the
+workers are held back, then get drained, wave after wave, and every job has
+to run exactly once. A queue left full at the end has to survive both
+restarts and then run. `--rq-jobs 0` leaves this part out.
+
+The server publishes keyspace notifications (`KEA`) and a client listens to
+the expired and evicted events. Needs redis-py and RQ
+(compat/python/requirements.txt).
 """
 
 import argparse
@@ -35,6 +43,8 @@ import threading
 import time
 
 import redis
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # for `python -I`
 
 KEYS = 20000
 
@@ -205,9 +215,15 @@ def check_group(r):
             [(p["message_id"], p["consumer"], p["times_delivered"]) for p in pending])
 
 
-def restart_check(r, server, start_server):
+def restart_check(r, server, start_server, rq_port=None):
     """Writes control keys, saves an RDB, and restarts from the AOF, then
-    from the RDB; returns a failure message or None."""
+    from the RDB; returns a failure message or None. With rq_port, the RQ jobs
+    soak_rq.py left waiting must come back too, and run at the end."""
+    if rq_port:
+        import soak_rq
+        jobs = soak_rq.final_state(r)
+        if len(jobs[0]) != soak_rq.FINAL_JOBS:
+            return f"{len(jobs[0])} RQ jobs waiting before the restart, expected {soak_rq.FINAL_JOBS}"
     p = r.pipeline(transaction=False)
     for i in range(CHECK_KEYS):
         p.set(f"soak:check:{i}", f"value-{i}")
@@ -235,6 +251,12 @@ def restart_check(r, server, start_server):
         got = c.mget([f"soak:check:{i}" for i in range(CHECK_KEYS)])
         got_stream = c.xrange("soak:check:stream")
         got_group = check_group(c)
+        rq_failure = None
+        if rq_port:
+            if soak_rq.final_state(c) != jobs:
+                rq_failure = f"waiting RQ jobs differ after restarting from the {source}"
+            elif source == "RDB":
+                rq_failure = soak_rq.drain_final(rq_port, c)
         server.terminate()
         server.wait(timeout=60)
         if got != [f"value-{i}".encode() for i in range(CHECK_KEYS)]:
@@ -243,17 +265,23 @@ def restart_check(r, server, start_server):
             return f"control stream differs after restarting from the {source}"
         if got_group != group:
             return f"control group differs after restarting from the {source}"
-        print(f"restart from the {source}: control keys intact")
+        if rq_failure:
+            return rq_failure
+        print(f"restart from the {source}: control keys{' and waiting RQ jobs' if rq_port else ''} intact")
     return None
 
 
 def subscriber(port, stop):
     r = redis.Redis(port=port, protocol=2)
     p = r.pubsub()
-    p.psubscribe("chan:*")
+    p.psubscribe("chan:*", "__keyevent@0__:expired", "__keyevent@0__:evicted")
+    expired = 0
     while not stop.is_set():
-        p.get_message(timeout=0.2)
+        m = p.get_message(timeout=0.2)
+        if m and m["type"] == "pmessage" and m["channel"].endswith(b":expired"):
+            expired += 1
     p.close()
+    print(f"{expired} expired events received", flush=True)
 
 
 def main():
@@ -263,9 +291,13 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--sample", type=float, default=0, help="seconds between samples")
     ap.add_argument("--max-growth", type=float, default=10.0, help="percent")
+    ap.add_argument("--rq-jobs", type=int, default=None,
+                    help="RQ jobs that pile up per wave (default: by --hours, at most 20000; 0: no RQ)")
     args = ap.parse_args()
     duration = args.hours * 3600
     sample = args.sample or max(5.0, duration / 400)
+    if args.rq_jobs is None:
+        args.rq_jobs = min(20000, max(500, int(args.hours * 5000)))
 
     port = free_port()
     data = tempfile.mkdtemp(prefix="nameokv-soak-")
@@ -274,7 +306,7 @@ def main():
         p = subprocess.Popen(
             [args.bin, "--port", str(port), "--dir", data, "--save", "",
              "--appendonly", appendonly, "--auto-aof-rewrite-percentage", "100",
-             "--auto-aof-rewrite-min-size", "16mb"],
+             "--auto-aof-rewrite-min-size", "16mb", "--notify-keyspace-events", "KEA"],
             stdout=open(os.path.join(data, log), "w"), stderr=subprocess.STDOUT,
         )
         c = redis.Redis(port=port, protocol=2)
@@ -295,6 +327,13 @@ def main():
     threads.append(threading.Thread(target=subscriber, args=(port, stop)))
     for t in threads:
         t.start()
+    rq_driver = None
+    if args.rq_jobs:
+        # Full and empty queues are each held for longer than one sample, so
+        # every wave's peak is in the samples.
+        rq_driver = subprocess.Popen(
+            [sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "soak_rq.py"),
+             "drive", "--port", str(port), "--jobs", str(args.rq_jobs), "--pause", str(sample * 1.2)])
 
     samples = []  # (elapsed, rss_kb, used_memory, dbsize)
     start = time.time()
@@ -309,6 +348,9 @@ def main():
         if any(isinstance(e, str) for e in errors):
             failed = next(e for e in errors if isinstance(e, str))
             break
+        if rq_driver and rq_driver.poll() is not None:
+            failed = f"the RQ part ended with {rq_driver.returncode}"
+            break
         info = r.info("memory")
         s = (time.time() - start, rss_kb(server.pid), info["used_memory"], r.dbsize())
         samples.append(s)
@@ -320,9 +362,17 @@ def main():
     stop.set()
     for t in threads:
         t.join(timeout=10)
+    if rq_driver and rq_driver.poll() is None:
+        rq_driver.terminate()
+        try:
+            rq_driver.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            rq_driver.kill()
+        if rq_driver.returncode and not failed:
+            failed = f"the RQ part ended with {rq_driver.returncode}"
     ops = sum(e[1] for e in errors if isinstance(e, tuple))
     if not failed:
-        failed = restart_check(r, server, start_server)
+        failed = restart_check(r, server, start_server, port if rq_driver else None)
     else:
         server.terminate()
         server.wait(timeout=30)

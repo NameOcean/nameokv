@@ -904,6 +904,9 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
 - [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with
   `notify-keyspace-events KEA` and a subscriber.
 - [ ] 24-hour soak on hizir: nothing in `[Unreleased]` has had one.
+  Since 2026-12-16 the soak also runs RQ (`scripts/soak_rq.py`: 20,000
+  jobs pile up and are drained, every job exactly once) and has
+  keyspace notifications on (`KEA`, a client on the expired events).
 - [ ] Release: version, changelog section, tag (on the user's word), then
   our projects through `fab dist`.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and

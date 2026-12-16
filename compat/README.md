@@ -58,4 +58,10 @@ cargo +nightly fuzz run rdb fuzz/corpus/rdb fuzz/seeds/rdb -- -max_total_time=60
 ```
 
 `scripts/soak.py --hours 24` runs a mixed workload with AOF rewrites and
-snapshots and fails if memory keeps growing after warm-up.
+snapshots and fails if memory keeps growing after warm-up. Next to it
+`scripts/soak_rq.py` runs real RQ workers (forking ones and `SimpleWorker`):
+up to 20,000 jobs pile up while the workers are suspended or stopped, then
+they are drained, again and again. The jobs include failures, retries,
+dependencies, scheduled and cancelled ones; each must run exactly once, and
+a full queue left at the end must survive the restarts from the AOF and the
+RDB and then run. Needs `pip install -r compat/python/requirements.txt`.

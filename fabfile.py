@@ -230,35 +230,37 @@ SOAK = f"{ROOT}/soak"
             "after-bench": "wait for a running benchmark to finish, then start",
             "run-id": "release workflow run to take the binary from (default: newest for HEAD)"})
 def bench_soak(ctx, hours=24, after_bench=False, run_id=None):
-    """Runs scripts/soak.py (from HEAD) on hizir, under the name kvbench-run
+    """Runs scripts/soak.py (and soak_rq.py, from HEAD) on hizir, under the name kvbench-run
     like a benchmark, so the two never overlap and bench-status / bench-stop
     cover it. The server is its own copy of a release build (default: the
     newest for HEAD's server code), so a benchmark's binary isn't touched.
-    redis-py comes from a venv in /opt/kvbench/soak (pinned in
+    redis-py and RQ come from a venv in /opt/kvbench/soak (pinned in
     compat/python)."""
     c = _conn()
     run_id, nk_commit = _artifact_run(run_id)
     running = c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok
     if running and not after_bench:
         raise SystemExit("a benchmark is running: fab bench-status (or pass --after-bench)")
-    if _local("git", "status", "--porcelain", "scripts/soak.py"):
-        raise SystemExit("scripts/soak.py has uncommitted changes: commit them first")
+    scripts = ["soak.py", "soak_rq.py"]
+    if _local("git", "status", "--porcelain", *(f"scripts/{s}" for s in scripts)):
+        raise SystemExit("the soak scripts have uncommitted changes: commit them first")
     subprocess.run(["git", "push", "origin", "HEAD"], check=True)
     commit = _local("git", "rev-parse", "HEAD")
-    pin = next(line.strip() for line in open("compat/python/requirements.txt")
-               if line.startswith("redis=="))
+    pins = " ".join(shlex.quote(line.strip()) for line in open("compat/python/requirements.txt")
+                    if line.startswith(("redis==", "rq==")))
     c.run(f"mkdir -p {SOAK} {ROOT}/logs")
     with tempfile.TemporaryDirectory() as d:
         c.put(_download_binary(run_id, d), f"{SOAK}/nameokv-server.incoming")
     c.run(f"chmod 755 {SOAK}/nameokv-server.incoming && "
           f"mv {SOAK}/nameokv-server.incoming {SOAK}/nameokv-server")
-    with tempfile.NamedTemporaryFile(suffix=".py") as f:
-        f.write(subprocess.run(["git", "show", "HEAD:scripts/soak.py"], check=True,
-                               capture_output=True).stdout)
-        f.flush()
-        c.put(f.name, f"{SOAK}/soak.py")
+    for script in scripts:
+        with tempfile.NamedTemporaryFile(suffix=".py") as f:
+            f.write(subprocess.run(["git", "show", f"HEAD:scripts/{script}"], check=True,
+                                   capture_output=True).stdout)
+            f.flush()
+            c.put(f.name, f"{SOAK}/{script}")
     c.run(f"test -x {SOAK}/venv/bin/python || ~/.pyenv/versions/3.12.2/bin/python -m venv {SOAK}/venv; "
-          f"{SOAK}/venv/bin/pip install -q --disable-pip-version-check '{pin}'")
+          f"{SOAK}/venv/bin/pip install -q --disable-pip-version-check {pins}")
     # The name is built from a variable: a command line that contains it
     # would find itself in the wait loop.
     wait = "while pgrep -f [k]vbench-run >/dev/null; do sleep 60; done; " if running else ""
