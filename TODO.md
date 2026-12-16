@@ -912,7 +912,11 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   a 30 s timeout). Both fixed with tests that fail on the old code; both
   are in 0.1.1. The soak job's RSS limit failed too (222 -> 338 MB,
   `used_memory` -2.5%): it ran a glibc build; it runs the musl one now.
-- [ ] Full `Fuzz and soak` run on that code (run 49885070133).
+- [x] Full `Fuzz and soak` run on that code (`ee29251`, run 49885070133,
+  2026-12-16): **passed**. 90 minutes per target: `resp` 7.0M inputs,
+  `rdb` 4.5M, `aof` 0.24M. One-hour soak of the musl build: 95 RQ waves,
+  956,351 RPC calls, RSS 209 -> 225 MB (up and down, no climb),
+  `used_memory` +0.9%.
 - [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
   bad directive). Small; can slip.
 - [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with
