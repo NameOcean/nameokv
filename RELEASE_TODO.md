@@ -146,9 +146,9 @@ Steps: KB `runbooks/nameokv-launch.md`.
   it at 22:20 UTC: `redis_local.py` now restarts a process older than the
   installed binary). rspamd's own server on neo2 (port 6380, EVALSHA) moved
   2026-12-15 22:05 UTC on 0.1.1 (nameocean-fwd `nameokv-rspamd`; 21 keys,
-  mail smoke test passed). Left: emailengine (BullMQ), waiting for the
-  CrowdSec ban of the laptop's IP on proxmox3 to end (2026-12-16 ~01:40
-  UTC). Third-party containers (glitchtip, immich: Valkey 9;
+  mail smoke test passed). emailengine was not moved: retired
+  2026-12-16 (nameocean.net's bounces go through Mox and a webhook now), so
+  every Redis/Valkey of our own projects is NameoKV. Third-party containers (glitchtip, immich: Valkey 9;
   owncloud on hizir: unix socket) wait for v0.2.0 items 1-2. KB:
   `runbooks/nameokv-in-projects.md`.
 - [ ] Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
