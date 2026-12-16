@@ -907,6 +907,8 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   Since 2026-12-16 the soak also runs RQ (`scripts/soak_rq.py`: 20,000
   jobs pile up and are drained, every job exactly once) and has
   keyspace notifications on (`KEA`, a client on the expired events).
+  Running since 2026-12-16 16:14 UTC on `1dac540` (release run
+  49832657123), hizir `/opt/kvbench/logs/soak-2026-12-16-161435.log`.
 - [ ] Release: version, changelog section, tag (on the user's word), then
   our projects through `fab dist`.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
