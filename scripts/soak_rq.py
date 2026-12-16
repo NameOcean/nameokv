@@ -30,7 +30,7 @@ import time
 
 import redis
 import rq
-from rq.registry import (DeferredJobRegistry, ScheduledJobRegistry,
+from rq.registry import (DeferredJobRegistry, FailedJobRegistry, ScheduledJobRegistry,
                          StartedJobRegistry, clean_registries)
 from rq.suspension import resume, suspend
 
@@ -38,6 +38,7 @@ QUEUES = ["soak-high", "soak-low"]
 FINAL_QUEUE = "soak-final"
 FINAL_JOBS = 1000
 RESULT_TTL = 30
+FAILURE_TTL = 300  # longer than a drain, so an unexpected failure can be shown
 STALL = 180  # seconds without progress before a drain counts as stuck
 
 
@@ -149,7 +150,7 @@ class Driver:
         """Enqueues job i of the wave and counts in `want` what it must do."""
         q = self.queues[i % 3 == 0]
         kind = i % 100
-        ttl = dict(result_ttl=RESULT_TTL, failure_ttl=RESULT_TTL)
+        ttl = dict(result_ttl=RESULT_TTL, failure_ttl=FAILURE_TTL)
         if kind < 3:
             q.enqueue("soak_rq.fail", wave, i, **ttl)
             want["failed"] += 1
@@ -193,7 +194,7 @@ class Driver:
             batch = range(start, min(start + 500, n))
             self.queues[1].enqueue_many([
                 rq.Queue.prepare_data("soak_rq.quick", (wave, i), result_ttl=RESULT_TTL,
-                                      failure_ttl=RESULT_TTL) for i in batch])
+                                      failure_ttl=FAILURE_TTL) for i in batch])
             want["ok"] += len(batch)
             want["waiting"] += len(batch)
 
@@ -211,6 +212,17 @@ class Driver:
         p.get(f"soakrq:{wave}:callbacks")
         return [int(v or 0) for v in p.execute()]
 
+    def unexpected(self, wave):
+        """Jobs of the wave that failed though they should not have."""
+        found = []
+        for q in self.queues:
+            for job in rq.job.Job.fetch_many(FailedJobRegistry(queue=q).get_job_ids(), self.r):
+                if job and job.func_name != "soak_rq.fail" and job.args[0] == wave:
+                    result = job.latest_result()
+                    found.append(f"{job.func_name}{job.args} on {q.name}, worker {job.worker_name}, "
+                                 f"{job.started_at} - {job.ended_at}: {result and result.exc_string}")
+        return found
+
     def wait_drained(self, wave, want):
         last, since = None, time.time()
         while True:
@@ -223,7 +235,9 @@ class Driver:
                 raise Failed(f"wave {wave}: {state[2]} jobs ran twice")
             if (state, left) != last:
                 last, since = (state, left), time.time()
-            elif time.time() - since > STALL:
+            elif time.time() - since > (STALL if any(map(any, left.values())) else 5):
+                for job in self.unexpected(wave):
+                    print(f"rq: unexpected failure: {job}", flush=True)
                 raise Failed(f"wave {wave} stuck: [ok, failed, twice, callbacks] is {state}, "
                              f"expected {want}; (queued, started, deferred, scheduled): {left}")
             time.sleep(0.2)
