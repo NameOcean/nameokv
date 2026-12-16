@@ -880,41 +880,52 @@ ours and neo2's rspamd run 0.1.1 since 2026-12-15 (checked on the running
 processes 2026-12-16). Left: emailengine. Everything else in `[Unreleased]` has had no
 soak yet.
 
-**v0.2.0, in this order:**
-1. ~~**Unix socket listener** (`unixsocket`, `unixsocketperm`)~~: done
-   2026-12-15 (in `[Unreleased]`). Rocky 10's stock `valkey.conf` (valkey
-   8.1.12-1.el10_3) starts unchanged; `port 0` serves the socket only.
-   Not done: `unixsocketgroup` (commented out in the stock file; still a
-   bad directive). Next: move ownCloud on hizir off redis:6 once 0.2.0 is
-   out.
-2. ~~**Load newer RDB files**~~: done 2026-12-15 (in `[Unreleased]`):
-   RDB 12-17 and `VALKEY080`/`VALKEY081` (Valkey 9.2 writes 81). Compared
-   live (`scripts/rdb_compat.py`) only against Redis 8.6.2, the one at
-   hand; Redis 8.8-8.12 and Valkey 9 formats are covered by files built
-   after their sources in `rdb/newer_tests.rs`. Still to do: run
-   `scripts/rdb_compat.py` against real Redis 8.12 and Valkey 9.0/9.2
-   binaries (Docker or a source build), and against `redis:8` with its
-   bundled modules (their aux data is refused when not empty). Was:
-   Redis 7.4-8.x (RDB 12-17; Redis 8.12 writes 17)
-   and Valkey 9 (`VALKEY080` magic, RDB 80). Without it there is no
-   migration from a current Redis or Valkey; our glitchtip and immich run
-   Valkey 9. Reading only (we keep writing 11, which every one of them
-   reads). Small to medium: new type codes (hash field TTLs, 22-25, see 4).
-3. **Keyspace notifications** (`notify-keyspace-events`, `__keyspace@`/
-   `__keyevent@` from every write path, expiry and eviction): the top item
-   in "After MVP"; Sidekiq-cron, session stores and several frameworks need
-   `Ex`. Medium.
-4. **Hash field TTLs** (`HEXPIRE` family, `HSETEX`/`HGETEX` with expiry):
-   Redis 7.4+ clients use them, and RDB 12+ files carry them (item 2 can
-   load such hashes only once this exists; until then refuse with a clear
-   error). Medium to large.
-5. **Memory per string key** (Task C item 7: 128 vs Redis 106 bytes).
-   Medium. Partly done 2026-12-15 (inline keys and small values, 1.5x
-   slot growth; laptop 122 -> 103 vs Redis 94); hizir RSS still to do.
+**v0.1.2** (scope set 2026-12-16; from `main`): everything that waited in
+`[Unreleased]` for 0.2.0, plus keyspace notifications. It is what the
+machines that can't move yet need, so it doesn't wait for field TTLs.
 
-**Later (v0.3+):** TLS, ACL users, replication (zero-downtime migration),
-client-side caching, cluster. apt/dnf packages wait for the operator's
-decisions in the KB (`designs/nameokv-packages.md`).
+- [x] Unix socket listener (`unixsocket`, `unixsocketperm`), 2026-12-15.
+  Rocky 10's stock `valkey.conf` (valkey 8.1.12-1.el10_3) starts
+  unchanged; `port 0` serves the socket only.
+- [x] Newer RDB files: RDB 12-17 and `VALKEY080`/`VALKEY081`, 2026-12-15.
+- [x] Memory per string key: inline keys and small values, 1.5x slot
+  growth, 2026-12-15 (laptop 122 -> 103 bytes, Redis 94).
+- [x] Parallel `SAVE`, copy-on-write `BGSAVE`, flat combining on hot keys.
+- [x] Keyspace notifications (`notify-keyspace-events`), 2026-12-16:
+  every class of Redis 8.6, events and their order compared with it
+  (`scripts/diff_events.py`, `compat/diff/events.txt`, 0 differences).
+  No measurable cost while off (laptop, one server thread).
+- [ ] `scripts/rdb_compat.py` against real Redis 8.12 and Valkey 9.0/9.2
+  binaries, and `redis:8` with its bundled modules. So far only Redis
+  8.6.2 was compared live; the rest is covered by files built after their
+  sources (`rdb/newer_tests.rs`).
+- [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
+  bad directive). Small; can slip.
+- [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with
+  `notify-keyspace-events KEA` and a subscriber.
+- [ ] 24-hour soak on hizir: nothing in `[Unreleased]` has had one.
+- [ ] Release: version, changelog section, tag (on the user's word), then
+  our projects through `fab dist`.
+- [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
+  immich off Valkey 9 (RDB 80).
+
+**v0.2.0: hash field TTLs.**
+1. `HEXPIRE` family, `HSETEX`/`HGETEX` with expiry, RDB types 22-25 with
+   live TTLs (loading refuses those today), the `hexpire`, `hexpired` and
+   `hpersist` events. Redis 7.4+ clients use them. Medium to large; needs a
+   decision on writing RDB 12 when field TTLs exist.
+2. Memory per string key, the rest (Task C item 7).
+3. Small missing commands, as time allows: `SORT`/`SORT_RO`, `GEO*`,
+   `LCS`, `MSETEX`, `DELEX`, `DIGEST`.
+
+**v0.3.0: exposed to a network.** TLS, then ACL users.
+
+**v0.4.0: replication.** `REPLICAOF` from Redis/Valkey first (a migration
+without downtime), then replicas of our own.
+
+**Later:** client-side caching, sharded pub/sub, cluster. apt/dnf packages
+wait for the operator's decisions in the KB (`designs/nameokv-packages.md`)
+and don't depend on a version.
 
 ## After MVP
 
@@ -974,11 +985,7 @@ reference server, `docs/commands.md` regenerated.
   `tls-ca-cert-file`, `tls-auth-clients`, `tls-protocols`,
   `tls-ciphersuites`; reload on `CONFIG SET tls-*`. Today `tls-port` other
   than 0 stops startup.
-- **Keyspace notifications**: `notify-keyspace-events` flags (`KEA`,
-  `g$lshzxetmnd`), publish `__keyspace@<db>__:<key>` and
-  `__keyevent@<db>__:<event>` from each command's write path, expiry and
-  eviction; `CONFIG SET` at run time. Sidekiq-cron and some session stores
-  use the `Ex` (expired) events. Today a non-empty value stops startup.
+- ~~**Keyspace notifications**~~: done 2026-12-16 (v0.1.2 above).
 - **ACL users**: users with sha256 passwords, `on`/`off`, command
   permissions by category (`cmd/meta.rs` already carries ACL categories),
   key patterns (`~`, `%R~`, `%W~`), channel patterns (`&`), selectors;

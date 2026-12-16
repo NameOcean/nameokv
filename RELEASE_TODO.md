@@ -149,7 +149,7 @@ Steps: KB `runbooks/nameokv-launch.md`.
   mail smoke test passed). emailengine was not moved: retired
   2026-12-16 (nameocean.net's bounces go through Mox and a webhook now), so
   every Redis/Valkey of our own projects is NameoKV. Third-party containers (glitchtip, immich: Valkey 9;
-  owncloud on hizir: unix socket) wait for v0.2.0 items 1-2. KB:
+  owncloud on hizir: unix socket) wait for v0.1.2. KB:
   `runbooks/nameokv-in-projects.md`.
 - [ ] Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
   errors. Write what we learn to the KB.
@@ -169,7 +169,7 @@ Steps: KB `runbooks/nameokv-launch.md`.
 ## Not blocking the release
 
 From TODO.md "After MVP", in order of how many users each unblocks:
-keyspace notifications, TLS, ACL users, replication
+TLS, ACL users, replication
 (zero-downtime migration from Redis), hash field TTLs, client-side
 caching, cluster; and the open speed and memory items (TODO.md task C:
 memory per string key, startup, the rest of item 2).
