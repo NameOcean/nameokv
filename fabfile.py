@@ -226,10 +226,10 @@ def bench_status(ctx):
 SOAK = f"{ROOT}/soak"
 
 
-@task(help={"hours": "how long the soak runs",
+@task(help={"hours": "how long the soak runs (0.1: a trial)",
             "after-bench": "wait for a running benchmark to finish, then start",
             "run-id": "release workflow run to take the binary from (default: newest for HEAD)"})
-def bench_soak(ctx, hours=24, after_bench=False, run_id=None):
+def bench_soak(ctx, hours=24.0, after_bench=False, run_id=None):
     """Runs scripts/soak.py (and soak_rq.py, from HEAD) on hizir, under the name kvbench-run
     like a benchmark, so the two never overlap and bench-status / bench-stop
     cover it. The server is its own copy of a release build (default: the
