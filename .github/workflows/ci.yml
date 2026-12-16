@@ -64,6 +64,7 @@ jobs:
           - { suite: redis-py, lang: python, expected-failure: false }
           - { suite: celery, lang: python, expected-failure: false }
           - { suite: rq, lang: python, expected-failure: false }
+          - { suite: pyredisrpc, lang: python, expected-failure: false }
           - { suite: ioredis, lang: node, expected-failure: false }
           - { suite: node-redis, lang: node, expected-failure: false }
           - { suite: bullmq, lang: node, expected-failure: false }

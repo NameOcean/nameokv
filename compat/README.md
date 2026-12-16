@@ -22,12 +22,17 @@ must be installed first:
 | `redis-py` | redis-py 8 | `pip install -r compat/python/requirements.txt` |
 | `celery` | Celery 5.7, worker process, broker and result backend | same |
 | `rq` | RQ 2.1: burst worker, results (streams), failures, dependencies, scheduled jobs | same |
+| `pyredisrpc` | pyredisrpc 0.4: RPC over lists (`BLPOP` both ways), several server processes, errors, timeouts, calls piled up | same |
 | `ioredis` | ioredis 6 | `cd compat/node && npm ci` |
 | `node-redis` | node-redis 6 (RESP3, plus a RESP2 client) | same |
 | `bullmq` | BullMQ 6 | same |
 | `go-redis` | go-redis v9 | Go 1.23+ |
 | `jedis` | Jedis 8 | JDK 17, Maven |
 | `sidekiq` | Sidekiq 8, embedded | Ruby 3.2+, `cd compat/ruby && bundle install` |
+
+redis-py 8 stops waiting for a reply after 5 seconds by default, a `BLPOP`
+that waits longer included, on any server. Programs built on such waits
+(pyredisrpc) need `?socket_timeout=` in their URL.
 
 No known gaps (2026-12-09): BullMQ's scripts use `XADD`, `XREAD`, `XRANGE`
 and `XTRIM` and no consumer groups, so it passes since streams landed.
@@ -64,4 +69,6 @@ up to 20,000 jobs pile up while the workers are suspended or stopped, then
 they are drained, again and again. The jobs include failures, retries,
 dependencies, scheduled and cancelled ones; each must run exactly once, and
 a full queue left at the end must survive the restarts from the AOF and the
-RDB and then run. Needs `pip install -r compat/python/requirements.txt`.
+RDB and then run. `scripts/soak_rpc.py` adds RPC over lists (pyredisrpc):
+its servers are killed and replaced while calls pile up, and every call must
+run once and get its own answer. Needs `pip install -r compat/python/requirements.txt`.

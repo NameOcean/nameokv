@@ -288,7 +288,7 @@ Pipelining and inline commands are supported. Each command locks only the stripe
 
 ## Compatibility testing
 
-Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend), RQ, BullMQ and Sidekiq end to end. The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
+Every push runs real client libraries against a release build, through their own APIs: redis-py, ioredis, node-redis, go-redis and Jedis, plus Celery (worker, broker and result backend), RQ, pyredisrpc, BullMQ and Sidekiq end to end. The RESP parser, the RDB and `RESTORE` decoder and the AOF loader are fuzzed with cargo-fuzz, and `scripts/soak.py` runs a mixed workload for hours and fails if memory keeps growing. Details and how to run them locally: [compat/README.md](compat/README.md).
 
 ## Roadmap
 

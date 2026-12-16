@@ -26,9 +26,11 @@ Next to it, scripts/soak_rq.py runs real RQ workers: jobs pile up while the
 workers are held back, then get drained, wave after wave, and every job has
 to run exactly once. A queue left full at the end has to survive both
 restarts and then run. `--rq-jobs 0` leaves this part out.
+scripts/soak_rpc.py does the same for RPC over lists (pyredisrpc): every
+call gets its own answer, also when the servers are killed and replaced.
 
 The server publishes keyspace notifications (`KEA`) and a client listens to
-the expired and evicted events. Needs redis-py and RQ
+the expired and evicted events. Needs redis-py, RQ and pyredisrpc
 (compat/python/requirements.txt).
 """
 
@@ -337,13 +339,18 @@ def main():
     threads.append(threading.Thread(target=subscriber, args=(port, stop)))
     for t in threads:
         t.start()
-    rq_driver = None
+    parts = {}  # name -> process
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def start_part(script, *options):
+        return subprocess.Popen([sys.executable, "-I", os.path.join(here, script),
+                                 "drive", "--port", str(port), *options])
+
     if args.rq_jobs:
         # Full and empty queues are each held for longer than one sample, so
         # every wave's peak is in the samples.
-        rq_driver = subprocess.Popen(
-            [sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "soak_rq.py"),
-             "drive", "--port", str(port), "--jobs", str(args.rq_jobs), "--pause", str(sample * 1.2)])
+        parts["RQ"] = start_part("soak_rq.py", "--jobs", str(args.rq_jobs), "--pause", str(sample * 1.2))
+    parts["RPC"] = start_part("soak_rpc.py")
 
     samples = []  # (elapsed, rss_kb, used_memory, dbsize)
     start = time.time()
@@ -358,8 +365,9 @@ def main():
         if any(isinstance(e, str) for e in errors):
             failed = next(e for e in errors if isinstance(e, str))
             break
-        if rq_driver and rq_driver.poll() is not None:
-            failed = f"the RQ part ended with {rq_driver.returncode}"
+        failed = next((f"the {name} part ended with {p.returncode}"
+                       for name, p in parts.items() if p.poll() is not None), None)
+        if failed:
             break
         info = r.info("memory")
         s = (time.time() - start, rss_kb(server.pid), info["used_memory"], r.dbsize())
@@ -372,17 +380,20 @@ def main():
     stop.set()
     for t in threads:
         t.join(timeout=10)
-    if rq_driver and rq_driver.poll() is None:
-        rq_driver.terminate()
+    for p in parts.values():
+        if p.poll() is None:
+            p.terminate()
+    for name, p in parts.items():
         try:
-            rq_driver.wait(timeout=180)
+            p.wait(timeout=180)
         except subprocess.TimeoutExpired:
-            rq_driver.kill()
-        if rq_driver.returncode and not failed:
-            failed = f"the RQ part ended with {rq_driver.returncode}"
+            p.kill()
+            p.wait()
+        if p.returncode and not failed:
+            failed = f"the {name} part ended with {p.returncode}"
     ops = sum(e[1] for e in errors if isinstance(e, tuple))
     if not failed:
-        failed = restart_check(r, server, start_server, port if rq_driver else None)
+        failed = restart_check(r, server, start_server, port if "RQ" in parts else None)
     else:
         server.terminate()
         server.wait(timeout=30)
