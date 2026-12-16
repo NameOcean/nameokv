@@ -7,6 +7,7 @@ use nameokv_protocol::Frame;
 
 use super::{Args, not_integer, parse_i64, syntax_error, wrong_args, wrong_type};
 use crate::db::{Bytes, Entry, Keys, Value};
+use crate::notify::{self, STREAM};
 use crate::stream::{Stream, StreamId, Threshold, Trim};
 
 pub(super) fn invalid_id() -> Frame {
@@ -239,8 +240,11 @@ pub(super) fn xadd(s: &mut dyn Keys, a: &Args) -> Frame {
         }
     };
     st.push(id, fields.to_vec().into_boxed_slice());
+    notify::event(STREAM, "xadd", key);
     if let Some(trim) = &opts.trim {
-        st.trim(trim);
+        if st.trim(trim) > 0 {
+            notify::event(STREAM, "xtrim", key);
+        }
     }
     Frame::Bulk(id.to_bytes())
 }
@@ -312,6 +316,9 @@ pub(super) fn xdel(s: &mut dyn Keys, a: &Args) -> Frame {
         ids.push(tri!(strict_id(raw)));
     }
     let deleted = ids.into_iter().filter(|&id| st.delete(id)).count();
+    if deleted > 0 {
+        notify::event(STREAM, "xdel", &a[1]);
+    }
     Frame::Integer(deleted as i64)
 }
 
@@ -323,7 +330,11 @@ pub(super) fn xtrim(s: &mut dyn Keys, a: &Args) -> Frame {
     let opts = tri!(parse_add_trim(a, false));
     let st = tri!(stream_at(s, &a[1])).expect("checked above");
     let trim = opts.trim.expect("XTRIM always has a strategy");
-    Frame::Integer(st.trim(&trim) as i64)
+    let deleted = st.trim(&trim);
+    if deleted > 0 {
+        notify::event(STREAM, "xtrim", &a[1]);
+    }
+    Frame::Integer(deleted as i64)
 }
 
 /// A parsed `XREAD`: options and where the keys and IDs are.

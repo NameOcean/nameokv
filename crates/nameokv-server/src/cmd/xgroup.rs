@@ -18,6 +18,7 @@ use super::stream::{
 };
 use super::{Args, not_integer, parse_i64, syntax_error, wrong_type};
 use crate::db::{Bytes, Entry, Keys, Value};
+use crate::notify::{self, STREAM};
 use crate::stream::{Group, Pending, Stream, StreamId};
 
 thread_local! {
@@ -36,6 +37,13 @@ fn clear_effects() {
 /// commands to log in its place.
 pub(super) fn take_effects() -> Vec<Vec<Bytes>> {
     EFFECTS.with(|e| std::mem::take(&mut *e.borrow_mut()))
+}
+
+/// The event of a consumer made by its first use, or asked for.
+fn note_consumer(created: bool, key: &[u8]) {
+    if created {
+        notify::event(STREAM, "xgroup-createconsumer", key);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -245,6 +253,7 @@ pub(super) fn xgroup(s: &mut dyn Keys, a: &Args) -> Frame {
                     ..Group::default()
                 },
             );
+            notify::event(STREAM, "xgroup-create", &a[2]);
             Frame::ok()
         }
         b"SETID" if n == 5 || n == 7 => {
@@ -263,22 +272,32 @@ pub(super) fn xgroup(s: &mut dyn Keys, a: &Args) -> Frame {
             let g = st.groups.get_mut(&a[3]).expect("checked above");
             g.last_id = id;
             g.entries_read = read;
+            notify::event(STREAM, "xgroup-setid", &a[2]);
             Frame::ok()
         }
         b"DESTROY" if n == 4 => {
             let st = tri!(stream_at(s, &a[2])).expect("checked above");
-            Frame::Integer(st.groups.remove(&a[3]).is_some() as i64)
+            let found = st.groups.remove(&a[3]).is_some();
+            if found {
+                notify::event(STREAM, "xgroup-destroy", &a[2]);
+            }
+            Frame::Integer(found as i64)
         }
         b"CREATECONSUMER" if n == 5 => {
             let st = tri!(stream_at(s, &a[2])).expect("checked above");
             let g = st.groups.get_mut(&a[3]).expect("checked above");
             let (_, created) = g.consumer(&a[4], now_ms());
+            note_consumer(created, &a[2]);
             Frame::Integer(created as i64)
         }
         b"DELCONSUMER" if n == 5 => {
             let st = tri!(stream_at(s, &a[2])).expect("checked above");
             let g = st.groups.get_mut(&a[3]).expect("checked above");
-            Frame::Integer(g.remove_consumer(&a[4]).unwrap_or(0) as i64)
+            let pending = g.remove_consumer(&a[4]);
+            if pending.is_some() {
+                notify::event(STREAM, "xgroup-delconsumer", &a[2]);
+            }
+            Frame::Integer(pending.unwrap_or(0) as i64)
         }
         _ => subcommand_syntax("XGROUP", a),
     }
@@ -337,6 +356,7 @@ pub(super) fn xsetid(s: &mut dyn Keys, a: &Args) -> Frame {
     if max_deleted != StreamId::MIN {
         st.max_deleted = max_deleted;
     }
+    notify::event(STREAM, "xsetid", &a[1]);
     Frame::ok()
 }
 
@@ -520,7 +540,9 @@ pub(super) fn xclaim(s: &mut dyn Keys, a: &Args) -> Frame {
             g.last_id = last_id;
             propagate_last_id = true;
         }
-        g.consumer(consumer, now as u64).0.seen_ms = now as u64;
+        let (c, created) = g.consumer(consumer, now as u64);
+        c.seen_ms = now as u64;
+        note_consumer(created, key);
         let mut out = Vec::new();
         for id in ids {
             let had = g.pending.get(&id).cloned();
@@ -603,7 +625,9 @@ pub(super) fn xautoclaim(s: &mut dyn Keys, a: &Args) -> Frame {
     };
     let now = now_ms();
     with_group(st, name, |st, g| {
-        g.consumer(consumer, now).0.seen_ms = now;
+        let (c, created) = g.consumer(consumer, now);
+        c.seen_ms = now;
+        note_consumer(created, key);
         let mut attempts = count.saturating_mul(10);
         let mut count = count;
         let mut claimed = Vec::new();
@@ -693,6 +717,7 @@ pub(super) fn xreadgroup(s: &mut dyn Keys, a: &Args) -> Frame {
             let serve = history || top.is_some_and(|top| top > g.last_id);
             let (c, created) = g.consumer(&consumer, now);
             c.seen_ms = now;
+            note_consumer(created, key);
             if created && r.noack {
                 effect(vec![
                     b("XGROUP"),

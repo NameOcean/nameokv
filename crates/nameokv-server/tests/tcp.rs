@@ -630,3 +630,27 @@ async fn unix_socket_next_to_tcp() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `Ex`: a subscriber hears of a key nobody reads once its TTL passed.
+#[tokio::test]
+async fn expired_events_over_tcp() {
+    let (mut sub, mut conn) = pair().await;
+    roundtrip(
+        &mut conn,
+        b"CONFIG SET notify-keyspace-events Ex\r\n",
+        b"+OK\r\n",
+    )
+    .await;
+    roundtrip(
+        &mut sub,
+        b"SUBSCRIBE __keyevent@0__:expired\r\n",
+        b"*3\r\n$9\r\nsubscribe\r\n$22\r\n__keyevent@0__:expired\r\n:1\r\n",
+    )
+    .await;
+    roundtrip(&mut conn, b"SET session 1 PX 20\r\n", b"+OK\r\n").await;
+    let expect = b"*3\r\n$7\r\nmessage\r\n$22\r\n__keyevent@0__:expired\r\n$7\r\nsession\r\n";
+    let heard = roundtrip(&mut sub, b"", expect);
+    tokio::time::timeout(std::time::Duration::from_secs(5), heard)
+        .await
+        .expect("the expired event arrives");
+}

@@ -68,6 +68,8 @@ struct Registry {
 pub struct Hub {
     registry: Mutex<Registry>,
     next_client_id: AtomicU64,
+    /// Channels and patterns with a subscriber, readable without the lock.
+    subscribed: AtomicUsize,
     /// Network connections currently open.
     pub connected: AtomicUsize,
     /// The network clients, for `CLIENT LIST` / `KILL` / `PAUSE`.
@@ -92,6 +94,20 @@ impl Hub {
         self.registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Changes the registry.
+    fn change(&self, f: impl FnOnce(&mut Registry)) {
+        let mut reg = self.lock();
+        f(&mut reg);
+        self.subscribed
+            .store(reg.channels.len() + reg.patterns.len(), Ordering::Release);
+    }
+
+    /// Whether anybody is subscribed to anything.
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        self.subscribed.load(Ordering::Acquire) != 0
     }
 
     /// Sends `payload` to everyone subscribed to `channel` or to a pattern
@@ -277,25 +293,29 @@ impl Client {
 
     pub fn subscribe(&mut self, channel: &[u8]) {
         if self.channels.insert(channel.to_vec()) {
-            add(&mut self.hub.lock().channels, channel, self.id, &self.me);
+            self.hub
+                .change(|reg| add(&mut reg.channels, channel, self.id, &self.me));
         }
     }
 
     pub fn unsubscribe(&mut self, channel: &[u8]) {
         if self.channels.remove(channel) {
-            remove(&mut self.hub.lock().channels, channel, self.id);
+            self.hub
+                .change(|reg| remove(&mut reg.channels, channel, self.id));
         }
     }
 
     pub fn psubscribe(&mut self, pattern: &[u8]) {
         if self.patterns.insert(pattern.to_vec()) {
-            add(&mut self.hub.lock().patterns, pattern, self.id, &self.me);
+            self.hub
+                .change(|reg| add(&mut reg.patterns, pattern, self.id, &self.me));
         }
     }
 
     pub fn punsubscribe(&mut self, pattern: &[u8]) {
         if self.patterns.remove(pattern) {
-            remove(&mut self.hub.lock().patterns, pattern, self.id);
+            self.hub
+                .change(|reg| remove(&mut reg.patterns, pattern, self.id));
         }
     }
 
@@ -314,13 +334,14 @@ impl Drop for Client {
         if self.channels.is_empty() && self.patterns.is_empty() {
             return;
         }
-        let mut reg = self.hub.lock();
-        for channel in &self.channels {
-            remove(&mut reg.channels, channel, self.id);
-        }
-        for pattern in &self.patterns {
-            remove(&mut reg.patterns, pattern, self.id);
-        }
+        self.hub.change(|reg| {
+            for channel in &self.channels {
+                remove(&mut reg.channels, channel, self.id);
+            }
+            for pattern in &self.patterns {
+                remove(&mut reg.patterns, pattern, self.id);
+            }
+        });
     }
 }
 

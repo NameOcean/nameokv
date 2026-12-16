@@ -653,9 +653,8 @@ impl Loader {
                 }
             }
             "notify-keyspace-events" => {
-                if !one()?.is_empty() {
-                    return unsupported("keyspace notifications are");
-                }
+                cfg.notify_keyspace_events =
+                    crate::notify::parse_flags(one()?).ok_or(crate::notify::BAD_FLAGS)?;
             }
             "user" => return unsupported("ACL users are (use requirepass)"),
             "rename-command" => return unsupported("rename-command is"),
@@ -868,7 +867,12 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(load_text("notify-keyspace-events KEA\n", &[]).is_err());
+        assert!(load_text("notify-keyspace-events KEq\n", &[]).is_err());
+        let c = load_text("notify-keyspace-events Ex\n", &[]).unwrap();
+        assert_eq!(
+            c.config.notify_keyspace_events,
+            crate::notify::KEYEVENT | crate::notify::EXPIRED
+        );
     }
 
     #[test]

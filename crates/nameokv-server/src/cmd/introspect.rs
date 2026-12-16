@@ -167,6 +167,13 @@ pub fn slot_flags(slot: usize) -> u8 {
     })[slot]
 }
 
+/// Counts keyspace hits and misses from here on if `name` is a read-only
+/// command: for the commands inside `EXEC`.
+pub fn count_reads(name: &[u8]) {
+    let read_only = command_index(name).is_some_and(|i| slot_flags(offsets()[i]) & READONLY != 0);
+    crate::stats::count_reads(read_only);
+}
+
 /// The metadata behind a statistics slot.
 pub fn slot_meta(slot: usize) -> &'static Meta {
     let offsets = offsets();

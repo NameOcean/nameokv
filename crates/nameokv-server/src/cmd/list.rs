@@ -7,6 +7,15 @@ use super::{
     syntax_error,
 };
 use crate::db::{Keys, Value};
+use crate::notify::{self, LIST};
+
+fn note_push(key: &[u8], left: bool) {
+    notify::event(LIST, if left { "lpush" } else { "rpush" }, key);
+}
+
+fn note_pop(key: &[u8], left: bool) {
+    notify::event(LIST, if left { "lpop" } else { "rpop" }, key);
+}
 
 fn new_list() -> Value {
     Value::List(Box::default())
@@ -35,7 +44,9 @@ pub(super) fn push(s: &mut dyn Keys, a: &Args, left: bool, only_existing: bool) 
             list.push_back(v.clone());
         }
     }
-    Frame::Integer(list.len() as i64)
+    let len = list.len();
+    note_push(&a[1], left);
+    Frame::Integer(len as i64)
 }
 
 /// `LPOP`/`RPOP key [count]`.
@@ -66,6 +77,9 @@ pub(super) fn pop(s: &mut dyn Keys, a: &Args, left: bool) -> Frame {
         None => take().map_or(Frame::Null, Frame::Bulk),
         Some(n) => bulk_array(std::iter::from_fn(take).take(n)),
     };
+    if count != Some(0) {
+        note_pop(&a[1], left);
+    }
     s.remove_if_empty(&a[1]);
     reply
 }
@@ -98,6 +112,7 @@ pub(super) fn lset(s: &mut dyn Keys, a: &Args) -> Frame {
     match resolve(index, list.len()) {
         Some(i) => {
             list[i] = a[3].clone();
+            notify::event(LIST, "lset", &a[1]);
             Frame::ok()
         }
         None => Frame::error("ERR index out of range"),
@@ -134,6 +149,7 @@ pub(super) fn ltrim(s: &mut dyn Keys, a: &Args) -> Frame {
         }
         None => list.clear(),
     }
+    notify::event(LIST, "ltrim", &a[1]);
     s.remove_if_empty(&a[1]);
     Frame::ok()
 }
@@ -172,6 +188,9 @@ pub(super) fn lrem(s: &mut dyn Keys, a: &Args) -> Frame {
         }
     }
     *list = kept;
+    if removed > 0 {
+        notify::event(LIST, "lrem", &a[1]);
+    }
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -190,6 +209,7 @@ pub(super) fn linsert(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(-1);
     };
     list.insert(if before { pos } else { pos + 1 }, a[4].clone());
+    notify::event(LIST, "linsert", &a[1]);
     Frame::Integer(list.len() as i64)
 }
 
@@ -272,13 +292,17 @@ fn move_element(s: &mut dyn Keys, src: &[u8], dst: &[u8], from_left: bool, to_le
     }) else {
         return Frame::Null;
     };
-    s.remove_if_empty(src);
+    // The source goes only after the push: rotating a list of one element
+    // (`src` is `dst`) must not delete the key, and its TTL with it.
     let target = tri!(lookup_or_create(s, dst, Value::as_list_mut, new_list));
     if to_left {
         target.push_front(value.clone());
     } else {
         target.push_back(value.clone());
     }
+    note_push(dst, to_left);
+    note_pop(src, from_left);
+    s.remove_if_empty(src);
     Frame::Bulk(value)
 }
 

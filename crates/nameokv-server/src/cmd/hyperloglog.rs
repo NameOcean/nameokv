@@ -2,9 +2,10 @@
 
 use nameokv_protocol::Frame;
 
-use super::{Args, lookup};
+use super::{Args, lookup, note_if_missing};
 use crate::db::{Entry, Keys, Value};
 use crate::hll;
+use crate::notify::{self, STRING};
 
 /// The HyperLogLog at `key`: `None` if missing, an error if it isn't one.
 fn hll_at<'a>(s: &'a mut dyn Keys, key: &[u8]) -> Result<Option<&'a mut Vec<u8>>, Frame> {
@@ -29,7 +30,13 @@ pub(super) fn pfadd(s: &mut dyn Keys, a: &Args) -> Frame {
     };
     let v = tri!(hll_at(s, &a[1])).expect("just ensured");
     match hll::add(v, &a[2..]) {
-        Ok(changed) => Frame::Integer((created || changed) as i64),
+        Ok(changed) => {
+            let changed = created || changed;
+            if changed {
+                notify::event(STRING, "pfadd", &a[1]);
+            }
+            Frame::Integer(changed as i64)
+        }
         Err(e) => corrupt(e),
     }
 }
@@ -68,6 +75,8 @@ pub(super) fn pfmerge(s: &mut dyn Keys, a: &Args) -> Frame {
             if let Err(e) = hll::merge_into(&mut acc, v) {
                 return corrupt(e);
             }
+        } else {
+            note_if_missing(s, key);
         }
     }
     if tri!(hll_at(s, &a[1])).is_none() {
@@ -75,7 +84,10 @@ pub(super) fn pfmerge(s: &mut dyn Keys, a: &Args) -> Frame {
     }
     let v = tri!(hll_at(s, &a[1])).expect("just ensured");
     match hll::store_registers(v, &acc, dense) {
-        Ok(()) => Frame::ok(),
+        Ok(()) => {
+            notify::event(STRING, "pfadd", &a[1]);
+            Frame::ok()
+        }
         Err(e) => corrupt(e),
     }
 }

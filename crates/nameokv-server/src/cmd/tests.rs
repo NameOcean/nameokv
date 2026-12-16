@@ -3421,3 +3421,224 @@ fn group_reads_log_their_effects() {
     let groups = |db: &Db| run(db, &["XINFO", "GROUPS", "s"]);
     assert_eq!(groups(&replica), groups(&db));
 }
+
+/// A subscriber to every keyspace event, with `flags` set on `db`.
+struct Events {
+    _client: Client,
+    inbox: crate::pubsub::Inbox,
+}
+
+impl Events {
+    fn new(db: &Db, flags: &str) -> Events {
+        let set = ["CONFIG", "SET", "notify-keyspace-events", flags];
+        assert_eq!(run(db, &set), Frame::ok());
+        let (mut client, inbox) = Client::new(db.hub().clone());
+        client.psubscribe(b"__key*__:*");
+        Events {
+            _client: client,
+            inbox,
+        }
+    }
+
+    /// `db:event key` of every `__keyevent@` message since the last call.
+    fn take(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(msg) = self.inbox.try_recv() {
+            let text = String::from_utf8_lossy(&msg).into_owned();
+            let parts: Vec<&str> = text.split("\r\n").collect();
+            if let Some(event) = parts[6].strip_prefix("__keyevent@") {
+                out.push(format!("{} {}", event.replace("__", ""), parts[8]));
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn keyspace_events_are_off_until_asked_for() {
+    let db = Db::new();
+    let mut ev = Events::new(&db, "");
+    run(&db, &["SET", "k", "1"]);
+    assert!(ev.inbox.try_recv().is_none());
+    // A class without K or E publishes nothing.
+    run(&db, &["CONFIG", "SET", "notify-keyspace-events", "A"]);
+    run(&db, &["SET", "k", "1"]);
+    assert!(ev.inbox.try_recv().is_none());
+    run(&db, &["CONFIG", "SET", "notify-keyspace-events", "KE$"]);
+    run(&db, &["SET", "k", "1"]);
+    assert_eq!(
+        String::from_utf8_lossy(&ev.inbox.try_recv().unwrap()),
+        "*4\r\n$8\r\npmessage\r\n$10\r\n__key*__:*\r\n$16\r\n__keyspace@0__:k\r\n$3\r\nset\r\n"
+    );
+    assert_eq!(ev.take(), ["0:set k"]);
+    let e = run(&db, &["CONFIG", "SET", "notify-keyspace-events", "Kq"]);
+    assert!(e.is_error(), "{e:?}");
+    let get = run(&db, &["CONFIG", "GET", "notify-keyspace-events"]);
+    assert_eq!(
+        get,
+        Frame::Array(vec![bulk("notify-keyspace-events"), bulk("$KE")])
+    );
+}
+
+#[test]
+fn keyspace_events_of_expiry_and_eviction() {
+    let db = Db::new();
+    let mut ev = Events::new(&db, "Exeg");
+    let past = std::time::Duration::from_millis(5);
+    // Found by a read, by the sweeper, by DEL, and in another database.
+    for key in ["read", "swept", "deleted"] {
+        run(&db, &["SET", key, "1", "PX", "1"]);
+    }
+    {
+        let (mut client, _inbox) = Client::new(db.hub().clone());
+        run_as(&db, &mut client, &["SELECT", "3"]);
+        run_as(&db, &mut client, &["SET", "far", "1", "PX", "1"]);
+    }
+    ev.take();
+    std::thread::sleep(past);
+    assert_eq!(run(&db, &["GET", "read"]), Frame::Null);
+    assert_eq!(ev.take(), ["0:expired read"]);
+    assert_eq!(run(&db, &["DEL", "deleted"]), Frame::Integer(0));
+    assert_eq!(ev.take(), ["0:expired deleted"]);
+    {
+        let _events = db.notify_scope(0);
+        db.lock().sweep_expired(100);
+    }
+    assert_eq!(ev.take(), ["0:expired swept", "3:expired far"]);
+    // An expired key in a transaction that only reads.
+    run(&db, &["SET", "k", "1", "PX", "1"]);
+    std::thread::sleep(past);
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    ev.take();
+    run_as(&db, &mut client, &["MULTI"]);
+    run_as(&db, &mut client, &["GET", "k"]);
+    run_as(&db, &mut client, &["EXEC"]);
+    assert_eq!(ev.take(), ["0:expired k"]);
+
+    // Evicted keys are `evicted`, not `del`.
+    run(&db, &["SET", "a", "1"]);
+    run(&db, &["SET", "b", "1"]);
+    db.persistence()
+        .live
+        .set_maxmemory_policy(crate::evict::Policy::AllKeysRandom);
+    assert!(super::memory::make_room(&mut db.lock(), &db, |ks| !ks.is_empty()));
+    let mut evicted = ev.take();
+    evicted.sort();
+    assert_eq!(evicted, ["0:evicted a", "0:evicted b"]);
+    // And the next DEL is heard again.
+    run(&db, &["SET", "a", "1"]);
+    run(&db, &["DEL", "a"]);
+    assert_eq!(ev.take(), ["0:del a"]);
+}
+
+#[test]
+fn keyspace_events_of_blocked_clients_and_transactions() {
+    let db = Db::new();
+    let mut ev = Events::new(&db, "EA");
+    // A push that a blocked client takes at once: both happened.
+    let (mut blocked, _inbox) = Client::new(db.hub().clone());
+    let blpop = Frame::Array(["BLPOP", "q", "0"].map(bulk).to_vec());
+    assert!(matches!(
+        execute(blpop, &db, &mut blocked),
+        Outcome::Block(_)
+    ));
+    run(&db, &["RPUSH", "q", "x"]);
+    assert_eq!(ev.take(), ["0:rpush q", "0:lpop q", "0:del q"]);
+
+    // A transaction that doesn't run publishes nothing.
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    run_as(&db, &mut client, &["WATCH", "w"]);
+    run(&db, &["SET", "w", "1"]);
+    ev.take();
+    run_as(&db, &mut client, &["MULTI"]);
+    run_as(&db, &mut client, &["SET", "w", "2"]);
+    assert_eq!(run_as(&db, &mut client, &["EXEC"]), Frame::NullArray);
+    assert!(ev.take().is_empty());
+}
+
+/// A script that starts over on the exclusive path publishes its events
+/// once, and a script's `PUBLISH` keeps its place among them.
+#[test]
+fn keyspace_events_of_scripts() {
+    let db = Db::new();
+    let mut ev = Events::new(&db, "E$gx");
+    // Too big to take back: the second write moves the run.
+    let big = "x".repeat(100_000);
+    run(&db, &["SET", "big", &big]);
+    run(&db, &["SET", "gone", "1", "PX", "1"]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    ev.take();
+    let script = "redis.call('GET', KEYS[3]) redis.call('SET', KEYS[1], 1) \
+                  redis.call('APPEND', KEYS[2], 'y')";
+    run(&db, &["EVAL", script, "3", "a", "big", "gone"]);
+    assert_eq!(ev.take(), ["0:expired gone", "0:set a", "0:append big"]);
+
+    let script = "redis.call('SET', KEYS[1], 1) redis.call('PUBLISH', '__keyevent@9__:mine', 'p') \
+                  redis.call('DEL', KEYS[1])";
+    run(&db, &["EVAL", script, "1", "a"]);
+    assert_eq!(ev.take(), ["0:set a", "9:mine p", "0:del a"]);
+}
+
+/// Events of one key go out in the order its changes happened, also when
+/// threads run each other's commands (`Store::with_stripe`).
+#[test]
+fn keyspace_events_keep_each_keys_order() {
+    let db = Db::new();
+    let mut ev = Events::new(&db, "Egn");
+    std::thread::scope(|s| {
+        for t in 0..8 {
+            let db = &db;
+            s.spawn(move || {
+                for i in 0..1000 {
+                    if (i + t) % 2 == 0 {
+                        run(db, &["SETNX", "hot", "1"]);
+                    } else {
+                        run(db, &["DEL", "hot"]);
+                    }
+                }
+            });
+        }
+    });
+    let seen = ev.take();
+    assert!(!seen.is_empty());
+    for (i, e) in seen.iter().enumerate() {
+        let want = if i % 2 == 0 { "0:new hot" } else { "0:del hot" };
+        assert_eq!(e, want, "event {i} of {}", seen.len());
+    }
+}
+
+/// Hits and misses count per command inside `EXEC` and scripts too.
+#[test]
+fn reads_in_transactions_and_scripts_count() {
+    let db = Db::new();
+    run(&db, &["SET", "k", "1"]);
+    let stats = || {
+        let (hits, misses, _) = db.lock().read_stats();
+        (hits, misses)
+    };
+    assert_eq!(stats(), (0, 0));
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    for cmd in [&["MULTI"][..], &["GET", "k"], &["GET", "no"], &["EXEC"]] {
+        run_as(&db, &mut client, cmd);
+    }
+    assert_eq!(stats(), (1, 1));
+    let script = "redis.call('GET', KEYS[1]) redis.call('SET', KEYS[1], 2)";
+    run(&db, &["EVAL", script, "1", "k"]);
+    assert_eq!(stats(), (2, 1));
+    run(&db, &["INCR", "k"]);
+    assert_eq!(stats(), (2, 1));
+}
+
+#[test]
+fn moving_an_element_onto_its_own_key_keeps_the_ttl() {
+    let db = Db::new();
+    run(&db, &["RPUSH", "l", "a"]);
+    run(&db, &["EXPIRE", "l", "100"]);
+    assert_eq!(run(&db, &["RPOPLPUSH", "l", "l"]), bulk("a"));
+    assert_eq!(run(&db, &["TTL", "l"]), Frame::Integer(100));
+    run(&db, &["SADD", "s", "a"]);
+    run(&db, &["EXPIRE", "s", "100"]);
+    assert_eq!(run(&db, &["SMOVE", "s", "s", "a"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["SMOVE", "s", "s", "b"]), Frame::Integer(0));
+    assert_eq!(run(&db, &["TTL", "s"]), Frame::Integer(100));
+}

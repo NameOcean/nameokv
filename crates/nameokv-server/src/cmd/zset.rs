@@ -3,14 +3,22 @@ use nameokv_protocol::Frame;
 use std::collections::HashMap;
 
 use super::{
-    Args, index_range, lookup, lookup_or_create, not_float, not_integer, not_positive, parse_f64,
-    parse_i64, random_below, syntax_error, wrong_type,
+    Args, delete, index_range, lookup, lookup_or_create, not_float, not_integer, not_positive,
+    note_if_missing, parse_f64, parse_i64, random_below, replace, syntax_error, wrong_type,
 };
 use crate::db::{Entry, Keys, Value};
+use crate::notify;
 use crate::zset::{Bound, LexBound, ZSet};
 
 fn new_zset() -> Value {
     Value::ZSet(ZSet::default())
+}
+
+/// The event of a removal from the sorted set at `key`, if any.
+fn note_removed(removed: usize, name: &'static str, key: &[u8]) {
+    if removed > 0 {
+        notify::event(notify::ZSET, name, key);
+    }
 }
 
 /// A score: a RESP3 double, a bulk string in RESP2.
@@ -104,6 +112,10 @@ pub(super) fn zadd(s: &mut dyn Keys, a: &Args) -> Frame {
         }
         incr_result = Some(new);
     }
+    if added + changed > 0 {
+        let name = if incr { "zincr" } else { "zadd" };
+        notify::event(notify::ZSET, name, &a[1]);
+    }
     s.remove_if_empty(&a[1]);
     if incr {
         incr_result.map_or(Frame::Null, score_reply)
@@ -117,12 +129,16 @@ pub(super) fn zincrby(s: &mut dyn Keys, a: &Args) -> Frame {
         return not_float();
     };
     let z = tri!(lookup_or_create(s, &a[1], Value::as_zset_mut, new_zset));
-    let new = z.score(&a[3]).unwrap_or(0.0) + delta;
+    let old = z.score(&a[3]);
+    let new = old.unwrap_or(0.0) + delta;
     if new.is_nan() {
         s.remove_if_empty(&a[1]);
         return Frame::error("ERR resulting score is not a number (NaN)");
     }
-    z.upsert(&a[3], new);
+    if old != Some(new) {
+        z.upsert(&a[3], new);
+        notify::event(notify::ZSET, "zincr", &a[1]);
+    }
     score_reply(new)
 }
 
@@ -151,6 +167,7 @@ pub(super) fn zrem(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     };
     let removed = a[2..].iter().filter(|m| z.remove(m)).count();
+    note_removed(removed, "zrem", &a[1]);
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -359,6 +376,7 @@ fn store_zset(
     s: &mut dyn Keys,
     dst: &[u8],
     items: impl IntoIterator<Item = (Vec<u8>, f64)>,
+    event: &'static str,
 ) -> Frame {
     let mut z = ZSet::default();
     for (m, sc) in items {
@@ -366,9 +384,9 @@ fn store_zset(
     }
     let len = z.len();
     if len == 0 {
-        s.remove(dst);
+        delete(s, dst);
     } else {
-        s.set(dst.to_vec(), Entry::new(Value::ZSet(z)));
+        replace(s, dst, Entry::new(Value::ZSet(z)), notify::ZSET, event);
     }
     Frame::Integer(len as i64)
 }
@@ -385,7 +403,8 @@ pub(super) fn zrangestore(s: &mut dyn Keys, a: &Args) -> Frame {
     let mut q = RangeQuery::new(&a[3], &a[4], None, None);
     tri!(q.parse_options(&a[5..], true));
     let items = tri!(select(s, &a[2], &q));
-    store_zset(s, &a[1], items)
+    note_if_missing(s, &a[2]);
+    store_zset(s, &a[1], items, "zrangestore")
 }
 
 /// `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX` and
@@ -417,6 +436,7 @@ pub(super) fn zpop(s: &mut dyn Keys, a: &Args, max: bool) -> Frame {
         out.push(Frame::Bulk(member));
         out.push(score_reply(score));
     }
+    note_removed(out.len(), if max { "zpopmax" } else { "zpopmin" }, &a[1]);
     s.remove_if_empty(&a[1]);
     // With a count, RESP3 nests each pair; without, it's one flat pair.
     if a.len() > 2 {
@@ -434,6 +454,7 @@ pub(super) fn zremrangebyscore(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     };
     let removed = z.remove_range(z.score_span(min, max));
+    note_removed(removed, "zremrangebyscore", &a[1]);
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -449,6 +470,7 @@ pub(super) fn zremrangebyrank(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     };
     let removed = z.remove_range(from..to + 1);
+    note_removed(removed, "zremrangebyrank", &a[1]);
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -476,6 +498,7 @@ pub(super) fn zremrangebylex(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     };
     let removed = z.remove_range(z.lex_span(&min, &max));
+    note_removed(removed, "zremrangebylex", &a[1]);
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -543,6 +566,9 @@ pub(super) fn zsetop(s: &mut dyn Keys, a: &Args, op: SetOp, store: bool) -> Fram
     let mut inputs = Vec::with_capacity(n);
     for key in &a[first..first + n] {
         inputs.push(tri!(read_input(s, key)));
+        if store {
+            note_if_missing(s, key);
+        }
     }
     let mut weights = vec![1.0; n];
     let mut how = Aggregate::Sum;
@@ -635,7 +661,12 @@ pub(super) fn zsetop(s: &mut dyn Keys, a: &Args, op: SetOp, store: bool) -> Fram
         return Frame::Integer(result.len() as i64);
     }
     if store {
-        return store_zset(s, &a[1], result);
+        let event = match op {
+            SetOp::Union => "zunionstore",
+            SetOp::Diff => "zdiffstore",
+            SetOp::Inter | SetOp::InterCard => "zinterstore",
+        };
+        return store_zset(s, &a[1], result, event);
     }
     let mut z = ZSet::default();
     for (m, sc) in result {

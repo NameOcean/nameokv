@@ -61,6 +61,8 @@ pub struct Config {
     /// (-1 = never, 0 = every command).
     pub slowlog_log_slower_than: i64,
     pub slowlog_max_len: usize,
+    /// `notify-keyspace-events`, as [`crate::notify`] flags (0 = off).
+    pub notify_keyspace_events: u32,
     /// Where to write the process id at startup (removed on exit).
     pub pidfile: Option<PathBuf>,
     /// Where log lines go; `None` = standard error.
@@ -154,6 +156,7 @@ impl Default for Config {
             hz: 10,
             slowlog_log_slower_than: 10_000,
             slowlog_max_len: 128,
+            notify_keyspace_events: 0,
             pidfile: None,
             logfile: None,
             encodings: crate::limits::Limits::default(),
@@ -221,6 +224,7 @@ pub struct Live {
     save_points: RwLock<Vec<SavePoint>>,
     appendfsync: std::sync::atomic::AtomicU8,
     hz: AtomicU64,
+    notify_events: std::sync::atomic::AtomicU32,
 }
 
 fn read<T: Clone>(l: &RwLock<T>) -> T {
@@ -245,6 +249,7 @@ impl Live {
             save_points: RwLock::new(cfg.save_points.clone()),
             appendfsync: std::sync::atomic::AtomicU8::new(cfg.appendfsync as u8),
             hz: AtomicU64::new(cfg.hz.clamp(1, 500)),
+            notify_events: std::sync::atomic::AtomicU32::new(cfg.notify_keyspace_events),
         }
     }
 
@@ -324,6 +329,14 @@ impl Live {
     }
     pub fn set_hz(&self, v: u64) {
         self.hz.store(v, Ordering::Relaxed);
+    }
+    /// `notify-keyspace-events`, as [`crate::notify`] flags.
+    #[inline]
+    pub fn notify_events(&self) -> u32 {
+        self.notify_events.load(Ordering::Relaxed)
+    }
+    pub fn set_notify_events(&self, v: u32) {
+        self.notify_events.store(v, Ordering::Relaxed);
     }
     /// The `save` setting as `"<seconds> <changes> ..."`.
     pub fn save_string(&self) -> String {

@@ -9,6 +9,13 @@ All notable changes to NameoKV. The format follows
 
 ### Added
 
+- **Keyspace notifications** (`notify-keyspace-events`, in the config file
+  and with `CONFIG SET`): key changes, expiry and eviction are published on
+  `__keyspace@<db>__:<key>` and `__keyevent@<db>__:<event>`. All of Redis
+  8.6's classes work, including key misses (`m`), new keys (`n`),
+  overwrites (`o`) and type changes (`c`); each command's events and their
+  order were compared with it (`scripts/diff_events.py`). A non-empty value
+  stopped startup before.
 - **RDB files and `DUMP` payloads of Redis 7.4-8.12 and Valkey 9 load**
   (RDB 12-17, `VALKEY080` and `VALKEY081`; 13 was the newest before).
   New in them and read now: hashes that had field TTLs (Redis types
@@ -70,6 +77,11 @@ All notable changes to NameoKV. The format follows
 
 ### Fixed
 
+- **Moving an element onto its own key keeps the key's TTL.** `RPOPLPUSH`,
+  `LMOVE` and their blocking forms on a list of one element, and `SMOVE` on
+  a set of one, deleted and recreated the key, which lost its TTL.
+- **Keyspace hits and misses count inside `EXEC` and scripts**, as in the
+  reference server; only commands sent on their own did.
 - **`SHUTDOWN` removes the pid file.** Only a signal did; the command
   exited without it.
 

@@ -57,6 +57,7 @@ const NAMES: &[&str] = &[
     "maxmemory",
     "maxmemory-policy",
     "maxmemory-samples",
+    "notify-keyspace-events",
     "pidfile",
     "port",
     "protected-mode",
@@ -126,6 +127,7 @@ fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), enc: Limits, name: &
         "maxmemory" => live.maxmemory().to_string(),
         "maxmemory-policy" => live.maxmemory_policy().as_str().into(),
         "maxmemory-samples" => live.maxmemory_samples().to_string(),
+        "notify-keyspace-events" => crate::notify::format_flags(live.notify_events()),
         "pidfile" => path_or_empty(&cfg.pidfile),
         "port" => cfg.port.to_string(),
         "protected-mode" => yes_no(live.protected_mode()),
@@ -256,6 +258,9 @@ fn parse(name: &str, raw: &str) -> Result<Value, String> {
         "appendfsync" => Fsync::parse(raw)
             .map(Value::Fsync)
             .map_err(|_| "argument(s) must be one of the following: everysec, always, no".into()),
+        "notify-keyspace-events" => crate::notify::parse_flags(raw)
+            .map(|f| Value::Int(f.into()))
+            .ok_or_else(|| crate::notify::BAD_FLAGS.into()),
         "requirepass" => Ok(Value::Text(raw.to_string())),
         _ => Err("can't set immutable config".into()),
     }
@@ -273,6 +278,7 @@ fn apply(db: &Db, name: &str, v: Value) {
         ("maxclients", Value::Int(n)) => live.set_maxclients(n as usize),
         // Like the reference server: the effective rate stays in 1..=500.
         ("hz", Value::Int(n)) => live.set_hz((n as u64).clamp(1, 500)),
+        ("notify-keyspace-events", Value::Int(n)) => live.set_notify_events(n as u32),
         ("busy-reply-threshold", Value::Int(n)) => live.set_busy_reply_threshold(n as u64),
         ("slowlog-max-len", Value::Int(n)) => {
             stats.slowlog_max_len.store(n as usize, Ordering::Relaxed);

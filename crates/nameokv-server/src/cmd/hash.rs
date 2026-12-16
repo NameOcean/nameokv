@@ -6,6 +6,7 @@ use super::{
 };
 use crate::db::{Keys, Value};
 use crate::dict::Dict;
+use crate::notify::{self, HASH};
 
 fn new_hash() -> Value {
     Value::Hash(Dict::default())
@@ -21,6 +22,7 @@ pub(super) fn hset(s: &mut dyn Keys, a: &Args, legacy: bool) -> Frame {
         .chunks_exact(2)
         .filter(|pair| h.insert_from(&pair[0], &pair[1]))
         .count();
+    notify::event(HASH, "hset", &a[1]);
     if legacy {
         Frame::ok()
     } else {
@@ -34,6 +36,7 @@ pub(super) fn hsetnx(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     }
     h.insert_from(&a[2], &a[3]);
+    notify::event(HASH, "hset", &a[1]);
     Frame::Integer(1)
 }
 
@@ -87,6 +90,7 @@ pub(super) fn hsetex(s: &mut dyn Keys, a: &Args) -> Frame {
     for p in pairs.chunks_exact(2) {
         h.insert_from(&p[0], &p[1]);
     }
+    notify::event(HASH, "hset", &a[1]);
     Frame::Integer(1)
 }
 
@@ -115,6 +119,9 @@ pub(super) fn hdel(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     };
     let removed = a[2..].iter().filter(|f| h.remove(f).is_some()).count();
+    if removed > 0 {
+        notify::event(HASH, "hdel", &a[1]);
+    }
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -175,6 +182,7 @@ pub(super) fn hincrby(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::error("ERR increment or decrement would overflow");
     };
     h.insert_from(&a[2], next.to_string().as_bytes());
+    notify::event(HASH, "hincrby", &a[1]);
     Frame::Integer(next)
 }
 
@@ -199,7 +207,21 @@ pub(super) fn hincrbyfloat(s: &mut dyn Keys, a: &Args) -> Frame {
     }
     let bytes = fmt_f64(next);
     h.insert_from(&a[2], &bytes);
+    notify::event(HASH, "hincrbyfloat", &a[1]);
     Frame::Bulk(bytes)
+}
+
+/// Removes `fields` from the hash at `key` and replies with their values.
+fn take_fields(h: &mut Dict, fields: &Args, key: &[u8]) -> Frame {
+    let before = h.len();
+    let values = fields
+        .iter()
+        .map(|f| h.remove(f).map_or(Frame::Null, Frame::Bulk))
+        .collect();
+    if h.len() < before {
+        notify::event(HASH, "hdel", key);
+    }
+    Frame::Array(values)
 }
 
 fn field_values(h: Option<&mut Dict>, fields: &Args) -> Frame {
@@ -233,12 +255,7 @@ pub(super) fn hgetdel(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return field_values(None, fields);
     };
-    let reply = Frame::Array(
-        fields
-            .iter()
-            .map(|f| h.remove(f).map_or(Frame::Null, Frame::Bulk))
-            .collect(),
-    );
+    let reply = take_fields(h, fields, &a[1]);
     s.remove_if_empty(&a[1]);
     reply
 }
@@ -331,12 +348,7 @@ pub(super) fn hgetex(s: &mut dyn Keys, a: &Args) -> Frame {
         }
         return field_values(Some(h), fields);
     }
-    let reply = Frame::Array(
-        fields
-            .iter()
-            .map(|f| h.remove(f).map_or(Frame::Null, Frame::Bulk))
-            .collect(),
-    );
+    let reply = take_fields(h, fields, &a[1]);
     s.remove_if_empty(&a[1]);
     reply
 }

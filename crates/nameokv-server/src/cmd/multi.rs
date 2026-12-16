@@ -106,6 +106,7 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
             if name == b"UNWATCH" {
                 Frame::ok() // the watches already ended with this EXEC
             } else {
+                introspect::count_reads(&name);
                 run_locked(&name, &args, &mut ks, db, client)
             }
         })
@@ -183,6 +184,7 @@ fn exec_shared(
         ));
     }
 
+    let events = db.notify_scope(current);
     // The transaction sees one time throughout, as in Redis.
     crate::clock::begin_command();
     let mut writes = 0;
@@ -197,6 +199,7 @@ fn exec_shared(
             if let Some(renamed) = normalize_relative_expiry(args, &name) {
                 name = renamed.to_vec();
             }
+            introspect::count_reads(&name);
             let reply = dispatch(&name, args, &mut keys, p);
             if is_write(&name) && wrote(&name, args, &reply) {
                 writes += 1;
@@ -224,6 +227,7 @@ fn exec_shared(
             aof.feed_batch(current, &batch);
         }
     }
+    drop(events);
     drop(keys);
     let pending = signals.pending();
     drop(shared);

@@ -329,6 +329,7 @@ fn spawn_expiry_sweeper(db: Db) {
                 continue;
             }
             if let Some(mut ks) = db.try_lock() {
+                let _events = db.notify_scope(0);
                 ks.sweep_expired(200);
             }
         }

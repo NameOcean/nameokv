@@ -43,6 +43,7 @@ use std::sync::atomic::Ordering;
 use nameokv_protocol::Frame;
 
 use crate::db::{Db, Entry, Keys, Keyspace, StripeView, Value};
+use crate::notify;
 use crate::pubsub::Client;
 
 /// What the connection should do after a command.
@@ -396,6 +397,7 @@ fn may_write(name: &[u8]) -> bool {
 fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Client) -> Frame {
     let p = db.persistence();
     let current = client.db;
+    let _events = db.notify_scope(current);
 
     // Commands that see every database, and connection commands that may
     // be queued in a transaction.
@@ -550,10 +552,17 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
     // Everything that needs the stripes held; it may run on the thread
     // that holds a single stripe when this one finds it taken
     // (`Store::with_stripe`), so it uses nothing of the client's.
+    let read_flags = crate::stats::flags();
     let locked = |keys: &mut StripeView| {
+        // Published while the stripes are held: a key's events go out in
+        // the order of its changes.
+        let _events = db.notify_scope(current);
+        let outer_flags = crate::stats::flags();
+        crate::stats::set_flags(read_flags);
         crate::clock::begin_command();
         let reply = dispatch(name, a, keys, p);
         crate::clock::end_command();
+        crate::stats::set_flags(outer_flags);
         if flags & WRITE != 0 && wrote(name, a, &reply) {
             p.record_write();
             touched_keys(name, a, |k| signals.touch(current, k));
@@ -1232,6 +1241,54 @@ fn lookup_or_create<'a, T>(
     }
     let entry = s.get(key).expect("key was just ensured");
     pick(&mut entry.value).ok_or_else(wrong_type)
+}
+
+/// The type of the live value at `key`, for [`note_overwritten`]. `None`
+/// also when no event needs it.
+fn type_before(s: &mut dyn Keys, key: &[u8]) -> Option<&'static str> {
+    if !notify::wants(notify::OVERWRITTEN | notify::TYPE_CHANGED | notify::NEW) {
+        return None;
+    }
+    s.peek(key)
+        .filter(|e| e.expires_at().is_none_or(|t| t > crate::clock::now()))
+        .map(|e| e.value.type_name())
+}
+
+/// The `overwritten` and `type_changed` events of a key that held a value
+/// of type `before` (see [`type_before`]) and now holds `now`.
+fn note_overwritten(key: &[u8], before: Option<&'static str>, now: &'static str) {
+    if let Some(before) = before {
+        notify::event(notify::OVERWRITTEN, "overwritten", key);
+        if before != now {
+            notify::event(notify::TYPE_CHANGED, "type_changed", key);
+        }
+    }
+}
+
+/// Stores `entry` at `key`, whatever was there, then records `name`.
+fn replace(s: &mut dyn Keys, key: &[u8], entry: Entry, class: u32, name: &'static str) {
+    let before = type_before(s, key);
+    let now = entry.value.type_name();
+    s.set(key.to_vec(), entry);
+    note_overwritten(key, before, now);
+    notify::event(class, name, key);
+}
+
+/// Deletes `key` with its `del` event. Returns whether it existed.
+fn delete(s: &mut dyn Keys, key: &[u8]) -> bool {
+    let removed = s.remove(key);
+    if removed {
+        notify::event(notify::GENERIC, "del", key);
+    }
+    removed
+}
+
+/// The `keymiss` event of a write command that also reads `key`, if it is
+/// missing (read-only commands get theirs from [`Keys::get`]).
+fn note_if_missing(s: &mut dyn Keys, key: &[u8]) {
+    if notify::wants(notify::KEY_MISS) && !s.contains(key) {
+        notify::event(notify::KEY_MISS, "keymiss", key);
+    }
 }
 
 fn bulk_array<I: IntoIterator<Item = Vec<u8>>>(items: I) -> Frame {

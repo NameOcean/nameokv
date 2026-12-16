@@ -3,11 +3,12 @@ use std::collections::HashSet;
 use nameokv_protocol::Frame;
 
 use super::{
-    Args, bulk_array, lookup, lookup_or_create, not_integer, not_positive, parse_i64, random_below,
-    syntax_error,
+    Args, bulk_array, delete, lookup, lookup_or_create, not_integer, not_positive, note_if_missing,
+    parse_i64, random_below, replace, syntax_error,
 };
 use crate::db::{Entry, Keys, Value};
 use crate::members::Members;
+use crate::notify::{self, SET};
 
 fn new_set() -> Value {
     Value::Set(Members::default())
@@ -16,6 +17,9 @@ fn new_set() -> Value {
 pub(super) fn sadd(s: &mut dyn Keys, a: &Args) -> Frame {
     let set = tri!(lookup_or_create(s, &a[1], Value::as_set_mut, new_set));
     let added = a[2..].iter().filter(|m| set.insert_from(m)).count();
+    if added > 0 {
+        notify::event(SET, "sadd", &a[1]);
+    }
     Frame::Integer(added as i64)
 }
 
@@ -24,6 +28,9 @@ pub(super) fn srem(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     };
     let removed = a[2..].iter().filter(|m| set.remove(m)).count();
+    if removed > 0 {
+        notify::event(SET, "srem", &a[1]);
+    }
     s.remove_if_empty(&a[1]);
     Frame::Integer(removed as i64)
 }
@@ -102,6 +109,9 @@ pub(super) fn spop(s: &mut dyn Keys, a: &Args) -> Frame {
             set_reply(popped)
         }
     };
+    if count != Some(0) {
+        notify::event(SET, "spop", &a[1]);
+    }
     s.remove_if_empty(&a[1]);
     reply
 }
@@ -141,12 +151,18 @@ pub(super) fn smove(s: &mut dyn Keys, a: &Args) -> Frame {
     let Some(source) = tri!(lookup(s, src, Value::as_set_mut)) else {
         return Frame::Integer(0);
     };
+    if src == dst {
+        return Frame::Integer(source.contains(member) as i64);
+    }
     if !source.remove(member) {
         return Frame::Integer(0);
     }
+    notify::event(SET, "srem", src);
     s.remove_if_empty(src);
     let target = tri!(lookup_or_create(s, dst, Value::as_set_mut, new_set));
-    target.insert_from(member);
+    if target.insert_from(member) {
+        notify::event(SET, "sadd", dst);
+    }
     Frame::Integer(1)
 }
 
@@ -167,6 +183,9 @@ pub(super) fn combine(s: &mut dyn Keys, keys: &Args, op: Op, dest: Option<&Vec<u
                 .cloned()
                 .unwrap_or_default(),
         );
+        if dest.is_some() {
+            note_if_missing(s, key);
+        }
     }
     let mut iter = sets.into_iter();
     let first = iter.next().unwrap_or_default();
@@ -184,9 +203,15 @@ pub(super) fn combine(s: &mut dyn Keys, keys: &Args, op: Op, dest: Option<&Vec<u
         Some(dest) => {
             let len = result.len();
             if len == 0 {
-                s.remove(dest);
+                delete(s, dest);
             } else {
-                s.set(dest.clone(), Entry::new(Value::Set(result.compacted())));
+                let entry = Entry::new(Value::Set(result.compacted()));
+                let name = match op {
+                    Op::Inter => "sinterstore",
+                    Op::Union => "sunionstore",
+                    Op::Diff => "sdiffstore",
+                };
+                replace(s, dest, entry, SET, name);
             }
             Frame::Integer(len as i64)
         }

@@ -3,11 +3,12 @@ use std::time::{Duration, Instant};
 use nameokv_protocol::Frame;
 
 use super::{
-    Args, fmt_f64, lookup, not_float, not_integer, parse_f64, parse_i64, syntax_error, wrong_args,
-    wrong_type,
+    Args, delete, fmt_f64, lookup, not_float, not_integer, note_if_missing, parse_f64, parse_i64,
+    replace, syntax_error, wrong_args, wrong_type,
 };
 use crate::clock::{deadline_in, instant_from_unix};
 use crate::db::{Entry, Keys, Value};
+use crate::notify::{self, GENERIC, STRING};
 
 pub(super) fn get(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
@@ -34,26 +35,26 @@ pub(super) fn mset(s: &mut dyn Keys, a: &Args) -> Frame {
         return wrong_args(&a[0]);
     }
     for pair in a[1..].chunks_exact(2) {
-        s.set(
-            pair[0].clone(),
-            Entry::new(Value::Str(pair[1].clone().into())),
-        );
+        let entry = Entry::new(Value::Str(pair[1].clone().into()));
+        replace(s, &pair[0], entry, STRING, "set");
     }
     Frame::ok()
 }
 
 pub(super) fn append(s: &mut dyn Keys, a: &Args) -> Frame {
     let (key, extra) = (&a[1], &a[2]);
-    match tri!(lookup(s, key, Value::as_vec_mut)) {
+    let len = match tri!(lookup(s, key, Value::as_vec_mut)) {
         Some(bytes) => {
             bytes.extend_from_slice(extra);
-            Frame::Integer(bytes.len() as i64)
+            bytes.len()
         }
         None => {
             s.set(key.clone(), Entry::new(Value::Str(extra.clone().into())));
-            Frame::Integer(extra.len() as i64)
+            extra.len()
         }
-    }
+    };
+    notify::event(STRING, "append", key);
+    Frame::Integer(len as i64)
 }
 
 pub(super) fn strlen(s: &mut dyn Keys, a: &Args) -> Frame {
@@ -86,6 +87,7 @@ pub(super) fn incr_by(s: &mut dyn Keys, key: &[u8], delta: i64) -> Frame {
         Some(bytes) => *bytes = new_value.into(),
         None => s.set(key.to_vec(), Entry::new(Value::Str(new_value.into()))),
     }
+    notify::event(STRING, "incrby", key);
     Frame::Integer(next)
 }
 
@@ -145,16 +147,20 @@ pub(super) fn set(s: &mut dyn Keys, a: &Args) -> Frame {
         }
         None => (false, None, None),
     };
+    if get_old && !exists {
+        note_if_missing(s, key);
+    }
     let old_reply = || old_value.clone().map_or(Frame::Null, Frame::Bulk);
 
     if (nx && exists) || (xx && !exists) {
         return if get_old { old_reply() } else { Frame::Null };
     }
     let expiry = if keep_ttl { old_expiry } else { expires_at };
-    s.set(
-        key.clone(),
-        Entry::with_expiry(Value::Str(value.clone().into()), expiry),
-    );
+    let entry = Entry::with_expiry(Value::Str(value.clone().into()), expiry);
+    replace(s, key, entry, STRING, "set");
+    if expires_at.is_some() {
+        notify::event(GENERIC, "expire", key);
+    }
     if get_old { old_reply() } else { Frame::ok() }
 }
 
@@ -173,10 +179,13 @@ pub(super) fn getdel(s: &mut dyn Keys, a: &Args) -> Frame {
     match tri!(lookup(s, &a[1], Value::as_str_mut)) {
         Some(v) => {
             let v = std::mem::take(v).into_vec();
-            s.remove(&a[1]);
+            delete(s, &a[1]);
             Frame::Bulk(v)
         }
-        None => Frame::Null,
+        None => {
+            note_if_missing(s, &a[1]);
+            Frame::Null
+        }
     }
 }
 
@@ -206,17 +215,23 @@ pub(super) fn getex(s: &mut dyn Keys, a: &Args) -> Frame {
         _ => return syntax_error(),
     };
     let Some(v) = tri!(lookup(s, &a[1], Value::as_str_mut)) else {
+        note_if_missing(s, &a[1]);
         return Frame::Null;
     };
     let v = v.to_vec();
     match change {
         Some(Some(at)) if at <= Instant::now() => {
-            s.remove(&a[1]);
+            delete(s, &a[1]);
         }
-        Some(at) => {
-            s.set_expiry(&a[1], at);
+        Some(Some(at)) => {
+            s.set_expiry(&a[1], Some(at));
+            notify::event(GENERIC, "expire", &a[1]);
         }
-        None => {}
+        Some(None) if s.get(&a[1]).is_some_and(|e| e.expires_at().is_some()) => {
+            s.set_expiry(&a[1], None);
+            notify::event(GENERIC, "persist", &a[1]);
+        }
+        Some(None) | None => {}
     }
     Frame::Bulk(v)
 }
@@ -225,7 +240,8 @@ pub(super) fn setnx(s: &mut dyn Keys, a: &Args) -> Frame {
     if s.contains(&a[1]) {
         return Frame::Integer(0);
     }
-    s.set(a[1].clone(), Entry::new(Value::Str(a[2].clone().into())));
+    let entry = Entry::new(Value::Str(a[2].clone().into()));
+    replace(s, &a[1], entry, STRING, "set");
     Frame::Integer(1)
 }
 
@@ -242,10 +258,9 @@ pub(super) fn setex(s: &mut dyn Keys, a: &Args, unit_ms: u64) -> Frame {
         return Frame::error("ERR invalid expire time");
     };
     let at = deadline_in(Duration::from_millis(ms));
-    s.set(
-        a[1].clone(),
-        Entry::with_expiry(Value::Str(a[3].clone().into()), Some(at)),
-    );
+    let entry = Entry::with_expiry(Value::Str(a[3].clone().into()), Some(at));
+    replace(s, &a[1], entry, STRING, "set");
+    notify::event(GENERIC, "expire", &a[1]);
     Frame::ok()
 }
 
@@ -257,10 +272,8 @@ pub(super) fn msetnx(s: &mut dyn Keys, a: &Args) -> Frame {
         return Frame::Integer(0);
     }
     for pair in a[1..].chunks_exact(2) {
-        s.set(
-            pair[0].clone(),
-            Entry::new(Value::Str(pair[1].clone().into())),
-        );
+        let entry = Entry::new(Value::Str(pair[1].clone().into()));
+        replace(s, &pair[0], entry, STRING, "set");
     }
     Frame::Integer(1)
 }
@@ -290,6 +303,7 @@ pub(super) fn setrange(s: &mut dyn Keys, a: &Args) -> Frame {
         bytes.resize(end, 0);
     }
     bytes[offset..end].copy_from_slice(value);
+    notify::event(STRING, "setrange", &a[1]);
     Frame::Integer(bytes.len() as i64)
 }
 
@@ -329,5 +343,6 @@ pub(super) fn incrbyfloat(s: &mut dyn Keys, a: &Args) -> Frame {
             Entry::new(Value::Str(new_value.clone().into())),
         ),
     }
+    notify::event(STRING, "incrbyfloat", &a[1]);
     Frame::Bulk(new_value)
 }

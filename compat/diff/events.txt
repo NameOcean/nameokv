@@ -1,0 +1,416 @@
+# Keyspace notifications: scripts/diff_events.py.
+
+# strings
+SET a 1
+SET a 2
+SET a 3 EX 100
+SET a 4 KEEPTTL
+SET a 5 GET
+SET a 6 NX
+SET nokey 6 XX
+SET a 7 XX PX 100000
+SET past 1 PXAT 1
+GET past
+SET a 8 PXAT 1
+SETEX b 100 x
+PSETEX b 100000 x
+SETNX b 1
+SETNX c 1
+GETSET c 2
+GETSET c2 2
+MSET a 1 b 2 new1 3
+MSETNX a 1 new2 2
+MSETNX new2 1 new3 2
+APPEND a xyz
+APPEND app xyz
+SETRANGE a 2 hello
+SETRANGE a 2 ""
+SETRANGE sr 2 hello
+INCR n
+INCR n
+INCRBY n 5
+DECR n
+DECRBY n 2
+INCRBYFLOAT n 1.5
+INCRBYFLOAT n2 1.5
+INCR a
+GET a
+GET missing
+MGET a missing missing2
+STRLEN missing
+GETRANGE missing 0 1
+GETDEL c
+GETDEL missing
+GETEX a EX 100
+GETEX a PERSIST
+GETEX a PERSIST
+GETEX a
+GETEX a PXAT 1
+GETEX missing EX 10
+SETBIT bits 5 1
+SETBIT bits 5 1
+SETBIT bits 6 0
+BITFIELD bits SET u8 0 5 GET u8 0
+BITFIELD bits GET u8 0
+BITFIELD bf INCRBY u8 0 5
+BITFIELD bf SET u8 0 5
+BITFIELD bf INCRBY u8 0 0
+BITFIELD bf2 SET u8 0 0
+SETBIT bits2 5 0
+SETBIT bits2 500 0
+BITFIELD bf OVERFLOW FAIL INCRBY u8 0 255
+BITOP NOT bitdst bits
+BITOP AND bitdst missing missing2
+BITOP AND bitdst missing missing2
+BITCOUNT missing
+PFADD hll a b c
+PFADD hll a b c
+PFADD hll2
+PFCOUNT hll
+PFCOUNT missing
+PFMERGE hll3 hll hll2
+PFMERGE hll3 hll
+SET wrong 1
+LPUSH wrong 1
+
+# keys
+@flush
+SET a 1
+SET b 2
+DEL a missing b
+SET a 1
+UNLINK a
+SET a 1
+EXPIRE a 100
+EXPIRE a 100 NX
+EXPIRE a 200 GT
+EXPIRE missing 100
+PEXPIRE a 100000
+PERSIST a
+PERSIST a
+EXPIREAT a 1
+SET a 1
+PEXPIREAT a 1
+SET a 1
+EXPIRE a -1
+SET a 1
+SET b 2
+RENAME a b
+RENAME b b
+RENAME missing b
+SET a 1
+RENAMENX a b
+RENAMENX a z
+COPY z y
+COPY z y
+COPY z y REPLACE
+LPUSH l 1
+COPY l y REPLACE
+RENAME l y
+EXISTS missing
+EXISTS z missing
+TYPE missing
+TTL missing
+PTTL missing
+EXPIRETIME missing
+OBJECT ENCODING missing
+DUMP missing
+TOUCH missing
+MOVE z 5
+MOVE z 5
+SELECT 5
+SET five 5
+DEL z
+SELECT 0
+SET r 1
+RESTORE r 0 '\x00\xc0\x01\x0b\x00\x4f\xa7\x5a\xc5\x2c\x9e\xf8\x75'
+RESTORE r 0 '\x00\xc0\x01\x0b\x00\x4f\xa7\x5a\xc5\x2c\x9e\xf8\x75' REPLACE
+RESTORE r 100000 '\x00\xc0\x01\x0b\x00\x4f\xa7\x5a\xc5\x2c\x9e\xf8\x75' REPLACE
+LPUSH rl 1
+RESTORE rl 0 '\x00\xc0\x01\x0b\x00\x4f\xa7\x5a\xc5\x2c\x9e\xf8\x75' REPLACE
+RESTORE r2 0 '\x00\xc0\x01\x0b\x00\x4f\xa7\x5a\xc5\x2c\x9e\xf8\x75'
+RESTORE r2 1 '\x00\xc0\x01\x0b\x00\x4f\xa7\x5a\xc5\x2c\x9e\xf8\x75' REPLACE ABSTTL
+KEYS *
+RANDOMKEY
+SWAPDB 0 5
+SWAPDB 0 5
+FLUSHDB
+FLUSHALL
+
+# one key's type replaced by every kind of store
+RPUSH o 1
+SET o 1
+SADD set1 a
+ZADD zset1 1 a
+SUNIONSTORE o set1
+ZUNIONSTORE o 1 zset1
+SUNIONSTORE o set1
+ZRANGESTORE o zset1 0 -1
+BITOP NOT o str
+SET str abc
+BITOP NOT o str
+GET o
+SET missing1 1 GET
+SET missing1 1 NX GET
+SET missing2 1 XX GET
+SINTERSTORE o missing3 set1
+SUNIONSTORE o missing3 set1
+ZRANGESTORE o missing3 0 -1
+DEL o str set1 zset1 missing1
+
+# hashes
+HGETDEL missing FIELDS 1 f
+HGETEX missing FIELDS 1 f
+HDEL missing f
+HRANDFIELD missing
+HSCAN missing 0
+HSET h f 1
+HSET h f 2 g 3
+HMSET h f 2
+HSETNX h f 2
+HSETNX h k 2
+HINCRBY h n 5
+HINCRBYFLOAT h n 1.5
+HINCRBY h2 n 5
+HDEL h nofield
+HDEL h f g
+HDEL h k n
+HGET h f
+HGETALL h
+HMGET h f
+HLEN h
+HEXISTS h f
+HSETEX h FIELDS 1 f v
+HSETEX h FNX FIELDS 1 f v
+HGETEX h FIELDS 1 f
+HGETDEL h FIELDS 1 nofield
+HGETDEL h FIELDS 1 f
+HSET h a 1 b 2
+HGETEX h PXAT 1 FIELDS 1 a
+HGETEX h PXAT 1 FIELDS 1 a
+HGETEX h PXAT 1 FIELDS 1 b
+
+# lists
+LPUSH l a b
+RPUSH l c
+LPUSHX l d
+RPUSHX l e
+LPUSHX missing e
+LLEN missing
+LRANGE missing 0 1
+LSET l 0 x
+LINSERT l BEFORE a y
+LINSERT l BEFORE nothere y
+LREM l 0 nothere
+LREM l 0 a
+LTRIM l 0 3
+LTRIM l 0 100
+LPOP l
+RPOP l
+LPOP l 0
+LPOP l 10
+LPOP l
+LPOP missing 2
+RPUSH l a
+LTRIM l 5 10
+RPUSH l a
+LREM l 0 a
+RPUSH l a b
+LMOVE l l2 LEFT RIGHT
+LMOVE l l2 RIGHT LEFT
+LMOVE l l2 RIGHT LEFT
+RPOPLPUSH l2 l2
+LMOVE l2 l2 LEFT RIGHT
+RPUSH only a
+LMOVE only only LEFT RIGHT
+BLPOP l2 0
+BRPOP l2 0
+RPUSH l2 a b c d
+BLMOVE l2 l3 LEFT LEFT 0
+BRPOPLPUSH l2 l3 0
+LMPOP 2 missing l3 LEFT COUNT 10
+BLMPOP 0 1 l2 RIGHT COUNT 1
+
+# moves onto itself keep the key
+RPUSH self a EX
+DEL self
+RPUSH self a
+EXPIRE self 1000
+RPOPLPUSH self self
+PERSIST self
+SADD sself a
+EXPIRE sself 1000
+SMOVE sself sself a
+SMOVE sself sself b
+PERSIST sself
+
+# sets
+SADD s a b c
+SADD s a
+SREM s nothere
+SREM s a
+SPOP s 0
+SPOP s
+SPOP s 10
+SPOP s
+SADD s a b
+SADD t b c
+SMOVE s t a
+SMOVE s t nothere
+SMOVE s t b
+SADD s a b c
+SMOVE s s a
+SINTERSTORE d s t
+SUNIONSTORE d s t
+SDIFFSTORE d s s
+SDIFFSTORE d s s
+SUNIONSTORE s s t
+SINTER missing s
+SMEMBERS missing
+SCARD missing
+SISMEMBER missing a
+SRANDMEMBER missing
+SREM s a b c
+
+# sorted sets
+ZADD z 1 a 2 b 3 c
+ZADD z 1 a
+ZADD z 5 a
+ZADD z XX 5 nothere
+ZADD missing XX 5 nothere
+ZADD z NX 6 a
+ZADD z INCR 1 a
+ZADD z NX INCR 1 a
+ZINCRBY z 2 b
+ZINCRBY z2 2 b
+ZINCRBY z2 0 b
+ZREM z nothere
+ZREM z a
+ZPOPMIN z
+ZPOPMAX z 0
+ZPOPMAX z
+ZPOPMIN z
+ZADD z 1 a 2 b 3 c 4 d 5 e
+ZREMRANGEBYRANK z 10 20
+ZREMRANGEBYRANK z 0 0
+ZREMRANGEBYSCORE z 2 2
+ZADD lex 0 a 0 b
+ZREMRANGEBYLEX lex [a [a
+ZREMRANGEBYLEX lex - +
+ZRANGESTORE dst z 0 -1
+ZRANGESTORE dst z 10 20
+ZRANGESTORE dst z 10 20
+ZUNIONSTORE dst 2 z z2
+ZINTERSTORE dst 2 z missing
+ZDIFFSTORE dst 2 z z2
+ZRANGE missing 0 -1
+ZSCORE missing a
+ZCARD missing
+ZREMRANGEBYRANK z 0 -1
+ZADD z 1 a 2 b 3 c
+BZPOPMIN z 0
+BZPOPMAX z 0
+ZMPOP 1 z MIN COUNT 5
+ZADD z 1 a 2 b 3 c
+BZMPOP 0 1 z MAX COUNT 5
+
+# streams
+XADD x 1-1 f v
+XADD x 2-1 f v
+XADD x MAXLEN 1 3-1 f v
+XADD x MAXLEN 10 4-1 f v
+XADD x NOMKSTREAM 5-1 f v
+XADD missing NOMKSTREAM 5-1 f v
+XADD x 1-1 f v
+XTRIM x MAXLEN 10
+XTRIM x MAXLEN 1
+XDEL x 1-1
+XDEL x 5-1
+XLEN missing
+XRANGE missing - +
+XREAD STREAMS missing 0
+XSETID x 10-0
+XGROUP CREATE x g 0
+XGROUP CREATE x g 0
+XGROUP CREATE nostream g 0
+XGROUP CREATE mk g 0 MKSTREAM
+XGROUP SETID x g 0
+XGROUP CREATECONSUMER x g c
+XGROUP CREATECONSUMER x g c
+XADD x 11-1 f v
+XADD x 12-1 f v
+XREADGROUP GROUP g c STREAMS x >
+XREADGROUP GROUP g c2 STREAMS x >
+XREADGROUP GROUP g c3 NOACK STREAMS x >
+XREADGROUP GROUP g c STREAMS x 0
+XACK x g 11-1
+XCLAIM x g c4 0 12-1
+XCLAIM x g c5 0 99-1
+XAUTOCLAIM x g c6 0 0
+XAUTOCLAIM x g c6 0 0
+XPENDING x g
+XINFO STREAM missing
+XGROUP DELCONSUMER x g c
+XGROUP DELCONSUMER x g nothere
+XGROUP DESTROY x g
+XGROUP DESTROY x g
+DEL x
+
+# expiry
+@flush
+SET e 1 PX 20
+@sleep 400
+SET e 1 PX 20
+@sleep 400
+GET e
+MSET e1 1 e2 2
+
+RENAME e1 e2
+EXPIRE e2 100 XX
+COPY e2 e2
+
+# transactions and scripts
+MULTI
+SET a 1
+DEL a
+INCR n
+EXEC
+MULTI
+SELECT 3
+SET a 1
+EXEC
+SELECT 0
+EVAL "redis.call('SET', KEYS[1], 1) redis.call('PUBLISH', '__keyx__:y', 'hi') redis.call('DEL', KEYS[1])" 1 k
+EVAL "redis.call('SET', KEYS[1], 1) redis.call('EXPIRE', KEYS[1], 100) redis.call('GET', KEYS[1])" 1 k
+EVAL "redis.call('SET', KEYS[1], 1) redis.call('SET', 'undeclared1', 1) redis.call('SET', 'undeclared2', 1)" 1 k
+EVAL "return redis.call('GET', KEYS[1])" 1 missing
+EVAL "redis.call('SET', KEYS[1], 1) redis.call('SELECT', 2) redis.call('SET', KEYS[1], 2)" 1 k
+EVAL "redis.call('GET', KEYS[1]) return redis.call('EXISTS', KEYS[2])" 2 k missing
+MULTI
+GET missing
+PUBLISH __keyx__:y hi
+BLPOP missing 0
+EXEC
+EVAL_RO "return redis.call('GET', KEYS[1])" 1 missing
+
+# flags
+@flags Ex
+SET a 1 PX 20
+@sleep 400
+DEL n
+@flags K$
+SET a 1
+DEL a
+@flags Kg$
+SET a 1 EX 100
+DEL a
+@flags E
+SET a 1
+@flags A
+SET a 1
+DEL a
+@flags KEA
+SET a 1
+SET a 2
+GET missing
+DEL a

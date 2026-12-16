@@ -234,6 +234,8 @@ struct CmdInfo {
     shared: bool,
     /// Has relative expiries to make absolute first.
     normalize: bool,
+    /// Counts keyspace hits and misses.
+    read_only: bool,
 }
 
 fn cmd_info(index: usize) -> CmdInfo {
@@ -260,6 +262,7 @@ fn cmd_info(index: usize) -> CmdInfo {
                     may_write: may_write(name),
                     write: flags & WRITE != 0,
                     shared: flags & SHARED != 0,
+                    read_only: introspect::meta_at(i).flags.contains(&"readonly"),
                     normalize: matches!(
                         name,
                         b"EXPIRE" | b"PEXPIRE" | b"SETEX" | b"PSETEX" | b"GETEX" | b"SET"
@@ -337,6 +340,10 @@ impl SharedRun<'_> {
             }
             match view.peek(k) {
                 None => undo.push((k.to_vec(), None)),
+                // Gone already; putting it back would expire it twice.
+                Some(e) if e.expires_at().is_some_and(|t| t <= crate::clock::now()) => {
+                    undo.push((k.to_vec(), None))
+                }
                 Some(e) if cheap_to_copy(&e.value) => undo.push((k.to_vec(), Some(e.clone()))),
                 Some(_) => ok = false,
             }
@@ -520,6 +527,7 @@ fn call_args(
             info = cmd_info(index);
         }
     }
+    crate::stats::count_reads(info.read_only);
     let reply = match &mut ctx.target {
         Target::Locked(ks) => {
             if info.may_write {
@@ -530,6 +538,7 @@ fn call_args(
                 // keyspace-wide commands.
                 let current = ctx.client.db;
                 let p = ctx.db.persistence();
+                let _events = ctx.db.notify_scope(current);
                 let reply = dispatch(name, argv, ks.db(current), p);
                 if info.write {
                     note_locked_write(name, argv, &reply, ks, ctx.db, ctx.client);
@@ -811,6 +820,7 @@ fn eval_holding(
     }
     let mask = crate::db::StripeMask::of_keys(keys.iter().map(Vec::as_slice));
     let view = store.lock_stripes(mask);
+    let events = db.notify_scope(current);
     let target = Target::Shared(SharedRun {
         view,
         signals: shared.signals(),
@@ -834,9 +844,12 @@ fn eval_holding(
         Target::Locked(_ks) => unreachable!("set above"),
     };
     let moved = run.moved;
-    if !moved {
+    if moved {
+        events.taken_back();
+    } else {
         run.commit(db);
     }
+    drop(events); // published while the stripes are still held
     let mut undo = std::mem::take(&mut run.undo);
     drop(run);
     undo.clear();

@@ -32,7 +32,9 @@ pub(super) fn make_room(
         };
         let (client, _) = helper.get_or_insert_with(|| Client::new(db.hub().clone()));
         client.db = d;
-        run_locked(b"DEL", &[b"DEL".to_vec(), key], ks, db, client);
+        db.notify_scope(d).evicting(&key, || {
+            run_locked(b"DEL", &[b"DEL".to_vec(), key.clone()], ks, db, client);
+        });
         ks.evicted += 1;
     }
     true

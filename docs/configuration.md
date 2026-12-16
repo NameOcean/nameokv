@@ -73,6 +73,7 @@ formats (listpack, intset), so they load in it as they are.
 | `hz <n>` | `10` | yes | How often background work runs (expiring keys, closing idle clients, `save` rules), clamped to 1–500. |
 | `slowlog-log-slower-than <µs>` | `10000` | yes | Log commands slower than this to `SLOWLOG`; `0` logs everything, `-1` nothing. `commandlog-execution-slower-than` (Valkey 8.1) is another name for it. |
 | `slowlog-max-len <n>` | `128` | yes | Entries `SLOWLOG` keeps. `commandlog-slow-execution-max-len` is another name for it. |
+| `notify-keyspace-events <flags>` | `""` | yes | Publish key changes to pub/sub (not released yet). `K`: on `__keyspace@<db>__:<key>`, `E`: on `__keyevent@<db>__:<event>` (one of them is needed), plus the classes: `g` generic commands (`DEL`, `EXPIRE`, ...), `$` strings, `l` lists, `s` sets, `h` hashes, `z` sorted sets, `t` streams, `x` expired keys, `e` evicted keys, `A` all of these; and, not in `A`, `m` key misses, `n` new keys, `o` overwritten, `c` type changed. `Ex` is the usual choice for expiry. |
 | `pidfile <path>` | none | no | Write the process id here. |
 | `logfile <path>` | none | no | Log to this file; empty means standard error (what systemd and Docker expect). |
 | `include <path>` | | | Read another file in place. A `*` in the file name reads every match in name order. Nests up to 16 deep. |
@@ -107,8 +108,7 @@ distributions' (Rocky/Fedora's `/etc/valkey/valkey.conf`, which sets
 - **Refused** (startup stops with a message): those whose silent omission
   would change who can connect or what clients see. `user`, `aclfile`,
   `rename-command`, `tls-port` (other than 0), `replicaof`,
-  `slaveof`, `cluster-enabled yes`, `notify-keyspace-events` (non-empty),
-  `daemonize yes`, `loadmodule`. What to do instead:
+  `slaveof`, `cluster-enabled yes`, `daemonize yes`, `loadmodule`. What to do instead:
   [migration.md](migration.md#2-check-the-configuration).
 
 ## Changing settings at run time

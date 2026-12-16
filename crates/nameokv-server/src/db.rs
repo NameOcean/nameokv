@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::dict::Dict;
 use crate::glob::glob_match;
 use crate::members::Members;
+use crate::notify;
 use crate::persist::Persistence;
 use crate::pubsub::Hub;
 use crate::scan;
@@ -227,16 +228,15 @@ impl Part {
         let counting = flags & crate::stats::COUNT_READS != 0;
         // One lookup on the common path; the expired case looks up again.
         let Some(i) = self.map.index_of(key) else {
-            self.misses += counting as u64;
+            self.miss(key, counting);
             return None;
         };
         // The clock only for a key with a TTL.
         if self.map.at_mut(i).1.expires_at.is_some()
             && self.map.at_mut(i).1.is_expired(crate::clock::now())
         {
-            self.remove(key);
-            self.expired += 1;
-            self.misses += counting as u64;
+            self.expire(key);
+            self.miss(key, counting);
             return None;
         }
         self.hits += counting as u64;
@@ -252,6 +252,22 @@ impl Part {
         Some(entry)
     }
 
+    fn miss(&mut self, key: &[u8], counting: bool) {
+        if counting {
+            self.misses += 1;
+            notify::event(notify::KEY_MISS, "keymiss", key);
+        }
+    }
+
+    /// Deletes a key whose TTL has passed.
+    fn expire(&mut self, key: &[u8]) {
+        if let Some(at) = self.unlink(key).and_then(|e| e.expires_at()) {
+            self.expiries.remove(&(at, key.to_vec()));
+        }
+        self.expired += 1;
+        notify::event(notify::EXPIRED, "expired", key);
+    }
+
     /// Like `get`, without counting as an access (`OBJECT`).
     pub fn get_untouched(&mut self, key: &[u8]) -> Option<&mut Entry> {
         self.live(key, Instant::now())
@@ -259,8 +275,7 @@ impl Part {
 
     fn live(&mut self, key: &[u8], now: Instant) -> Option<&mut Entry> {
         if self.entry(key).is_some_and(|e| e.is_expired(now)) {
-            self.remove(key);
-            self.expired += 1;
+            self.expire(key);
             return None;
         }
         self.entry_mut(key)
@@ -312,6 +327,12 @@ impl Part {
                     crate::evict::on_store(entry.access, Some(old.access), crate::evict::now());
                 let old_at = old.expires_at();
                 *old = entry;
+                // Overwriting a key that had expired: it was gone already.
+                if old_at.is_some_and(|t| t <= crate::clock::now()) {
+                    self.expired += 1;
+                    notify::event(notify::EXPIRED, "expired", &key);
+                    notify::event(notify::NEW, "new", &key);
+                }
                 if let Some(old_at) = old_at {
                     if Some(old_at) != at {
                         self.expiries.remove(&(old_at, key));
@@ -320,6 +341,7 @@ impl Part {
             }
             None => {
                 entry.access = crate::evict::on_store(entry.access, None, crate::evict::now());
+                notify::event(notify::NEW, "new", &key);
                 self.map.push_new((crate::key::Key::from(key), entry));
             }
         }
@@ -350,13 +372,20 @@ impl Part {
 
     /// Removes a key. Returns true if a live key was removed.
     pub fn remove(&mut self, key: &[u8]) -> bool {
-        let Some(entry) = self.unlink(key) else {
+        let Some(entry) = self.entry(key) else {
             return false;
         };
-        if let Some(at) = entry.expires_at() {
-            self.expiries.remove(&(at, key.to_vec()));
+        let Some(at) = entry.expires_at() else {
+            self.unlink(key);
+            return true;
+        };
+        if at <= crate::clock::now() {
+            self.expire(key);
+            return false;
         }
-        !entry.is_expired(Instant::now())
+        self.unlink(key);
+        self.expiries.remove(&(at, key.to_vec()));
+        true
     }
 
     /// Removes and returns the live entry for `key`, TTL included.
@@ -369,13 +398,15 @@ impl Part {
         Some(entry)
     }
 
-    /// Deletes `key` if it holds a collection that has become empty.
+    /// Deletes `key` if it holds a collection that has become empty (a
+    /// `del` event, after the event of what emptied it).
     pub fn remove_if_empty(&mut self, key: &[u8]) {
         if self
             .entry(key)
             .is_some_and(|e| e.value.is_empty_collection())
         {
             self.remove(key);
+            notify::event(notify::GENERIC, "del", key);
         }
     }
 
@@ -431,8 +462,7 @@ impl Part {
         let mut live = Vec::with_capacity(found.len());
         for key in found {
             if self.entry(&key).is_some_and(|e| e.is_expired(now)) {
-                self.remove(&key);
-                self.expired += 1;
+                self.expire(&key);
             } else {
                 live.push(key);
             }
@@ -468,6 +498,7 @@ impl Part {
             if let Some((_, key)) = self.expiries.pop_first() {
                 self.unlink(&key);
                 self.expired += 1;
+                notify::event(notify::EXPIRED, "expired", &key);
             }
         }
         budget
@@ -1713,9 +1744,9 @@ impl Keyspace {
     }
 
     pub fn sweep_expired(&mut self, budget: usize) {
-        for store in &mut self.dbs {
+        for (i, store) in self.dbs.iter_mut().enumerate() {
             if store.expiring_count() > 0 {
-                store.sweep_expired(budget);
+                notify::in_db(i, || store.sweep_expired(budget));
             }
         }
     }
@@ -1799,6 +1830,13 @@ impl Db {
 
     pub fn persistence(&self) -> &Arc<Persistence> {
         &self.persistence
+    }
+
+    /// Publishes the keyspace events of what runs until the scope is
+    /// dropped, for keys in database `db` (see [`notify`]).
+    #[inline]
+    pub fn notify_scope(&self, db: usize) -> notify::Scope<'_> {
+        notify::scope(&self.persistence.live, &self.hub, db)
     }
 
     /// The whole keyspace, for background work that can wait for its next

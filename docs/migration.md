@@ -54,7 +54,7 @@ startup with a message instead:
 | `rename-command` | Not supported; remove it. |
 | `tls-port` | No TLS yet; put a TLS proxy in front or keep the server on a private network. |
 | `replicaof`, `cluster-enabled yes` | No replication or cluster mode yet. |
-| `notify-keyspace-events` | Keyspace notifications aren't supported. |
+| `notify-keyspace-events` | Works from 0.1.2 on (not released yet); 0.1.1 and older stop at a non-empty value, so remove it there. |
 | `daemonize yes` | Run it under systemd or another service manager ([nameokv.service](../packaging/nameokv.service)). |
 | `loadmodule` | Modules aren't supported. |
 

@@ -55,14 +55,14 @@ after the file. Supported directives:
                            BUSY and SCRIPT KILL works (default 5000)
   hz <n>                   background task frequency (default 10)
   slowlog-log-slower-than <us>, slowlog-max-len <n>  (default 10000, 128)
+  notify-keyspace-events <flags>  publish key changes, e.g. Ex (default off)
   pidfile <path>           write the process id here (default none)
   logfile <path>           log here instead of standard error
   include <path>           read another config file (a * matches several)
 
 Other directives of the reference server are accepted and ignored; those
 NameoKV can't honour (rename-command, user, aclfile, tls-port,
-replicaof, cluster-enabled yes, notify-keyspace-events, daemonize yes)
-stop startup with an error.
+replicaof, cluster-enabled yes, daemonize yes) stop startup with an error.
 
   --version                print version
   --help                   print this help";

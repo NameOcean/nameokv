@@ -4,8 +4,12 @@
 
 use nameokv_protocol::Frame;
 
-use super::{Args, lookup, lookup_or_create, not_integer, parse_i64, syntax_error};
+use super::{
+    Args, delete, lookup, lookup_or_create, not_integer, note_if_missing, parse_i64, replace,
+    syntax_error,
+};
 use crate::db::{Entry, Keys, Value};
+use crate::notify::{self, STRING};
 
 /// Highest bit offset: strings stop at 512 MB.
 const MAX_BIT_OFFSET: i64 = (1 << 32) - 1;
@@ -65,11 +69,15 @@ pub(super) fn setbit(s: &mut dyn Keys, a: &Args) -> Frame {
     };
     let bytes = tri!(lookup_or_create(s, &a[1], Value::as_vec_mut, new_str));
     let need = (bit >> 3) as usize + 1;
-    if bytes.len() < need {
+    let grows = bytes.len() < need;
+    if grows {
         bytes.resize(need, 0);
     }
     let old = get_bit(bytes, bit);
     set_bit(bytes, bit, on);
+    if grows || old != on as u8 {
+        notify::event(STRING, "setbit", &a[1]);
+    }
     Frame::Integer(old as i64)
 }
 
@@ -217,6 +225,7 @@ pub(super) fn bitop(s: &mut dyn Keys, a: &Args) -> Frame {
     let mut inputs: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
     for key in sources {
         inputs.push(tri!(read(s, key)).cloned().unwrap_or_default());
+        note_if_missing(s, key);
     }
     let len = inputs.iter().map(Vec::len).max().unwrap_or(0);
     let byte = |i: usize, k: usize| inputs[k].get(i).copied().unwrap_or(0);
@@ -242,9 +251,10 @@ pub(super) fn bitop(s: &mut dyn Keys, a: &Args) -> Frame {
         })
         .collect();
     if result.is_empty() {
-        s.remove(&a[2]);
+        delete(s, &a[2]);
     } else {
-        s.set(a[2].clone(), Entry::new(Value::Str(result.into())));
+        let entry = Entry::new(Value::Str(result.into()));
+        replace(s, &a[2], entry, STRING, "set");
     }
     Frame::Integer(len as i64)
 }
@@ -416,6 +426,7 @@ pub(super) fn bitfield(s: &mut dyn Keys, a: &Args, read_only: bool) -> Frame {
     if read_only && highest_write.is_some() {
         return Frame::error("ERR BITFIELD_RO only supports the GET subcommand");
     }
+    let mut changed = false;
     let mut empty = Vec::new();
     let bytes: &mut Vec<u8> = match highest_write {
         // Writes create the key and grow it to the furthest field, even if
@@ -425,6 +436,7 @@ pub(super) fn bitfield(s: &mut dyn Keys, a: &Args, read_only: bool) -> Frame {
             let need = (last >> 3) as usize + 1;
             if bytes.len() < need {
                 bytes.resize(need, 0);
+                changed = true;
             }
             bytes
         }
@@ -472,12 +484,16 @@ pub(super) fn bitfield(s: &mut dyn Keys, a: &Args, read_only: bool) -> Frame {
                         (1u64 << f.bits) - 1
                     };
                     write_field(bytes, f, new & mask);
+                    changed |= new & mask != raw;
                     // SET replies with the old value, INCRBY with the new.
                     Frame::Integer(if is_set { old } else { new as i64 })
                 }
             }
         };
         out.push(reply);
+    }
+    if changed {
+        notify::event(STRING, "setbit", &a[1]);
     }
     Frame::Array(out)
 }

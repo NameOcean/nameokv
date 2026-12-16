@@ -2,12 +2,15 @@ use std::time::{Duration, Instant};
 
 use nameokv_protocol::Frame;
 
-use super::{Args, bulk_array, not_integer, parse_i64, syntax_error};
+use super::{
+    Args, bulk_array, delete, not_integer, note_overwritten, parse_i64, syntax_error, type_before,
+};
 use crate::clock::{instant_from_unix, instant_to_unix_ms, unix_now};
 use crate::db::{Entry, Keys, Keyspace, Value};
+use crate::notify::{self, GENERIC};
 
 pub(super) fn del(s: &mut dyn Keys, a: &Args) -> Frame {
-    Frame::Integer(a[1..].iter().filter(|k| s.remove(k)).count() as i64)
+    Frame::Integer(a[1..].iter().filter(|k| delete(s, k)).count() as i64)
 }
 
 pub(super) fn exists(s: &mut dyn Keys, a: &Args) -> Frame {
@@ -52,10 +55,14 @@ pub(super) fn expire(s: &mut dyn Keys, a: &Args, unit_ms: i64, base_ms: i64) -> 
         return Frame::Integer(0);
     }
     if at_ms <= unix_now().as_millis() as i64 {
-        return Frame::Integer(s.remove(&a[1]) as i64);
+        return Frame::Integer(delete(s, &a[1]) as i64);
     }
     let at = instant_from_unix(Duration::from_millis(at_ms as u64));
-    Frame::Integer(s.set_expiry(&a[1], Some(at)) as i64)
+    let set = s.set_expiry(&a[1], Some(at));
+    if set {
+        notify::event(GENERIC, "expire", &a[1]);
+    }
+    Frame::Integer(set as i64)
 }
 
 /// The options of the `EXPIRE` family: when to set the new deadline. `XX`
@@ -134,6 +141,7 @@ pub(super) fn persist(s: &mut dyn Keys, a: &Args) -> Frame {
     let had_ttl = s.get(&a[1]).is_some_and(|e| e.expires_at().is_some());
     if had_ttl {
         s.set_expiry(&a[1], None);
+        notify::event(GENERIC, "persist", &a[1]);
     }
     Frame::Integer(had_ttl as i64)
 }
@@ -149,6 +157,19 @@ pub(super) fn expire_time(s: &mut dyn Keys, a: &Args, unit_ms: u64) -> Frame {
     }
 }
 
+/// Stores `entry` at `dst` for `RENAME` and `COPY`, which delete what is
+/// there first: the key is `new` even when it replaces one. Returns the
+/// types for [`note_overwritten`].
+fn put_over(s: &mut dyn Keys, dst: &[u8], entry: Entry) -> (Option<&'static str>, &'static str) {
+    let before = type_before(s, dst);
+    let now = entry.value.type_name();
+    s.set(dst.to_vec(), entry);
+    if before.is_some() {
+        notify::event(notify::NEW, "new", dst);
+    }
+    (before, now)
+}
+
 /// `RENAME src dst` / `RENAMENX src dst`. The value keeps its TTL.
 pub(super) fn rename(s: &mut dyn Keys, a: &Args, nx: bool) -> Frame {
     let (src, dst) = (&a[1], &a[2]);
@@ -162,7 +183,10 @@ pub(super) fn rename(s: &mut dyn Keys, a: &Args, nx: bool) -> Frame {
         return Frame::Integer(0);
     }
     let entry = s.take(src).expect("checked above");
-    s.set(dst.clone(), entry);
+    let (before, now) = put_over(s, dst, entry);
+    notify::event(GENERIC, "rename_from", src);
+    notify::event(GENERIC, "rename_to", dst);
+    note_overwritten(dst, before, now);
     if nx { Frame::Integer(1) } else { Frame::ok() }
 }
 
@@ -196,7 +220,9 @@ pub(super) fn copy(s: &mut dyn Keys, a: &Args) -> Frame {
     if !replace && s.contains(dst) {
         return Frame::Integer(0);
     }
-    s.set(dst.clone(), entry);
+    let (before, now) = put_over(s, dst, entry);
+    notify::event(GENERIC, "copy_to", dst);
+    note_overwritten(dst, before, now);
     Frame::Integer(1)
 }
 
@@ -216,11 +242,13 @@ pub(super) fn move_key(ks: &mut Keyspace, current: usize, a: &Args) -> Frame {
         return Frame::error("ERR source and destination objects are the same");
     }
     let key = &a[1];
-    if !ks.db(current).contains(key) || ks.db(target).contains(key) {
+    if !ks.db(current).contains(key) || notify::in_db(target, || ks.db(target).contains(key)) {
         return Frame::Integer(0);
     }
     let entry = ks.db(current).take(key).expect("checked above");
-    ks.db(target).set(key.clone(), entry);
+    notify::in_db(target, || ks.db(target).set(key.clone(), entry));
+    notify::event(GENERIC, "move_from", key);
+    notify::in_db(target, || notify::event(GENERIC, "move_to", key));
     Frame::Integer(1)
 }
 
@@ -395,17 +423,24 @@ pub(super) fn restore(s: &mut dyn Keys, a: &Args) -> Frame {
         (t, true) => Some(t),
         (t, false) => Some(now_ms.saturating_add(t)),
     };
-    s.remove(&a[1]);
+    let before = type_before(s, &a[1]);
+    let replaced = s.remove(&a[1]);
     if at_ms.is_some_and(|at| at <= now_ms) {
+        if replaced {
+            notify::event(GENERIC, "del", &a[1]);
+        }
         // Already expired: nothing to store (a replaced key is gone).
         return Frame::ok();
     }
     let expires = at_ms
         .map(|at| crate::clock::instant_from_unix(std::time::Duration::from_millis(at as u64)));
+    let now = value.type_name();
     let stamp = crate::evict::restored(idle, freq, crate::evict::now());
     s.set(
         a[1].clone(),
         Entry::with_expiry(value, expires).with_access(stamp),
     );
+    notify::event(GENERIC, "restore", &a[1]);
+    note_overwritten(&a[1], before, now);
     Frame::ok()
 }

@@ -438,6 +438,12 @@ pub fn set_flags(flags: u8) {
     ctx::FLAGS.with(|f| f.set(flags));
 }
 
+/// Sets [`COUNT_READS`] alone, for a command inside `EXEC` or a script.
+pub fn count_reads(on: bool) {
+    let rest = flags() & !COUNT_READS;
+    set_flags(rest | if on { COUNT_READS } else { 0 });
+}
+
 pub fn flags() -> u8 {
     ctx::FLAGS.with(|f| f.get())
 }

@@ -16,6 +16,7 @@ pub mod hll;
 pub mod key;
 pub mod limits;
 pub mod members;
+pub mod notify;
 pub mod persist;
 pub mod pubsub;
 pub mod rdb;
