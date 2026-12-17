@@ -30,6 +30,8 @@ after the file. Supported directives:
   unixsocket <path>        also listen on this unix socket (default none)
   unixsocketperm <octal>   permissions of the socket file, e.g. 770
                            (default 0: as the umask leaves them)
+  unixsocketgroup <group>  group (name or gid) of the socket file
+                           (default none: the server's own group)
   databases <n>            number of databases (default 16)
   connection-threads <n>   threads serving clients (default 0: one per CPU)
   dir <path>               directory for data files (default .)
@@ -184,14 +186,14 @@ async fn listen(bind: &str, port: u16) -> Result<Vec<(String, TcpListener)>, Str
 
 /// Listens on the unix socket.
 #[cfg(unix)]
-fn listen_unix(path: &Path, perm: u32) -> Result<Listener, String> {
-    nameokv_server::server::bind_unix(path, perm)
+fn listen_unix(path: &Path, perm: u32, group: Option<&str>) -> Result<Listener, String> {
+    nameokv_server::server::bind_unix(path, perm, group)
         .map(Listener::Unix)
         .map_err(|err| format!("could not listen on unix socket {}: {err}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn listen_unix(_: &Path, _: u32) -> Result<Listener, String> {
+fn listen_unix(_: &Path, _: u32, _: Option<&str>) -> Result<Listener, String> {
     Err("unixsocket is only supported on unix".into())
 }
 
@@ -309,7 +311,7 @@ async fn main() -> ExitCode {
     let mut shown: Vec<String> = tcp.iter().map(|(shown, _)| shown.clone()).collect();
     let mut listeners: Vec<Listener> = tcp.into_iter().map(|(_, l)| Listener::Tcp(l)).collect();
     if let Some(path) = &cfg.unixsocket {
-        match listen_unix(path, cfg.unixsocketperm) {
+        match listen_unix(path, cfg.unixsocketperm, cfg.unixsocketgroup.as_deref()) {
             Ok(l) => {
                 remove_at_exit(path);
                 shown.push(path.display().to_string());

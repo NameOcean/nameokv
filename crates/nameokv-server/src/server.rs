@@ -92,9 +92,14 @@ pub fn remove_exit_files() {
 
 /// Binds the unix socket at `path`: a stale socket file left by a server
 /// that is gone is removed first (one that still answers is not), and
-/// `perm` (0: leave them to the umask) sets the file's permissions.
+/// `perm` (0: leave them to the umask) sets the file's permissions and
+/// `group` (a group name, or a number) its group.
 #[cfg(unix)]
-pub fn bind_unix(path: &std::path::Path, perm: u32) -> io::Result<UnixListener> {
+pub fn bind_unix(
+    path: &std::path::Path,
+    perm: u32,
+    group: Option<&str>,
+) -> io::Result<UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
@@ -111,14 +116,60 @@ pub fn bind_unix(path: &std::path::Path, perm: u32) -> io::Result<UnixListener> 
         }
         std::fs::remove_file(path)?;
     }
+    // The group is looked up first, so a wrong name leaves no file behind.
+    let gid = group.map(group_id).transpose()?;
     let listener = UnixListener::bind(path)?;
-    if perm != 0 {
-        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm)) {
-            let _ = std::fs::remove_file(path);
-            return Err(err);
+    let owned = || -> io::Result<()> {
+        if perm != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm))?;
         }
+        if let Some(gid) = gid {
+            std::os::unix::fs::chown(path, None, Some(gid))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = owned() {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
     }
     Ok(listener)
+}
+
+/// The id of the group named `name`, or `name` itself when it is a number
+/// and no group has that name.
+#[cfg(unix)]
+pub fn group_id(name: &str) -> io::Result<u32> {
+    let not_found = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("unixsocketgroup: no group named '{name}'"),
+        )
+    };
+    let cname = std::ffi::CString::new(name).map_err(|_| not_found())?;
+    let mut buf = vec![0 as libc::c_char; 1024];
+    loop {
+        // SAFETY: `group` and `buf` outlive the call, `buf.len()` is its
+        // size, and `found` is only read after the call returns.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut group,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut found,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc == 0 && !found.is_null() {
+            return Ok(group.gr_gid);
+        }
+        return name.parse().map_err(|_| not_found());
+    }
 }
 
 /// The number of connection threads for the `connection-threads`

@@ -604,17 +604,49 @@ async fn unix_socket_next_to_tcp() {
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     assert!(path.exists());
 
-    let unix = bind_unix(&path, 0o770).unwrap();
+    let unix = bind_unix(&path, 0o770, None).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o770
     );
     // A socket that still answers is not taken over, nor a plain file.
-    assert!(bind_unix(&path, 0).is_err());
+    assert!(bind_unix(&path, 0, None).is_err());
     let plain = dir.join("plain");
     std::fs::write(&plain, "x").unwrap();
-    assert!(bind_unix(&plain, 0).is_err());
+    assert!(bind_unix(&plain, 0, None).is_err());
     assert!(plain.exists());
+
+    // unixsocketgroup: our own group, by number and by name; an unknown
+    // group stops the bind before a file is made.
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getegid has no preconditions; getgrgid's result is read
+        // right away, before another call could reuse it.
+        let gid = unsafe { libc::getegid() };
+        let name = unsafe {
+            let g = libc::getgrgid(gid);
+            assert!(!g.is_null());
+            std::ffi::CStr::from_ptr((*g).gr_name)
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        for group in [gid.to_string(), name] {
+            let p = dir.join("g.sock");
+            let l = bind_unix(&p, 0o660, Some(&group)).unwrap();
+            let meta = std::fs::metadata(&p).unwrap();
+            assert_eq!(
+                (meta.gid(), meta.permissions().mode() & 0o777),
+                (gid, 0o660)
+            );
+            drop(l);
+            std::fs::remove_file(&p).unwrap();
+        }
+        let p = dir.join("nogroup.sock");
+        let err = bind_unix(&p, 0, Some("no-such-group-nkv")).unwrap_err();
+        assert!(err.to_string().contains("no-such-group-nkv"), "{err}");
+        assert!(!p.exists());
+    }
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();

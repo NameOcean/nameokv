@@ -7,6 +7,13 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `unixsocketgroup` (Valkey 8.1): the socket file is given to this group,
+  by name or number, right after it's made, so a web server's group can
+  connect with `unixsocketperm 770`. It stopped startup before; a group
+  that doesn't exist still does.
+
 ## [0.1.2] - 2026-12-17
 
 ### Added

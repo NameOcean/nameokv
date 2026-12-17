@@ -640,6 +640,9 @@ impl Loader {
                 }
             }
             "unixsocket" => cfg.unixsocket = optional_path(one()?),
+            "unixsocketgroup" => {
+                cfg.unixsocketgroup = Some(one()?.to_string()).filter(|g| !g.is_empty())
+            }
             "unixsocketperm" => {
                 let v = one()?;
                 cfg.unixsocketperm = u32::from_str_radix(v, 8)
@@ -885,6 +888,13 @@ mod tests {
         .config;
         assert_eq!(c.unixsocket, Some(PathBuf::from("/run/valkey/valkey.sock")));
         assert_eq!(c.unixsocketperm, 0o770);
+        assert_eq!(c.unixsocketgroup, None);
+        let c = load_text("unixsocketgroup valkey\n", &[]).unwrap().config;
+        assert_eq!(c.unixsocketgroup.as_deref(), Some("valkey"));
+        let c = load_text("unixsocketgroup valkey\n", &["--unixsocketgroup", ""])
+            .unwrap()
+            .config;
+        assert_eq!(c.unixsocketgroup, None);
         let c = load_text("unixsocket /x.sock\n", &["--unixsocket", ""])
             .unwrap()
             .config;

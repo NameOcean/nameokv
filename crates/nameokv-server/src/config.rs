@@ -22,6 +22,8 @@ pub struct Config {
     pub unixsocket: Option<PathBuf>,
     /// Permissions of the socket file (`0o770`); 0 leaves them to the umask.
     pub unixsocketperm: u32,
+    /// Group (name or number) the socket file is given to after binding.
+    pub unixsocketgroup: Option<String>,
     /// Number of databases (`SELECT 0` to `SELECT databases-1`).
     pub databases: usize,
     /// Threads serving connections, each with its own single-threaded
@@ -136,6 +138,7 @@ impl Default for Config {
             port: 6379,
             unixsocket: None,
             unixsocketperm: 0,
+            unixsocketgroup: None,
             databases: crate::db::DEFAULT_DATABASES,
             connection_threads: 0,
             dir: PathBuf::from("."),

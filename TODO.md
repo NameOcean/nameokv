@@ -917,8 +917,8 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   `rdb` 4.5M, `aof` 0.24M. One-hour soak of the musl build: 95 RQ waves,
   956,351 RPC calls, RSS 209 -> 225 MB (up and down, no climb),
   `used_memory` +0.9%.
-- [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
-  bad directive). Small; slipped to 0.1.3.
+- [x] `unixsocketgroup` (Valkey; commented out in the stock file): slipped
+  to 0.1.3, done 2026-12-18.
 - [x] Speed against 0.1.1, on the laptop only (`redis-benchmark -P 16`,
   2026-12-17): strings and lists level, `SADD`/`HSET`/`ZADD` 1.8-2x,
   `used_memory` after the run -8%. Not done on hizir: RSS, and
@@ -945,9 +945,9 @@ what the last three servers of ours turn up, plus the small commands that
 need no new data structure. No format changes, so it can follow 0.1.2
 within days.
 
-1. [ ] `unixsocketgroup` (Valkey 8.1+): chown the socket file to a group
-   after binding, before `unixsocketperm`. Carried over from 0.1.2; today
-   the directive stops startup.
+1. [x] `unixsocketgroup` (Valkey 8.1+), 2026-12-18: the socket file goes
+   to the group (name, or a number) right after binding; an unknown group
+   stops startup before the file is made. `CONFIG GET`/`REWRITE` know it.
 2. [ ] The last third-party servers onto NameoKV, each a separate move
    with a way back: hizir's `owncloud_redis` (redis:6, unix socket) and
    its own redis-server, then glitchtip and immich (`valkey/valkey:9`,

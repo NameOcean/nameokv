@@ -2601,6 +2601,7 @@ fn config_unixsocket_get_and_rewrite() {
         port: 0,
         unixsocket: Some("/run/k/k.sock".into()),
         unixsocketperm: 0o770,
+        unixsocketgroup: Some("valkey".into()),
         config_file: Some(conf.clone()),
         ..crate::config::Config::in_memory()
     });
@@ -2609,6 +2610,8 @@ fn config_unixsocket_get_and_rewrite() {
         Frame::Array(vec![
             bulk("unixsocket"),
             bulk("/run/k/k.sock"),
+            bulk("unixsocketgroup"),
+            bulk("valkey"),
             bulk("unixsocketperm"),
             bulk("770"),
         ])
@@ -2621,13 +2624,18 @@ fn config_unixsocket_get_and_rewrite() {
     let text = std::fs::read_to_string(&conf).unwrap();
     assert!(
         text.starts_with("port 0\nunixsocket /run/k/k.sock\n")
-            && text.contains("\nunixsocketperm 770\n"),
+            && text.contains("\nunixsocketperm 770\n")
+            && text.contains("\nunixsocketgroup valkey\n"),
         "{text}"
     );
     let reread = crate::conffile::load(Some(&conf), &[]).unwrap().config;
     assert_eq!(
-        (reread.unixsocket, reread.unixsocketperm),
-        (Some("/run/k/k.sock".into()), 0o770)
+        (
+            reread.unixsocket,
+            reread.unixsocketperm,
+            reread.unixsocketgroup
+        ),
+        (Some("/run/k/k.sock".into()), 0o770, Some("valkey".into()))
     );
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -2636,6 +2644,8 @@ fn config_unixsocket_get_and_rewrite() {
         run(&Db::new(), &["CONFIG", "GET", "unixsocket*"]),
         Frame::Array(vec![
             bulk("unixsocket"),
+            bulk(""),
+            bulk("unixsocketgroup"),
             bulk(""),
             bulk("unixsocketperm"),
             bulk("0"),
