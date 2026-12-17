@@ -935,10 +935,8 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   of a soak were only covered by the one-hour run.
 - [x] Every project of ours and neo2's rspamd on 0.1.2, 2026-12-17
   (`db66d79`, release run 50054683641; checked on the running processes).
-- [ ] Release page, `v0.1.2` tagged 2026-12-17: Linux, systemd and image
-  jobs passed; GitHub had no macOS runner at first and the job was
-  restarted. The page, the container image and then `fab homebrew` wait
-  for it.
+- [x] `v0.1.2` released 2026-12-17 13:18 UTC (third attempt: GitHub had no
+  macOS runner for the first two), image on ghcr.io, Homebrew tap updated.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
   immich off Valkey 9 (RDB 80).
 
