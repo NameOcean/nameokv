@@ -919,16 +919,20 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   `used_memory` +0.9%.
 - [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
   bad directive). Small; can slip.
-- [ ] Benchmark on hizir against 0.1.1: GET/SET, memory (RSS), and with
-  `notify-keyspace-events KEA` and a subscriber.
-- [ ] 24-hour soak on hizir: nothing in `[Unreleased]` has had one.
-  Since 2026-12-16 the soak also runs RQ (`scripts/soak_rq.py`: 20,000
-  jobs pile up and are drained, every job exactly once) and has
-  keyspace notifications on (`KEA`, a client on the expired events).
-  RPC over lists (pyredisrpc, `scripts/soak_rpc.py`) runs next to it.
-  Running since 2026-12-16 19:57 UTC on `ee29251` (release run
-  49889846315), hizir `/opt/kvbench/logs/soak-2026-12-16-195737.log`; the
-  one of `1dac540` was stopped after 2.9 clean hours for it.
+- [x] Speed against 0.1.1, on the laptop only (`redis-benchmark -P 16`,
+  2026-12-17): strings and lists level, `SADD`/`HSET`/`ZADD` 1.8-2x,
+  `used_memory` after the run -8%. Not done on hizir: RSS, and
+  `notify-keyspace-events KEA` with a subscriber.
+- [x] 24-hour soak on hizir, with RQ (`scripts/soak_rq.py`), RPC over
+  lists (`scripts/soak_rpc.py`) and notifications on: `ee29251` (release
+  run 49889846315, `/opt/kvbench/logs/soak-2026-12-16-195737.log`) ran
+  **11.3 hours**: 295M operations, 74 RQ waves (1.6M jobs), 11.1M RPC
+  calls, RSS flat at 330-370 MB. It ended early on a bug of RQ 2.1.0, not
+  ours: a finished job stays among the started ones when a dependent is
+  added between the worker's `WATCH` and `EXEC` (the same on Redis 8.6.2;
+  the job itself ran once). `soak_rq.py` knows it now. Released on the
+  user's word without a full 24 hours; the AOF and RDB restarts at the end
+  of a soak were only covered by the one-hour run.
 - [ ] Release: version, changelog section, tag (on the user's word), then
   our projects through `fab dist`.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and

@@ -7,6 +7,8 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-17
+
 ### Added
 
 - **Keyspace notifications** (`notify-keyspace-events`, in the config file
@@ -233,5 +235,7 @@ The first release. Everything below is new.
   slowest request can take a few milliseconds longer than on Redis (p99
   is the same). See docs/benchmarks.md.
 
-[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/NameOcean/nameokv/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/NameOcean/nameokv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/NameOcean/nameokv/releases/tag/v0.1.0

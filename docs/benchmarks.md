@@ -46,7 +46,7 @@ level or ahead of the multi-threaded servers on the set unpipelined (see
 Lua, AOF writes) NameoKV was the fastest of the four: up to 22% ahead of
 the next one unpipelined (level on AOF writes), 1.2-2x pipelined, and 2-8x
 single-threaded Redis. Pipelined `MULTI`/`EXEC`, behind in that run, leads
-since 2026-12-12 (`f581380`, not released yet: 5.8M ops/s against 3.6M for
+since 2026-12-12 (`f581380`, in 0.1.1: 5.8M ops/s against 3.6M for
 Dragonfly; see "Transactions in parallel" below). Loading a large RDB,
 also behind then, takes a sixth of the time since `0c900f4` (1.45 s
 against 6.6-9.1 s; "Loading an RDB in parallel"). One hot key pipelined,

@@ -30,10 +30,10 @@ Below peak load every server answers in 0.2-0.3 ms (p99), so a lightly
 loaded cache won't feel faster; one NameoKV server carries more (1.2M
 requests/s unpipelined, 7.6M pipelined) and keeps its tail latency lower
 with many connections. It is behind in memory per string key (~20% more
-than Redis in 0.1.0, ~10% since short keys and values are stored inline;
-not released yet). One hot key with pipelining, behind in 0.1.0, is level with
+than Redis in 0.1.0, ~10% since short keys and values are stored inline,
+in 0.1.2). One hot key with pipelining, behind in 0.1.0, is level with
 or ahead of Redis with I/O threads since commands queue for whoever holds
-the key (not released yet; see docs/benchmarks.md).
+the key (0.1.2; see docs/benchmarks.md).
 
 ## Documentation
 
@@ -50,9 +50,9 @@ musl and mimalloc, no dependencies) and macOS binaries (Apple Silicon and
 Intel), with `SHA256SUMS`:
 
 ```bash
-curl -LO https://github.com/nameocean/nameokv/releases/download/v0.1.1/nameokv-0.1.1-x86_64-unknown-linux-musl.tar.gz
-tar xzf nameokv-0.1.1-x86_64-unknown-linux-musl.tar.gz
-./nameokv-0.1.1-x86_64-unknown-linux-musl/nameokv-server --version
+curl -LO https://github.com/nameocean/nameokv/releases/download/v0.1.2/nameokv-0.1.2-x86_64-unknown-linux-musl.tar.gz
+tar xzf nameokv-0.1.2-x86_64-unknown-linux-musl.tar.gz
+./nameokv-0.1.2-x86_64-unknown-linux-musl/nameokv-server --version
 ```
 
 **Homebrew** (macOS and Linux; Homebrew 7 asks you to trust a tap's formula
@@ -249,7 +249,7 @@ Channel and pattern subscriptions work as clients expect: confirmations per chan
 
 Each message is encoded once and shared by all its subscribers. A subscriber that stops reading is disconnected once more than **32 MB** of messages are waiting for it, the same as the reference server's default pub/sub output limit, so one slow consumer can't exhaust the server's memory.
 
-Keyspace notifications (not released yet) publish what happens to keys: `notify-keyspace-events Ex` sends the name of every expired key to `__keyevent@<db>__:expired`, `KEA` sends every change. Flags, events and their order are those of Redis 8.6; they are off by default. Expired keys are announced when they are removed: on the next access, or by the background sweep that runs every 100 ms.
+Keyspace notifications (since 0.1.2) publish what happens to keys: `notify-keyspace-events Ex` sends the name of every expired key to `__keyevent@<db>__:expired`, `KEA` sends every change. Flags, events and their order are those of Redis 8.6; they are off by default. Expired keys are announced when they are removed: on the next access, or by the background sweep that runs every 100 ms.
 
 Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`).
 
@@ -308,7 +308,7 @@ Every push runs real client libraries against a release build, through their own
 - [x] Streams: `XADD`, `XRANGE`, `XREAD` (with `BLOCK`), `XTRIM`, ... (BullMQ and RQ run)
 - [x] Stream consumer groups (`XGROUP`, `XREADGROUP`, `XACK`, `XCLAIM`, ...) and `XINFO`
 - [x] Multi-core: thread-per-core connections, striped keyspace
-- [x] Unix socket, newer RDB files (Redis 7.4-8.12, Valkey 9), keyspace notifications (0.1.2, not released yet)
+- [x] Unix socket, newer RDB files (Redis 7.4-8.12, Valkey 9), keyspace notifications (0.1.2)
 
 Next, in this order ([details](TODO.md#next-releases-decided-2026-12-15)):
 

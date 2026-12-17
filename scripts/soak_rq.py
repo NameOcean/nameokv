@@ -226,6 +226,20 @@ class Driver:
                                  f"{job.started_at} - {job.ended_at}: {result.exc_string}")
         return found
 
+    def forget_leaked(self):
+        """RQ 2.1.0 can leave a finished job in the registry of started jobs,
+        on any server: when a dependent is added between its WATCH and EXEC,
+        `handle_job_success` tries again, having forgotten the execution it
+        was to remove. Drops such entries; returns how many."""
+        n = 0
+        for q in self.queues:
+            key = StartedJobRegistry(queue=q).key
+            for entry in self.r.zrange(key, 0, -1):
+                status = self.r.hget(b"rq:job:" + entry.split(b":")[0], "status")
+                if status in (b"finished", None):
+                    n += self.r.zrem(key, entry)
+        return n
+
     def wait_drained(self, wave, want):
         last, since = None, time.time()
         while True:
@@ -236,6 +250,12 @@ class Driver:
                 return
             if state[2]:
                 raise Failed(f"wave {wave}: {state[2]} jobs ran twice")
+            if (state, left) == last and time.time() - since > 20:
+                n = self.forget_leaked()
+                if n:
+                    print(f"rq: wave {wave}: {n} finished jobs RQ left among the started ones",
+                          flush=True)
+                    continue
             if (state, left) != last:
                 last, since = (state, left), time.time()
             elif time.time() - since > (STALL if any(map(any, left.values())) else 5):
