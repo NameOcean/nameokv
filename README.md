@@ -312,6 +312,7 @@ Every push runs real client libraries against a release build, through their own
 
 Next, in this order ([details](TODO.md#next-releases-decided-2026-12-15)):
 
+- [ ] 0.1.3: `unixsocketgroup`, `LCS`, `DELEX`, `DIGEST`, `MSETEX`, a full 24-hour soak
 - [ ] 0.2: hash field TTLs (`HEXPIRE`, ...), less memory per key, `SORT` and `GEO*`
 - [ ] 0.3: TLS, ACL users
 - [ ] 0.4: replication, starting as a replica of Redis or Valkey

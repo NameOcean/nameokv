@@ -918,7 +918,7 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   956,351 RPC calls, RSS 209 -> 225 MB (up and down, no climb),
   `used_memory` +0.9%.
 - [ ] `unixsocketgroup` (Valkey; commented out in the stock file, today a
-  bad directive). Small; can slip.
+  bad directive). Small; slipped to 0.1.3.
 - [x] Speed against 0.1.1, on the laptop only (`redis-benchmark -P 16`,
   2026-12-17): strings and lists level, `SADD`/`HSET`/`ZADD` 1.8-2x,
   `used_memory` after the run -8%. Not done on hizir: RSS, and
@@ -940,14 +940,37 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
   immich off Valkey 9 (RDB 80).
 
+**v0.1.3** (scope set 2026-12-18; from `main`): what 0.1.2 left open and
+what the last three servers of ours turn up, plus the small commands that
+need no new data structure. No format changes, so it can follow 0.1.2
+within days.
+
+1. [ ] `unixsocketgroup` (Valkey 8.1+): chown the socket file to a group
+   after binding, before `unixsocketperm`. Carried over from 0.1.2; today
+   the directive stops startup.
+2. [ ] The last third-party servers onto NameoKV, each a separate move
+   with a way back: hizir's `owncloud_redis` (redis:6, unix socket) and
+   its own redis-server, then glitchtip and immich (`valkey/valkey:9`,
+   RDB 80). Whatever they need that we lack is fixed in this release.
+3. [ ] Small missing string and key commands, each compared reply by reply
+   with Redis 8.6 and with events for keyspace notifications:
+   `LCS` (`LEN`, `IDX`, `MINMATCHLEN`, `WITHMATCHLEN`), `DELEX`
+   (`IFEQ`/`IFNE`/`IFDEQ`/`IFDNE`), `DIGEST`, `MSETEX`.
+4. [ ] What 0.1.2 didn't measure on hizir: RSS against 0.1.1, and
+   `notify-keyspace-events KEA` with a subscriber attached.
+5. [ ] A full 24-hour soak (RQ, RPC, notifications) with the AOF and RDB
+   restarts at its end; 0.1.2 was released after 11.3 hours.
+6. [ ] A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
+   application errors), RELEASE_TODO.md item 4; findings fixed here.
+
 **v0.2.0: hash field TTLs.**
 1. `HEXPIRE` family, `HSETEX`/`HGETEX` with expiry, RDB types 22-25 with
    live TTLs (loading refuses those today), the `hexpire`, `hexpired` and
    `hpersist` events. Redis 7.4+ clients use them. Medium to large; needs a
    decision on writing RDB 12 when field TTLs exist.
 2. Memory per string key, the rest (Task C item 7).
-3. Small missing commands, as time allows: `SORT`/`SORT_RO`, `GEO*`,
-   `LCS`, `MSETEX`, `DELEX`, `DIGEST`.
+3. Small missing commands, as time allows: `SORT`/`SORT_RO`, `GEO*`
+   (`LCS`, `MSETEX`, `DELEX`, `DIGEST` moved to 0.1.3).
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
