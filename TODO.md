@@ -933,8 +933,12 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   the job itself ran once). `soak_rq.py` knows it now. Released on the
   user's word without a full 24 hours; the AOF and RDB restarts at the end
   of a soak were only covered by the one-hour run.
-- [ ] Release: version, changelog section, tag (on the user's word), then
-  our projects through `fab dist`.
+- [x] Every project of ours and neo2's rspamd on 0.1.2, 2026-12-17
+  (`db66d79`, release run 50054683641; checked on the running processes).
+- [ ] Release page, `v0.1.2` tagged 2026-12-17: Linux, systemd and image
+  jobs passed; GitHub had no macOS runner at first and the job was
+  restarted. The page, the container image and then `fab homebrew` wait
+  for it.
 - [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
   immich off Valkey 9 (RDB 80).
 
