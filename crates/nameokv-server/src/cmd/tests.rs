@@ -3652,3 +3652,98 @@ fn moving_an_element_onto_its_own_key_keeps_the_ttl() {
     assert_eq!(run(&db, &["SMOVE", "s", "s", "b"]), Frame::Integer(0));
     assert_eq!(run(&db, &["TTL", "s"]), Frame::Integer(100));
 }
+
+#[test]
+fn redis_84_string_commands() {
+    let db = Db::new();
+    let int = Frame::Integer;
+    run(&db, &["SET", "a", "hello"]);
+    assert_eq!(run(&db, &["DIGEST", "a"]), bulk("9555e8555c62dcfd"));
+    assert_eq!(run(&db, &["DIGEST", "nokey"]), Frame::Null);
+    run(&db, &["RPUSH", "l", "x"]);
+    assert!(err_text(run(&db, &["DIGEST", "l"])).starts_with("WRONGTYPE"));
+
+    // DELEX: any type without a condition, strings with one.
+    assert_eq!(
+        run(&db, &["DELEX", "a", "IFDEQ", "9555E8555C62DCFD"]),
+        int(1)
+    );
+    assert_eq!(
+        err_text(run(&db, &["DELEX", "l", "IFEQ", "x"])),
+        "ERR Key should be of string type if conditions are specified"
+    );
+    assert_eq!(run(&db, &["DELEX", "l"]), int(1));
+    assert_eq!(run(&db, &["DELEX", "l"]), int(0));
+    run(&db, &["SET", "a", "v"]);
+    assert_eq!(
+        err_text(run(&db, &["DELEX", "a", "IFDNE", "123"])),
+        "ERR must be exactly 16 hexadecimal characters"
+    );
+    assert_eq!(run(&db, &["DELEX", "nokey", "IFDNE", "123"]), int(0));
+
+    // SET's conditions combine with NX/XX; IFNE sets a missing key.
+    assert_eq!(run(&db, &["SET", "a", "w", "IFEQ", "x"]), Frame::Null);
+    assert_eq!(run(&db, &["SET", "a", "w", "IFEQ", "v", "GET"]), bulk("v"));
+    assert_eq!(run(&db, &["SET", "m", "1", "IFNE", "x"]), Frame::ok());
+    assert_eq!(run(&db, &["SET", "m2", "1", "IFEQ", "x"]), Frame::Null);
+    assert_eq!(
+        err_text(run(&db, &["SET", "a", "v", "IFEQ", "w", "IFNE", "x"])),
+        "ERR syntax error"
+    );
+
+    // MSETEX: all or nothing, one expiry for every key.
+    assert_eq!(
+        run(&db, &["MSETEX", "2", "p", "1", "q", "2", "PX", "50000"]),
+        int(1)
+    );
+    assert!(matches!(run(&db, &["PTTL", "q"]), Frame::Integer(n) if n > 49000));
+    assert_eq!(run(&db, &["MSETEX", "2", "p", "1", "r", "2", "NX"]), int(0));
+    assert_eq!(run(&db, &["EXISTS", "r"]), int(0));
+    assert_eq!(run(&db, &["MSETEX", "1", "p", "9", "KEEPTTL"]), int(1));
+    assert!(matches!(run(&db, &["PTTL", "p"]), Frame::Integer(n) if n > 49000));
+    assert_eq!(
+        err_text(run(&db, &["MSETEX", "2", "p", "1"])),
+        "ERR wrong number of key-value pairs"
+    );
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "COMMAND", "GETKEYS", "MSETEX", "2", "p", "1", "q", "2", "EX", "5"
+            ]
+        ),
+        bulks(&["p", "q"])
+    );
+
+    // LCS, the example of the reference documentation.
+    run(&db, &["SADD", "q2", "x"]);
+    run(&db, &["MSET", "key1", "ohmytext", "key2", "mynewtext"]);
+    assert_eq!(run(&db, &["LCS", "key1", "key2"]), bulk("mytext"));
+    assert_eq!(run(&db, &["LCS", "key1", "key2", "LEN"]), int(6));
+    let range = |a: i64, b: i64| Frame::Array(vec![int(a), int(b)]);
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "LCS",
+                "key1",
+                "key2",
+                "IDX",
+                "MINMATCHLEN",
+                "4",
+                "WITHMATCHLEN"
+            ]
+        ),
+        Frame::Array(vec![
+            bulk("matches"),
+            Frame::Array(vec![Frame::Array(vec![range(4, 7), range(5, 8), int(4)])]),
+            bulk("len"),
+            int(6),
+        ])
+    );
+    assert_eq!(
+        err_text(run(&db, &["LCS", "key1", "q2"])),
+        "ERR The specified keys must contain string values"
+    );
+    assert_eq!(run(&db, &["LCS", "nokey", "nokey2"]), bulk(""));
+}

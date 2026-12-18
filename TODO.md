@@ -952,10 +952,15 @@ within days.
    with a way back: hizir's `owncloud_redis` (redis:6, unix socket) and
    its own redis-server, then glitchtip and immich (`valkey/valkey:9`,
    RDB 80). Whatever they need that we lack is fixed in this release.
-3. [ ] Small missing string and key commands, each compared reply by reply
-   with Redis 8.6 and with events for keyspace notifications:
-   `LCS` (`LEN`, `IDX`, `MINMATCHLEN`, `WITHMATCHLEN`), `DELEX`
-   (`IFEQ`/`IFNE`/`IFDEQ`/`IFDNE`), `DIGEST`, `MSETEX`.
+3. [x] Small missing string commands, 2026-12-18: `LCS`, `DIGEST` (XXH3,
+   the `xxhash-rust` crate), `DELEX`, `MSETEX`, and `SET`'s `IFEQ`/
+   `IFNE`/`IFDEQ`/`IFDNE`, which 8.4 added too. `compat/diff/strings.txt`
+   (0 differences with Redis 8.6.2, RESP2 and RESP3) and new cases in
+   `events.txt` (0). Found on the way and fixed: `SET` refused a repeated
+   expiry option and checked its number before the other options; the
+   AOF form (`EX`/`PX` made `PXAT` before running) had hidden that a
+   mix of `PX` and `EX` is a syntax error. Not done: deadlines past
+   about the year 2600 are capped (`PXAT 99999999999999`), as before.
 4. [ ] What 0.1.2 didn't measure on hizir: RSS against 0.1.1, and
    `notify-keyspace-events KEA` with a subscriber attached.
 5. [ ] A full 24-hour soak (RQ, RPC, notifications) with the AOF and RDB

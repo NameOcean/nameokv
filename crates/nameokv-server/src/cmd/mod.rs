@@ -624,6 +624,12 @@ fn command_flags(index: usize) -> u8 {
 fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
     match name {
         b"MSET" | b"MSETNX" => a[1..].iter().step_by(2).for_each(|k| f(k)),
+        b"MSETEX" => {
+            if let Some(n) = string::msetex_numkeys(a) {
+                let end = n.saturating_mul(2).saturating_add(2).min(a.len());
+                a[2..end].iter().step_by(2).for_each(|k| f(k));
+            }
+        }
         b"DEL" | b"UNLINK" => a[1..].iter().for_each(|k| f(k)),
         b"RENAME" | b"RENAMENX" | b"SMOVE" | b"LMOVE" | b"RPOPLPUSH" => {
             f(&a[1]);
@@ -672,6 +678,8 @@ fn wrote(name: &[u8], a: &Args, reply: &Frame) -> bool {
     match (name, reply) {
         (_, Frame::Error(_)) => false,
         (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", Frame::Integer(0)) => false,
+        // Nothing set or deleted.
+        (b"MSETEX" | b"DELEX", Frame::Integer(0)) => false,
         _ => !is_plain_read(name, a),
     }
 }
@@ -754,6 +762,10 @@ fn dispatch(
         b"SETEX" => arity(a, 4, 4, |a| string::setex(s, a, 1000)),
         b"PSETEX" => arity(a, 4, 4, |a| string::setex(s, a, 1)),
         b"MSETNX" => arity(a, 3, ANY, |a| string::msetnx(s, a)),
+        b"MSETEX" => arity(a, 4, ANY, |a| string::msetex(s, a)),
+        b"DELEX" => arity(a, 2, ANY, |a| string::delex(s, a)),
+        b"DIGEST" => arity(a, 2, 2, |a| string::digest(s, a)),
+        b"LCS" => arity(a, 3, ANY, |a| string::lcs(s, a)),
         b"SETRANGE" => arity(a, 4, 4, |a| string::setrange(s, a)),
         b"GETRANGE" | b"SUBSTR" => arity(a, 4, 4, |a| string::getrange(s, a)),
 
@@ -1032,25 +1044,49 @@ fn normalize_relative_expiry(args: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<&'s
                 }
             }
         }
-        b"SET" => {
-            let mut i = 3;
-            while i + 1 < args.len() {
-                let unit = if args[i].eq_ignore_ascii_case(b"EX") {
-                    1000
-                } else if args[i].eq_ignore_ascii_case(b"PX") {
-                    1
-                } else {
-                    i += 1;
-                    continue;
-                };
-                // Non-positive values are an error for SET; keep them so.
-                if parse_i64(&args[i + 1]).is_some_and(|n| n > 0) {
-                    if let Some(at) = absolute(&args[i + 1], unit) {
-                        args[i] = b"PXAT".to_vec();
-                        args[i + 1] = at;
-                    }
+        b"SET" | b"MSETEX" => {
+            let from = if name == b"SET" {
+                3
+            } else {
+                string::msetex_numkeys(args)?
+                    .saturating_mul(2)
+                    .saturating_add(2)
+            };
+            // The expiry options, walked as the command reads them (a
+            // condition's value, as in SET k v IFEQ EX, is no option).
+            let mut expiries = Vec::new();
+            let mut i = from;
+            while i < args.len() {
+                let word = args[i].to_ascii_uppercase();
+                let takes_value = matches!(
+                    word.as_slice(),
+                    b"EX" | b"PX" | b"EXAT" | b"PXAT" | b"IFEQ" | b"IFNE" | b"IFDEQ" | b"IFDNE"
+                ) && i + 1 < args.len();
+                if takes_value && matches!(word.as_slice(), b"EX" | b"PX" | b"EXAT" | b"PXAT") {
+                    expiries.push((i, word));
                 }
-                i += 2;
+                i += if takes_value { 2 } else { 1 };
+            }
+            // Only one kind may appear, and the last value counts: two
+            // kinds stay as they are, to fail as they would have.
+            let (last, word) = expiries.last().cloned()?;
+            if expiries.iter().any(|(_, w)| *w != word) {
+                return None;
+            }
+            let unit = match word.as_slice() {
+                b"EX" => 1000,
+                b"PX" => 1,
+                _ => return None,
+            };
+            // Non-positive values are an error for SET; keep them so.
+            if !parse_i64(&args[last + 1]).is_some_and(|n| n > 0) {
+                return None;
+            }
+            let at = absolute(&args[last + 1], unit)?;
+            args[last] = b"PXAT".to_vec();
+            args[last + 1] = at;
+            for &(i, _) in expiries.iter().rev().skip(1) {
+                args.drain(i..i + 2);
             }
         }
         _ => {}
@@ -1069,6 +1105,7 @@ fn unix_ms() -> i64 {
 const WRITE_COMMANDS: &[&[u8]] = &[
     b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY", b"INCRBYFLOAT",
     b"GETSET", b"GETDEL", b"GETEX", b"SETNX", b"SETEX", b"PSETEX", b"MSETNX", b"SETRANGE",
+    b"MSETEX", b"DELEX",
     b"SETBIT", b"BITOP", b"BITFIELD", b"PFADD", b"PFMERGE",
     b"DEL", b"UNLINK", b"MOVE", b"SWAPDB", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
     b"RENAME", b"RENAMENX", b"COPY", b"RESTORE",

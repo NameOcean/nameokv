@@ -13,6 +13,21 @@ All notable changes to NameoKV. The format follows
   by name or number, right after it's made, so a web server's group can
   connect with `unixsocketperm 770`. It stopped startup before; a group
   that doesn't exist still does.
+- **`LCS`** (`LEN`, `IDX`, `MINMATCHLEN`, `WITHMATCHLEN`), with the same
+  matches and ranges as the reference server.
+- **Redis 8.4's string commands**: `DIGEST` (the XXH3 hash of a value),
+  `DELEX` (delete only if the value or its digest matches, or doesn't),
+  `MSETEX` (set several keys with one expiry, all or none with `NX`/`XX`),
+  and `SET`'s `IFEQ`, `IFNE`, `IFDEQ` and `IFDNE` conditions. Replies and
+  keyspace events were compared with Redis 8.6
+  (`compat/diff/strings.txt`, `compat/diff/events.txt`).
+
+### Fixed
+
+- `SET` reads its options as the reference server does: an option given
+  twice counts once with its last value (`EX 10 EX 20` was a syntax
+  error), and an expiry's number is checked after the other options, so
+  `SET k v EX abc FOO` is a syntax error as there.
 
 ## [0.1.2] - 2026-12-17
 

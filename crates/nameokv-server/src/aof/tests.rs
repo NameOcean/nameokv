@@ -665,3 +665,66 @@ fn upgrades_a_single_file_aof() {
     assert_eq!(get(&mut ks, "k").as_deref(), Some("v"));
     assert_eq!(get(&mut ks, "m").as_deref(), Some("n"));
 }
+
+#[test]
+fn logs_conditional_string_writes() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::Db;
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("strings84");
+    let config = Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    };
+    let db = Db::with_config(config);
+    crate::persist::load_on_startup(&db).unwrap();
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut run = |parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+        match cmd::execute(frame, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    let one = Frame::Integer(1);
+    let zero = Frame::Integer(0);
+    assert_eq!(run(&["MSETEX", "2", "a", "1", "b", "2", "EX", "100"]), one);
+    assert_eq!(run(&["MSETEX", "2", "a", "x", "new", "y", "NX"]), zero);
+    assert_eq!(run(&["SET", "a", "2", "IFEQ", "1", "KEEPTTL"]), Frame::ok());
+    assert_eq!(run(&["SET", "a", "3", "IFEQ", "1"]), Frame::Null);
+    assert_eq!(run(&["DELEX", "b", "IFEQ", "nope"]), zero);
+    assert_eq!(run(&["DELEX", "b", "IFNE", "nope"]), one);
+    // A repeated expiry counts once, with its last value.
+    assert_eq!(
+        run(&["SET", "c", "v", "EX", "abc", "EX", "200"]),
+        Frame::ok()
+    );
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    assert!(
+        !text.contains("\r\nnew\r\n") && !text.contains("nope\r\n$"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("\r\nEX\r\n") && !text.contains("abc"),
+        "{text}"
+    );
+    assert_eq!(text.matches("PXAT").count(), 2, "{text}");
+    drop(db);
+    let (mut ks, _) = load(&tmp.0.join("appendonlydir"), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(get(&mut ks, "a").as_deref(), Some("2"));
+    assert!(
+        ks.db(0).get(b"a").unwrap().expires_at().is_some(),
+        "KEEPTTL"
+    );
+    assert!(ks.db(0).get(b"b").is_none());
+    assert!(ks.db(0).get(b"c").unwrap().expires_at().is_some());
+}

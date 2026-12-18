@@ -236,6 +236,17 @@ fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
         "zunionstore" | "zinterstore" | "zdiffstore" => Some(2),
         _ => None,
     };
+    // MSETEX numkeys key value [key value ...]: every other argument.
+    if m.name == "msetex" {
+        let count = a
+            .get(1)
+            .and_then(|c| std::str::from_utf8(c).ok()?.parse::<usize>().ok())
+            .unwrap_or(0);
+        (2..a.len().min(count.saturating_mul(2).saturating_add(2)))
+            .step_by(2)
+            .for_each(f);
+        return;
+    }
     // XREAD: the keys are the first half of what follows STREAMS.
     if m.name == "xread" || m.name == "xreadgroup" {
         if let Some(at) = a.iter().position(|w| w.eq_ignore_ascii_case(b"STREAMS")) {
