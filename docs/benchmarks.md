@@ -260,6 +260,62 @@ shows. The laptop's RSS isn't comparable (NameoKV uses the macOS malloc
 there, mimalloc on Linux); the RSS numbers on hizir come with the next
 run. Server CPU for the same GET/SET work was unchanged (6 runs each).
 
+### 0.1.2 on hizir: memory and keyspace notifications (2026-12-18)
+
+The two measurements 0.1.2 was released without. `main` at `ac8184f`
+(0.1.2 plus `unixsocketgroup` and the Redis 8.4 string commands, nothing
+that touches memory or notifications) against the 0.1.1 release, one run
+each; raw CSV in `bench/compare/results/2026-12-18-013/` and
+`2026-12-18-013-rate/`.
+
+`--workload memory`, bytes per key (10M string keys; 1M of the others):
+
+| | 0.1.1 RSS | 0.1.2 RSS | Redis 8.12 RSS | Valkey 9.2 RSS | 0.1.1 `used_memory` | 0.1.2 `used_memory` |
+|---|---:|---:|---:|---:|---:|---:|
+| strings, 32 B | 126 | **106** | 107 | 81 | 118 | 101 |
+| hashes of 10 x 32 B | 499 | **477** | 510 | 515 | 453 | 437 |
+| sets of 10 | 499 | **476** | 448 | 454 | 424 | 408 |
+| sets of 10 integers | 154 | **135** | 108 | 111 | 134 | 118 |
+| sorted sets of 10 | 501 | **476** | 449 | 454 | 438 | 422 |
+
+Strings are 16% smaller than in 0.1.1 and level with Redis by RSS (the
+laptop's 103 against 94 compared `used_memory`, where Redis counts
+jemalloc's size classes); Valkey's 81 is still ahead. Every other type
+saved 16-25 bytes per key from the slot arrays growing by half.
+
+`--workload notify` (new): GET:SET 10:1, 32 B, 1M keys, 200 connections;
+`notify-keyspace-events` off, then `KEA` with one subscriber (`redis-cli
+psubscribe`) to expiry events only, which receives nothing here, and to
+every event, two per SET. ops/s:
+
+| | P | off | KEA, expired only | KEA, every event (msgs/s received) |
+|---|---:|---:|---:|---:|
+| NameoKV 0.1.2 | 1 | 1.10M | 1.10M (-0%) | 1.06M (-4%; 190k) |
+| Redis 8.12 io8 | 1 | 0.97M | 0.96M (-1%) | 0.93M (-3%; 162k) |
+| Valkey 9.2 io8 | 1 | 1.00M | 1.02M (+2%) | 0.99M (-2%; 169k) |
+| NameoKV 0.1.2 | 16 | 6.90M | 6.78M (**-2%**) | 5.52M (-20%; 962k) |
+| Redis 8.12 io8 | 16 | 3.39M | 3.08M (-9%) | 2.85M (-16%; 493k) |
+| Valkey 9.2 io8 | 16 | 3.63M | 3.23M (-11%) | 2.68M (-26%; 465k) |
+
+Turned on with nobody listening for most events, notifications cost
+NameoKV 2% pipelined, a quarter of what they cost the others. With a
+subscriber to everything, NameoKV still does 1.6x Redis's speed with
+notifications off, and delivers twice the messages. The same case at a
+fixed 2.5M ops/s (P=16), so every server sends the same stream:
+
+| | p50 ms | p99 ms | server CPU | msgs/s received |
+|---|---:|---:|---:|---:|
+| NameoKV 0.1.2 | 0.215 | **0.447** | 358% | 423k |
+| Redis 8.12 io8 | 0.319 | 0.679 | 266% | 422k |
+| Valkey 9.2 io8 | 0.271 | 1.887 | 410% | 417k |
+
+Every subscriber stayed connected. In a `--quick` smoke run (10k keys)
+NameoKV went at 8.5M ops/s and dropped the subscriber: `redis-cli` read
+about 300k messages/s of the 1.5M sent, and 32 MB queued up within a
+second. That is the reference server's default pub/sub hard limit
+(`client-output-buffer-limit pubsub 32mb`), which Redis applies the same
+way; it just never produced messages that fast here.
+
 ### One hot key: commands queue for the stripe's holder (2026-12-15)
 
 When every connection writes the same key, every command needs the same

@@ -1,0 +1,44 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+notify,redis-io8,set:get=1:10 notify=off P=1,1,966249,0.199,0.415,1.935,5.439,718,56,,
+notify,redis-io8,set:get=1:10 notify=expired P=1,1,959484,0.199,0.423,1.975,5.919,716,55,,
+notify,redis-io8,subscriber connected after notify=expired P=1,1,,,,,,,,1,patterns
+notify,redis-io8,messages received notify=expired P=1,1,,,,,,,,0,msgs/s
+notify,redis-io8,set:get=1:10 notify=all P=1,1,933772,0.207,0.447,1.679,4.511,722,56,,
+notify,redis-io8,subscriber connected after notify=all P=1,1,,,,,,,,1,patterns
+notify,redis-io8,messages received notify=all P=1,1,,,,,,,,162331,msgs/s
+notify,redis-io8,set:get=1:10 notify=off P=16,1,3388420,0.943,1.135,1.863,3.103,325,25,,
+notify,redis-io8,set:get=1:10 notify=expired P=16,1,3084826,1.031,1.271,2.039,3.839,305,24,,
+notify,redis-io8,subscriber connected after notify=expired P=16,1,,,,,,,,1,patterns
+notify,redis-io8,messages received notify=expired P=16,1,,,,,,,,0,msgs/s
+notify,redis-io8,set:get=1:10 notify=all P=16,1,2849388,1.119,1.311,2.175,5.183,290,22,,
+notify,redis-io8,subscriber connected after notify=all P=16,1,,,,,,,,1,patterns
+notify,redis-io8,messages received notify=all P=16,1,,,,,,,,493481,msgs/s
+notify,valkey-io8,set:get=1:10 notify=off P=1,1,1004426,0.199,0.263,0.383,4.447,797,59,,
+notify,valkey-io8,set:get=1:10 notify=expired P=1,1,1023442,0.199,0.279,0.415,3.615,796,60,,
+notify,valkey-io8,subscriber connected after notify=expired P=1,1,,,,,,,,1,patterns
+notify,valkey-io8,messages received notify=expired P=1,1,,,,,,,,0,msgs/s
+notify,valkey-io8,set:get=1:10 notify=all P=1,1,986021,0.207,0.271,0.399,3.215,796,60,,
+notify,valkey-io8,subscriber connected after notify=all P=1,1,,,,,,,,1,patterns
+notify,valkey-io8,messages received notify=all P=1,1,,,,,,,,169261,msgs/s
+notify,valkey-io8,set:get=1:10 notify=off P=16,1,3631798,0.871,1.159,1.479,3.823,796,30,,
+notify,valkey-io8,set:get=1:10 notify=expired P=16,1,3230856,0.991,1.119,1.511,3.919,792,27,,
+notify,valkey-io8,subscriber connected after notify=expired P=16,1,,,,,,,,1,patterns
+notify,valkey-io8,messages received notify=expired P=16,1,,,,,,,,0,msgs/s
+notify,valkey-io8,set:get=1:10 notify=all P=16,1,2675972,1.191,1.335,1.503,2.239,796,22,,
+notify,valkey-io8,subscriber connected after notify=all P=16,1,,,,,,,,1,patterns
+notify,valkey-io8,messages received notify=all P=16,1,,,,,,,,465273,msgs/s
+notify,nameokv,set:get=1:10 notify=off P=1,1,1100640,0.183,0.295,0.351,5.567,784,61,,
+notify,nameokv-dev,set:get=1:10 notify=off P=1,1,1096470,0.183,0.295,0.335,4.703,786,61,,
+notify,nameokv-dev,set:get=1:10 notify=expired P=1,1,1095465,0.183,0.303,0.343,5.759,783,61,,
+notify,nameokv-dev,subscriber connected after notify=expired P=1,1,,,,,,,,1,patterns
+notify,nameokv-dev,messages received notify=expired P=1,1,,,,,,,,0,msgs/s
+notify,nameokv-dev,set:get=1:10 notify=all P=1,1,1055260,0.191,0.303,0.407,6.015,787,61,,
+notify,nameokv-dev,subscriber connected after notify=all P=1,1,,,,,,,,1,patterns
+notify,nameokv-dev,messages received notify=all P=1,1,,,,,,,,189612,msgs/s
+notify,nameokv-dev,set:get=1:10 notify=off P=16,1,6896952,0.455,0.623,0.975,4.479,791,50,,
+notify,nameokv-dev,set:get=1:10 notify=expired P=16,1,6775517,0.463,0.639,1.135,5.247,790,50,,
+notify,nameokv-dev,subscriber connected after notify=expired P=16,1,,,,,,,,1,patterns
+notify,nameokv-dev,messages received notify=expired P=16,1,,,,,,,,0,msgs/s
+notify,nameokv-dev,set:get=1:10 notify=all P=16,1,5520984,0.559,0.879,1.687,8.447,763,41,,
+notify,nameokv-dev,subscriber connected after notify=all P=16,1,,,,,,,,1,patterns
+notify,nameokv-dev,messages received notify=all P=16,1,,,,,,,,962439,msgs/s

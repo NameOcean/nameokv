@@ -961,8 +961,14 @@ within days.
    AOF form (`EX`/`PX` made `PXAT` before running) had hidden that a
    mix of `PX` and `EX` is a syntax error. Not done: deadlines past
    about the year 2600 are capped (`PXAT 99999999999999`), as before.
-4. [ ] What 0.1.2 didn't measure on hizir: RSS against 0.1.1, and
-   `notify-keyspace-events KEA` with a subscriber attached.
+4. [x] What 0.1.2 didn't measure on hizir, 2026-12-18 (`docs/benchmarks.md`,
+   "0.1.2 on hizir"): RSS per 32 B string key 126 -> 106 bytes (Redis
+   107, Valkey 81), the other types -16 to -25 bytes. New `notify`
+   workload: `KEA` with an expiry-only subscriber costs 2% pipelined
+   (Redis 9%, Valkey 11%); with a subscriber to every event -20%, still
+   1.6x Redis without notifications. At an equal 2.5M ops/s every
+   subscriber stays, NameoKV's p99 lowest. A subscriber that reads slower
+   than events come is dropped at 32 MB, as in Redis.
 5. [ ] A full 24-hour soak (RQ, RPC, notifications) with the AOF and RDB
    restarts at its end; 0.1.2 was released after 11.3 hours.
 6. [ ] A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
