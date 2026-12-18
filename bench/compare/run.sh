@@ -428,9 +428,17 @@ notify() {
   # with notify-keyspace-events off, then KEA with one subscriber: to
   # expiry events only (a typical consumer; nothing expires here, so it
   # receives nothing), and to every event (each SET sends two messages).
+  # NOTIFY_SUBS picks the cases; RATE (ops/s in all) runs at a fixed rate,
+  # to compare servers at the same load. Servers before keyspace
+  # notifications (NameoKV 0.1.1) get only `off`.
   if [[ $CUR == dragonfly ]]; then valrow "n/a: only Ex notifications" 0 "" ""; return; fi
   local p sub pattern sub_pid t0 lines
-  for p in ${PIPELINES:-1 16}; do for sub in off expired all; do
+  local rate=()
+  [[ -n ${RATE:-} ]] && rate=(--rate-limiting=$(( (RATE + 199) / 200 )))
+  for p in ${PIPELINES:-1 16}; do for sub in ${NOTIFY_SUBS:-off expired all}; do
+    if [[ $sub != off && $CUR == nameokv ]] && "$NAMEOKV_BIN" --version | grep -q ' 0\.1\.[01] '; then
+      valrow "n/a: no keyspace notifications before 0.1.2" 0 "" ""; continue
+    fi
     local extra=()
     [[ $sub == off ]] || extra=(--notify-keyspace-events KEA)
     start_server "$CUR" "$DATA/$CUR" "${extra[@]}"
@@ -446,8 +454,8 @@ notify() {
       sleep 0.5
     fi
     t0=$(date +%s.%N)
-    measure "set:get=1:10 notify=$sub P=$p" --ratio=1:10 --data-size=32 --key-pattern=R:R \
-      --key-minimum=1 --key-maximum="$KEYS_SMALL" --pipeline="$p" $(client_layout 200) --distinct-client-seed
+    measure "set:get=1:10 notify=$sub P=$p${RATE:+ rate=$RATE}" --ratio=1:10 --data-size=32 --key-pattern=R:R \
+      --key-minimum=1 --key-maximum="$KEYS_SMALL" --pipeline="$p" $(client_layout 200) --distinct-client-seed "${rate[@]}"
     if [[ -n $sub_pid ]]; then
       # Still subscribed after the run, or dropped as a slow subscriber?
       valrow "subscriber connected after notify=$sub P=$p" 1 "$(cli pubsub numpat | tr -d '\r')" patterns
