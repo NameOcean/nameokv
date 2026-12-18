@@ -5,8 +5,6 @@
 NameoKV speaks RESP, so existing clients (`redis-cli`, `redis-py`, `ioredis`, `go-redis`, …) work without changes.
 It is a clean-room implementation: written from the protocol and documented command behavior, not ported from any existing codebase.
 
-> **Status:** v0.1, young software. It has run the caches and RQ job queues of six of NameOcean's own production sites since December 2026. Check [what is missing](docs/commands.md) before you depend on it.
-
 ## Why
 
 - **Memory safety:** no use-after-free or buffer overflows in the hot path.

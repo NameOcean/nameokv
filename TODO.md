@@ -967,6 +967,8 @@ within days.
    restarts at its end; 0.1.2 was released after 11.3 hours.
 6. [ ] A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
    application errors), RELEASE_TODO.md item 4; findings fixed here.
+7. [x] The README's "Status: v0.1, young software" note removed,
+   2026-12-18, the user's call.
 
 **v0.2.0: hash field TTLs.**
 1. `HEXPIRE` family, `HSETEX`/`HGETEX` with expiry, RDB types 22-25 with
