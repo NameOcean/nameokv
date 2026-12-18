@@ -937,11 +937,11 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   (`db66d79`, release run 50054683641; checked on the running processes).
 - [x] `v0.1.2` released 2026-12-17 13:18 UTC (third attempt: GitHub had no
   macOS runner for the first two), image on ghcr.io, Homebrew tap updated.
-- [ ] After it: ownCloud on hizir off redis:6 (unix socket), glitchtip and
-  immich off Valkey 9 (RDB 80).
+- [ ] After it: glitchtip and immich off Valkey 9 (RDB 80). (ownCloud on
+  hizir: dropped 2026-12-18, the user's call.)
 
 **v0.1.3** (scope set 2026-12-18; from `main`): what 0.1.2 left open and
-what the last three servers of ours turn up, plus the small commands that
+what the last servers of ours turn up, plus the small commands that
 need no new data structure. No format changes, so it can follow 0.1.2
 within days.
 
@@ -949,9 +949,9 @@ within days.
    to the group (name, or a number) right after binding; an unknown group
    stops startup before the file is made. `CONFIG GET`/`REWRITE` know it.
 2. [ ] The last third-party servers onto NameoKV, each a separate move
-   with a way back: hizir's `owncloud_redis` (redis:6, unix socket) and
-   its own redis-server, then glitchtip and immich (`valkey/valkey:9`,
-   RDB 80). Whatever they need that we lack is fixed in this release.
+   with a way back: glitchtip and immich (`valkey/valkey:9`, RDB 80).
+   Whatever they need that we lack is fixed in this release. (hizir's
+   ownCloud redis: dropped 2026-12-18, the user's call.)
 3. [x] Small missing string commands, 2026-12-18: `LCS`, `DIGEST` (XXH3,
    the `xxhash-rust` crate), `DELEX`, `MSETEX`, and `SET`'s `IFEQ`/
    `IFNE`/`IFDEQ`/`IFDNE`, which 8.4 added too. `compat/diff/strings.txt`
