@@ -176,7 +176,7 @@ def bench_setup(ctx, run_id=None):
 ALL = "rate types multi memory aof startup getset"  # short ones first, getset (~13 h) last
 
 
-@task(help={"workload": 'getset | rate | types | multi | memory | aof | startup, several in quotes, or "all"',
+@task(help={"workload": 'getset | rate | types | multi | memory | aof | startup | notify, several in quotes, or "all"',
             "servers": "space-separated, default all six variants",
             "quick": "smoke test: 1 run of 5 s on small key spaces",
             "allow-busy": "run although a VM is up or the load is high",

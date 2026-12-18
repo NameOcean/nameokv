@@ -5,7 +5,7 @@
 #
 #   run.sh <workload> [server ...]
 #
-# Workloads: getset rate types multi memory aof startup  (see README.md)
+# Workloads: getset rate types multi memory aof startup notify  (see README.md)
 # Servers:   redis redis-io8 valkey valkey-io8 dragonfly nameokv  (default: all)
 #
 # Each server runs alone, pinned to SERVER_CPUS; memtier runs in Docker
@@ -423,8 +423,47 @@ startup() {
   rm -rf "${DATA:?}/${CUR:?}"
 }
 
+notify() {
+  # Keyspace notifications: GET:SET 10:1 (32 B, 1M keys, 200 connections)
+  # with notify-keyspace-events off, then KEA with one subscriber: to
+  # expiry events only (a typical consumer; nothing expires here, so it
+  # receives nothing), and to every event (each SET sends two messages).
+  if [[ $CUR == dragonfly ]]; then valrow "n/a: only Ex notifications" 0 "" ""; return; fi
+  local p sub pattern sub_pid t0 lines
+  for p in ${PIPELINES:-1 16}; do for sub in off expired all; do
+    local extra=()
+    [[ $sub == off ]] || extra=(--notify-keyspace-events KEA)
+    start_server "$CUR" "$DATA/$CUR" "${extra[@]}"
+    prefill "$KEYS_SMALL" 32
+    sub_pid=
+    if [[ $sub != off ]]; then
+      pattern='__keyevent@*__:expired'
+      [[ $sub == all ]] && pattern='__key*__:*'
+      # redis-cli prints a message as four lines; only the count is kept.
+      taskset -c "$CLIENT_CPUS" "$CLI" -p "$PORT" psubscribe "$pattern" \
+        | wc -l >"$RAW/notify-$CUR-$sub-P$p.lines" &
+      sub_pid=$!
+      sleep 0.5
+    fi
+    t0=$(date +%s.%N)
+    measure "set:get=1:10 notify=$sub P=$p" --ratio=1:10 --data-size=32 --key-pattern=R:R \
+      --key-minimum=1 --key-maximum="$KEYS_SMALL" --pipeline="$p" $(client_layout 200) --distinct-client-seed
+    if [[ -n $sub_pid ]]; then
+      # Still subscribed after the run, or dropped as a slow subscriber?
+      valrow "subscriber connected after notify=$sub P=$p" 1 "$(cli pubsub numpat | tr -d '\r')" patterns
+    fi
+    stop_server
+    if [[ -n $sub_pid ]]; then
+      wait "$sub_pid" 2>/dev/null || true
+      lines=$(cat "$RAW/notify-$CUR-$sub-P$p.lines")
+      valrow "messages received notify=$sub P=$p" 1 \
+        "$(awk -v l="$lines" -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.0f", (l - 3) / 4 / (b - a) }')" msgs/s
+    fi
+  done; done
+}
+
 case $WORKLOAD in
-  getset|rate|types|multi|memory|aof|startup) ;;
+  getset|rate|types|multi|memory|aof|startup|notify) ;;
   *) echo "unknown workload $WORKLOAD" >&2; exit 1 ;;
 esac
 
