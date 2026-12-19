@@ -14,6 +14,7 @@ mod bitmap;
 mod blocking;
 mod clientcmd;
 mod configcmd;
+mod geo;
 mod hash;
 mod hyperloglog;
 mod info;
@@ -482,6 +483,10 @@ const NEEDS_WHOLE_DB: &[&[u8]] = &[
     // BY and GET read keys named by the elements.
     b"SORT",
     b"SORT_RO",
+    // They may store into a key of their options.
+    b"GEORADIUS",
+    b"GEORADIUSBYMEMBER",
+    b"GEOSEARCHSTORE",
     b"DBSIZE",
     b"FLUSHDB",
     b"KEYS",
@@ -640,7 +645,19 @@ fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
             f(&a[2]);
         }
         b"COPY" => f(&a[2]),
-        // Only a SORT that stores writes, and only its destination.
+        b"GEOSEARCHSTORE" => f(&a[1]),
+        // Only a SORT or GEORADIUS that stores writes, and only its
+        // destination.
+        b"GEORADIUS" | b"GEORADIUSBYMEMBER" => {
+            let store = a.iter().enumerate().skip(2).rev().find_map(|(i, w)| {
+                (w.eq_ignore_ascii_case(b"STORE") || w.eq_ignore_ascii_case(b"STOREDIST"))
+                    .then(|| a.get(i + 1))
+                    .flatten()
+            });
+            if let Some(dest) = store {
+                f(dest);
+            }
+        }
         b"SORT" => {
             let store = a
                 .iter()
@@ -717,6 +734,7 @@ fn is_plain_read(name: &[u8], a: &Args) -> bool {
     match name {
         b"HGETEX" => !has(&[b"EX", b"PX", b"EXAT", b"PXAT", b"PERSIST"]),
         b"SORT" => !has(&[b"STORE"]),
+        b"GEORADIUS" | b"GEORADIUSBYMEMBER" => !has(&[b"STORE", b"STOREDIST"]),
         b"BITFIELD" => !has(&[b"SET", b"INCRBY"]),
         b"XGROUP" => a[1].eq_ignore_ascii_case(b"HELP"),
         _ => false,
@@ -949,6 +967,18 @@ fn dispatch(
         b"ZREMRANGEBYSCORE" => arity(a, 4, 4, |a| zset::zremrangebyscore(s, a)),
         b"ZREMRANGEBYRANK" => arity(a, 4, 4, |a| zset::zremrangebyrank(s, a)),
 
+        // geo
+        b"GEOADD" => arity(a, 5, ANY, |a| geo::geoadd(s, a)),
+        b"GEOPOS" => arity(a, 2, ANY, |a| geo::geopos(s, a)),
+        b"GEODIST" => arity(a, 4, ANY, |a| geo::geodist(s, a)),
+        b"GEOHASH" => arity(a, 2, ANY, |a| geo::geohash(s, a)),
+        b"GEORADIUS" => arity(a, 6, ANY, |a| geo::search_command(s, a, geo::Query::Radius { read_only: false })),
+        b"GEORADIUS_RO" => arity(a, 6, ANY, |a| geo::search_command(s, a, geo::Query::Radius { read_only: true })),
+        b"GEORADIUSBYMEMBER" => arity(a, 5, ANY, |a| geo::search_command(s, a, geo::Query::ByMember { read_only: false })),
+        b"GEORADIUSBYMEMBER_RO" => arity(a, 5, ANY, |a| geo::search_command(s, a, geo::Query::ByMember { read_only: true })),
+        b"GEOSEARCH" => arity(a, 7, ANY, |a| geo::search_command(s, a, geo::Query::Search)),
+        b"GEOSEARCHSTORE" => arity(a, 8, ANY, |a| geo::search_command(s, a, geo::Query::SearchStore)),
+
         _ => unknown_command(a),
     };
     reply
@@ -1153,6 +1183,7 @@ const WRITE_COMMANDS: &[&[u8]] = &[
     b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY", b"INCRBYFLOAT",
     b"GETSET", b"GETDEL", b"GETEX", b"SETNX", b"SETEX", b"PSETEX", b"MSETNX", b"SETRANGE",
     b"MSETEX", b"DELEX", b"SORT",
+    b"GEOADD", b"GEORADIUS", b"GEORADIUSBYMEMBER", b"GEOSEARCHSTORE",
     b"SETBIT", b"BITOP", b"BITFIELD", b"PFADD", b"PFMERGE",
     b"DEL", b"UNLINK", b"MOVE", b"SWAPDB", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
     b"RENAME", b"RENAMENX", b"COPY", b"RESTORE",

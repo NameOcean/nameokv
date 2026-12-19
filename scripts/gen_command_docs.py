@@ -43,8 +43,6 @@ for _c in ("EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"):
 # Why single commands are missing (the rest are self-explanatory or listed
 # per group below).
 MISSING = {
-    "SORT": "Not implemented yet.",
-    "SORT_RO": "Not implemented yet.",
     "LCS": "Not implemented yet.",
     "MSETEX": "Not implemented yet.",
     "DELEX": "Not implemented yet.",
@@ -83,7 +81,6 @@ for _c in ("ECHO", "PING"):
 
 # Why whole groups or families are missing.
 WHY_MISSING = {
-    "geo": "Geo commands aren't implemented yet.",
     "cluster": "NameoKV has no cluster mode.",
     "module": "Vector sets (`V*` commands), a module on the reference server, aren't implemented.",
 }

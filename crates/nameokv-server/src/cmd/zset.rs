@@ -372,7 +372,7 @@ fn members_reply(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> Frame {
 
 /// Replaces `dst` with a sorted set of `items` (deletes it if empty) and
 /// returns the new size.
-fn store_zset(
+pub(super) fn store_zset(
     s: &mut dyn Keys,
     dst: &[u8],
     items: impl IntoIterator<Item = (Vec<u8>, f64)>,

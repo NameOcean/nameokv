@@ -11,6 +11,8 @@
 
 use std::fmt;
 
+mod fpconv;
+
 /// Largest bulk string accepted (512 MiB, same limit clients expect).
 pub const MAX_BULK_LEN: i64 = 512 * 1024 * 1024;
 /// Largest number of elements accepted in a single array.
@@ -386,18 +388,11 @@ impl Frame {
     }
 }
 
-/// How doubles are written, in both protocols: the shortest text that
-/// reads back as the same value, and `inf`, `-inf`, `nan`.
+/// How doubles are written, in both protocols: as the reference server's
+/// `d2string` does (whole numbers as integers, the rest through fpconv's
+/// Grisu2), and `inf`, `-inf`, `nan`.
 pub fn format_double(v: f64) -> String {
-    if v.is_nan() {
-        "nan".into()
-    } else if v == f64::INFINITY {
-        "inf".into()
-    } else if v == f64::NEG_INFINITY {
-        "-inf".into()
-    } else {
-        format!("{v}")
-    }
+    fpconv::d2string(v)
 }
 
 fn blob(out: &mut Vec<u8>, kind: u8, body: &[u8]) {

@@ -27,12 +27,29 @@ All notable changes to NameoKV. The format follows
   `BY nosort` comes sorted alphabetically, as the reference server does
   for `STORE` and scripts. Compared with Redis 8.6
   (`compat/diff/sort.txt`).
+- **GEO commands**: `GEOADD` (`NX`, `XX`, `CH`), `GEOPOS`, `GEODIST`,
+  `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE` (`STOREDIST`), and the older
+  `GEORADIUS`, `GEORADIUSBYMEMBER` and their `_RO` forms, with `BYRADIUS`
+  and `BYBOX`, `COUNT` (`ANY`), `ASC`/`DESC`, `WITHCOORD`, `WITHDIST`,
+  `WITHHASH`, `STORE`. A port of the reference server's geohash code: the
+  same 52-bit scores, the same members found in the same order (unsorted
+  replies included), the same distances. Compared with Redis 8.6 on
+  random points and searches, and in `compat/diff/geo.txt`.
 - RDB files and `DUMP` payloads with live field TTLs load (Redis 7.4+
   types 24 and 25, Valkey 9's hashes); they stopped startup before. A file
   NameoKV saves while some field has a deadline is `REDIS0012`, which
   Redis 7.4 and later read; without field deadlines it stays `REDIS0011`.
   Checked both ways with Redis 8.6 (`scripts/rdb_compat.py`). The AOF logs
   relative field deadlines as absolute ones.
+
+### Fixed
+
+- Doubles in replies (`ZSCORE`, `WITHSCORES`, `ZINCRBY`, ...) are written
+  as the reference server writes them: `1e-7`, `1.5e+300` and
+  `5e+18` instead of long runs of zeros, and the digits of its Grisu2
+  where they are not the shortest (`1.2345e21` is
+  `1234499999999999900000`). Compared with Redis 8.6 on 400,000 random
+  doubles.
 
 ## [0.1.3] - 2026-12-19
 
