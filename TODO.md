@@ -948,7 +948,7 @@ within days.
 1. [x] `unixsocketgroup` (Valkey 8.1+), 2026-12-18: the socket file goes
    to the group (name, or a number) right after binding; an unknown group
    stops startup before the file is made. `CONFIG GET`/`REWRITE` know it.
-2. [ ] The last third-party servers onto NameoKV, each a separate move
+2. [ ] → 0.1.4. The last third-party servers onto NameoKV, each a separate move
    with a way back: glitchtip and immich (`valkey/valkey:9`, RDB 80).
    Whatever they need that we lack is fixed in this release. (hizir's
    ownCloud redis: dropped 2026-12-18, the user's call.)
@@ -978,10 +978,17 @@ within days.
    flat at 335-375 MB after warm-up, `used_memory` 60-83 MB; no errors in
    the log. Restarts from the AOF and from the RDB: control keys and the
    waiting RQ jobs intact.
-6. [ ] A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
+6. [ ] → 0.1.4 (on 0.1.3). A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
    application errors), RELEASE_TODO.md item 4; findings fixed here.
 7. [x] The README's "Status: v0.1, young software" note removed,
    2026-12-18, the user's call.
+8. [x] Released 2026-12-19 on the user's word ("tüm sunucuları 0.1.3'e
+   taşı"), after the soak and before items 2 and 6, which move to 0.1.4.
+   Server code is that of the soaked `fb3d502`.
+
+**v0.1.4** (from `main`): 0.1.3's items 2 and 6. glitchtip and immich
+onto NameoKV (`valkey/valkey:9`, RDB 80), and a week of watching the
+fleet on 0.1.3, with what both turn up fixed here.
 
 **v0.2.0: hash field TTLs.**
 1. `HEXPIRE` family, `HSETEX`/`HGETEX` with expiry, RDB types 22-25 with

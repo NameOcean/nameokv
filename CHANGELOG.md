@@ -7,6 +7,8 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-19
+
 ### Added
 
 - `unixsocketgroup` (Valkey 8.1): the socket file is given to this group,
@@ -257,7 +259,8 @@ The first release. Everything below is new.
   slowest request can take a few milliseconds longer than on Redis (p99
   is the same). See docs/benchmarks.md.
 
-[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/NameOcean/nameokv/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/NameOcean/nameokv/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/NameOcean/nameokv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/NameOcean/nameokv/releases/tag/v0.1.0
