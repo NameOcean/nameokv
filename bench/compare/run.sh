@@ -339,6 +339,17 @@ memory() {
     valrow "strings 32 B used_memory" "$r" $(( ($(used_memory) - um0) / $(dbsize) )) bytes/key
     stop_server
 
+    # The same with a TTL on every key (a cache): what the expiry index
+    # costs.
+    start_server "$CUR" "$DATA/$CUR"
+    rss0=$(rss_bytes); um0=$(used_memory)
+    memtier "memory-$CUR-ttl" --key-minimum=1 --key-maximum="$KEYS_LARGE" --data-size=32 \
+      --command="SET __key__ __data__ EX 86400" --command-key-pattern=P --pipeline=64 -t 8 -c 4 \
+      --requests=allkeys
+    valrow "strings 32 B EX rss" "$r" $(( ($(rss_bytes) - rss0) / $(dbsize) )) bytes/key
+    valrow "strings 32 B EX used_memory" "$r" $(( ($(used_memory) - um0) / $(dbsize) )) bytes/key
+    stop_server
+
     start_server "$CUR" "$DATA/$CUR"
     rss0=$(rss_bytes); um0=$(used_memory)
     local h="HSET __key__" i
