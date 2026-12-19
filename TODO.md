@@ -969,8 +969,15 @@ within days.
    1.6x Redis without notifications. At an equal 2.5M ops/s every
    subscriber stays, NameoKV's p99 lowest. A subscriber that reads slower
    than events come is dropped at 32 MB, as in Redis.
-5. [ ] A full 24-hour soak (RQ, RPC, notifications) with the AOF and RDB
-   restarts at its end; 0.1.2 was released after 11.3 hours.
+5. [x] A full 24-hour soak (RQ, RPC, notifications) with the AOF and RDB
+   restarts at its end; 0.1.2 was released after 11.3 hours. **Passed**
+   2026-12-19: `fb3d502` (release run 50213858585, hizir
+   `/opt/kvbench/logs/soak-2026-12-18-030602.log`), 24 h, 616M operations,
+   159 RQ waves (each job ran once; 1,000 left waiting for the restarts),
+   7,411 RPC rounds (23.5M calls), 55.7M expired events received. RSS
+   flat at 335-375 MB after warm-up, `used_memory` 60-83 MB; no errors in
+   the log. Restarts from the AOF and from the RDB: control keys and the
+   waiting RQ jobs intact.
 6. [ ] A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
    application errors), RELEASE_TODO.md item 4; findings fixed here.
 7. [x] The README's "Status: v0.1, young software" note removed,
