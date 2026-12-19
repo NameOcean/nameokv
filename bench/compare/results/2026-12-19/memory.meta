@@ -1,0 +1,42 @@
+== start 2026-12-19T09:37:32Z
+# kvbench manifest, written 2026-12-18T00:43:51Z
+host: hizir  kernel: 7.1.0-070100-generic
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S  threads: 32  smt: on
+memory: 30 GB  thp: always [madvise] never
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3  sha256 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc  sha256 fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+dragonfly: dragonfly v2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85  sha256 99c4abdfb0f08de9b228e6bea943ba549e7432ac58386279d6ae08b845f31ae5
+nameokv: nameokv-server 0.1.2 (db66d794, x86_64-unknown-linux-musl)  commit db66d794a110edd58b29c89e6e38bcc774b82ec6  sha256 a2b8a28a55fd8434b1538edf586f75eecaa5ddef95135b2a803da54e6d82ea86
+memtier: redislabs/memtier_benchmark@sha256:d0357c31a77f38197635166826b67a736dc3b8ec16688d7a7cdc644f24cc1fb8
+env: RUNS=3 TIME=60 WARMUP=10 SERVER_CPUS=0-7 CLIENT_CPUS=8-15,24-31 THREADS=8 QUICK=0
+servers: nameokv nameokv-dev redis valkey
+loadavg: 2.14 1.46 1.19 2/2864 1073251
+governor: performance
+top cpu:
+%CPU   RSS COMMAND
+65.3 1064032 AppRun
+ 3.5  4304 bash
+ 2.2 63868 gamescope-wl
+ 1.7 31292 pulseaudio
+ 0.5     0 kworker/u130:1-events_unbound
+== end 2026-12-19T10:28:45Z
+# kvbench manifest, written 2026-12-18T00:43:51Z
+host: hizir  kernel: 7.1.0-070100-generic
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S  threads: 32  smt: on
+memory: 30 GB  thp: always [madvise] never
+redis: Redis server v=8.12.2 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=ab4a26c6c533dae3  sha256 4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+valkey: Valkey server v=9.2.1 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=8285275a9d9030dc  sha256 fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+dragonfly: dragonfly v2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85  sha256 99c4abdfb0f08de9b228e6bea943ba549e7432ac58386279d6ae08b845f31ae5
+nameokv: nameokv-server 0.1.2 (db66d794, x86_64-unknown-linux-musl)  commit db66d794a110edd58b29c89e6e38bcc774b82ec6  sha256 a2b8a28a55fd8434b1538edf586f75eecaa5ddef95135b2a803da54e6d82ea86
+memtier: redislabs/memtier_benchmark@sha256:d0357c31a77f38197635166826b67a736dc3b8ec16688d7a7cdc644f24cc1fb8
+env: RUNS=3 TIME=60 WARMUP=10 SERVER_CPUS=0-7 CLIENT_CPUS=8-15,24-31 THREADS=8 QUICK=0
+servers: nameokv nameokv-dev redis valkey
+loadavg: 2.06 2.44 2.75 2/2861 1132725
+governor: performance
+top cpu:
+%CPU   RSS COMMAND
+65.4 991860 AppRun
+ 2.2 63868 gamescope-wl
+ 1.7 31292 pulseaudio
+ 0.4 226076 python
+ 0.3 53256 Xwayland

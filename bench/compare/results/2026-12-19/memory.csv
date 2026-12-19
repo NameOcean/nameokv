@@ -1,0 +1,157 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+memory,nameokv,strings 32 B rss,1,,,,,,,,107,bytes/key
+memory,nameokv,strings 32 B used_memory,1,,,,,,,,101,bytes/key
+memory,nameokv,strings 32 B EX rss,1,,,,,,,,216,bytes/key
+memory,nameokv,strings 32 B EX used_memory,1,,,,,,,,191,bytes/key
+memory,nameokv,hashes 10x32 B rss,1,,,,,,,,477,bytes/key
+memory,nameokv,hashes 10x32 B used_memory,1,,,,,,,,437,bytes/key
+memory,nameokv,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,nameokv,sets of 10 rss,1,,,,,,,,477,bytes/key
+memory,nameokv,sets of 10 used_memory,1,,,,,,,,408,bytes/key
+memory,nameokv,intsets of 10 rss,1,,,,,,,,135,bytes/key
+memory,nameokv,intsets of 10 used_memory,1,,,,,,,,118,bytes/key
+memory,nameokv,zsets of 10 rss,1,,,,,,,,477,bytes/key
+memory,nameokv,zsets of 10 used_memory,1,,,,,,,,422,bytes/key
+memory,nameokv,strings 32 B rss,2,,,,,,,,108,bytes/key
+memory,nameokv,strings 32 B used_memory,2,,,,,,,,101,bytes/key
+memory,nameokv,strings 32 B EX rss,2,,,,,,,,215,bytes/key
+memory,nameokv,strings 32 B EX used_memory,2,,,,,,,,192,bytes/key
+memory,nameokv,hashes 10x32 B rss,2,,,,,,,,476,bytes/key
+memory,nameokv,hashes 10x32 B used_memory,2,,,,,,,,437,bytes/key
+memory,nameokv,hashes keys loaded,2,,,,,,,,1000000,keys
+memory,nameokv,sets of 10 rss,2,,,,,,,,477,bytes/key
+memory,nameokv,sets of 10 used_memory,2,,,,,,,,408,bytes/key
+memory,nameokv,intsets of 10 rss,2,,,,,,,,135,bytes/key
+memory,nameokv,intsets of 10 used_memory,2,,,,,,,,118,bytes/key
+memory,nameokv,zsets of 10 rss,2,,,,,,,,476,bytes/key
+memory,nameokv,zsets of 10 used_memory,2,,,,,,,,422,bytes/key
+memory,nameokv,strings 32 B rss,3,,,,,,,,107,bytes/key
+memory,nameokv,strings 32 B used_memory,3,,,,,,,,100,bytes/key
+memory,nameokv,strings 32 B EX rss,3,,,,,,,,214,bytes/key
+memory,nameokv,strings 32 B EX used_memory,3,,,,,,,,192,bytes/key
+memory,nameokv,hashes 10x32 B rss,3,,,,,,,,479,bytes/key
+memory,nameokv,hashes 10x32 B used_memory,3,,,,,,,,437,bytes/key
+memory,nameokv,hashes keys loaded,3,,,,,,,,1000000,keys
+memory,nameokv,sets of 10 rss,3,,,,,,,,476,bytes/key
+memory,nameokv,sets of 10 used_memory,3,,,,,,,,408,bytes/key
+memory,nameokv,intsets of 10 rss,3,,,,,,,,133,bytes/key
+memory,nameokv,intsets of 10 used_memory,3,,,,,,,,118,bytes/key
+memory,nameokv,zsets of 10 rss,3,,,,,,,,476,bytes/key
+memory,nameokv,zsets of 10 used_memory,3,,,,,,,,422,bytes/key
+memory,nameokv-dev,strings 32 B rss,1,,,,,,,,107,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,1,,,,,,,,101,bytes/key
+memory,nameokv-dev,strings 32 B EX rss,1,,,,,,,,128,bytes/key
+memory,nameokv-dev,strings 32 B EX used_memory,1,,,,,,,,120,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,1,,,,,,,,476,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,1,,,,,,,,437,bytes/key
+memory,nameokv-dev,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,nameokv-dev,sets of 10 rss,1,,,,,,,,476,bytes/key
+memory,nameokv-dev,sets of 10 used_memory,1,,,,,,,,408,bytes/key
+memory,nameokv-dev,intsets of 10 rss,1,,,,,,,,136,bytes/key
+memory,nameokv-dev,intsets of 10 used_memory,1,,,,,,,,118,bytes/key
+memory,nameokv-dev,zsets of 10 rss,1,,,,,,,,477,bytes/key
+memory,nameokv-dev,zsets of 10 used_memory,1,,,,,,,,422,bytes/key
+memory,nameokv-dev,strings 32 B rss,2,,,,,,,,106,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,2,,,,,,,,100,bytes/key
+memory,nameokv-dev,strings 32 B EX rss,2,,,,,,,,127,bytes/key
+memory,nameokv-dev,strings 32 B EX used_memory,2,,,,,,,,120,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,2,,,,,,,,476,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,2,,,,,,,,437,bytes/key
+memory,nameokv-dev,hashes keys loaded,2,,,,,,,,1000000,keys
+memory,nameokv-dev,sets of 10 rss,2,,,,,,,,478,bytes/key
+memory,nameokv-dev,sets of 10 used_memory,2,,,,,,,,408,bytes/key
+memory,nameokv-dev,intsets of 10 rss,2,,,,,,,,132,bytes/key
+memory,nameokv-dev,intsets of 10 used_memory,2,,,,,,,,118,bytes/key
+memory,nameokv-dev,zsets of 10 rss,2,,,,,,,,475,bytes/key
+memory,nameokv-dev,zsets of 10 used_memory,2,,,,,,,,422,bytes/key
+memory,nameokv-dev,strings 32 B rss,3,,,,,,,,106,bytes/key
+memory,nameokv-dev,strings 32 B used_memory,3,,,,,,,,101,bytes/key
+memory,nameokv-dev,strings 32 B EX rss,3,,,,,,,,128,bytes/key
+memory,nameokv-dev,strings 32 B EX used_memory,3,,,,,,,,120,bytes/key
+memory,nameokv-dev,hashes 10x32 B rss,3,,,,,,,,477,bytes/key
+memory,nameokv-dev,hashes 10x32 B used_memory,3,,,,,,,,437,bytes/key
+memory,nameokv-dev,hashes keys loaded,3,,,,,,,,1000000,keys
+memory,nameokv-dev,sets of 10 rss,3,,,,,,,,473,bytes/key
+memory,nameokv-dev,sets of 10 used_memory,3,,,,,,,,408,bytes/key
+memory,nameokv-dev,intsets of 10 rss,3,,,,,,,,135,bytes/key
+memory,nameokv-dev,intsets of 10 used_memory,3,,,,,,,,118,bytes/key
+memory,nameokv-dev,zsets of 10 rss,3,,,,,,,,477,bytes/key
+memory,nameokv-dev,zsets of 10 used_memory,3,,,,,,,,422,bytes/key
+memory,redis,strings 32 B rss,1,,,,,,,,106,bytes/key
+memory,redis,strings 32 B used_memory,1,,,,,,,,105,bytes/key
+memory,redis,strings 32 B EX rss,1,,,,,,,,126,bytes/key
+memory,redis,strings 32 B EX used_memory,1,,,,,,,,122,bytes/key
+memory,redis,hashes 10x32 B rss,1,,,,,,,,505,bytes/key
+memory,redis,hashes 10x32 B used_memory,1,,,,,,,,501,bytes/key
+memory,redis,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,redis,sets of 10 rss,1,,,,,,,,443,bytes/key
+memory,redis,sets of 10 used_memory,1,,,,,,,,437,bytes/key
+memory,redis,intsets of 10 rss,1,,,,,,,,102,bytes/key
+memory,redis,intsets of 10 used_memory,1,,,,,,,,101,bytes/key
+memory,redis,zsets of 10 rss,1,,,,,,,,443,bytes/key
+memory,redis,zsets of 10 used_memory,1,,,,,,,,437,bytes/key
+memory,redis,strings 32 B rss,2,,,,,,,,106,bytes/key
+memory,redis,strings 32 B used_memory,2,,,,,,,,105,bytes/key
+memory,redis,strings 32 B EX rss,2,,,,,,,,126,bytes/key
+memory,redis,strings 32 B EX used_memory,2,,,,,,,,122,bytes/key
+memory,redis,hashes 10x32 B rss,2,,,,,,,,505,bytes/key
+memory,redis,hashes 10x32 B used_memory,2,,,,,,,,501,bytes/key
+memory,redis,hashes keys loaded,2,,,,,,,,1000000,keys
+memory,redis,sets of 10 rss,2,,,,,,,,443,bytes/key
+memory,redis,sets of 10 used_memory,2,,,,,,,,437,bytes/key
+memory,redis,intsets of 10 rss,2,,,,,,,,102,bytes/key
+memory,redis,intsets of 10 used_memory,2,,,,,,,,101,bytes/key
+memory,redis,zsets of 10 rss,2,,,,,,,,443,bytes/key
+memory,redis,zsets of 10 used_memory,2,,,,,,,,437,bytes/key
+memory,redis,strings 32 B rss,3,,,,,,,,106,bytes/key
+memory,redis,strings 32 B used_memory,3,,,,,,,,105,bytes/key
+memory,redis,strings 32 B EX rss,3,,,,,,,,126,bytes/key
+memory,redis,strings 32 B EX used_memory,3,,,,,,,,122,bytes/key
+memory,redis,hashes 10x32 B rss,3,,,,,,,,505,bytes/key
+memory,redis,hashes 10x32 B used_memory,3,,,,,,,,501,bytes/key
+memory,redis,hashes keys loaded,3,,,,,,,,1000000,keys
+memory,redis,sets of 10 rss,3,,,,,,,,443,bytes/key
+memory,redis,sets of 10 used_memory,3,,,,,,,,437,bytes/key
+memory,redis,intsets of 10 rss,3,,,,,,,,102,bytes/key
+memory,redis,intsets of 10 used_memory,3,,,,,,,,101,bytes/key
+memory,redis,zsets of 10 rss,3,,,,,,,,443,bytes/key
+memory,redis,zsets of 10 used_memory,3,,,,,,,,437,bytes/key
+memory,valkey,strings 32 B rss,1,,,,,,,,81,bytes/key
+memory,valkey,strings 32 B used_memory,1,,,,,,,,78,bytes/key
+memory,valkey,strings 32 B EX rss,1,,,,,,,,113,bytes/key
+memory,valkey,strings 32 B EX used_memory,1,,,,,,,,109,bytes/key
+memory,valkey,hashes 10x32 B rss,1,,,,,,,,511,bytes/key
+memory,valkey,hashes 10x32 B used_memory,1,,,,,,,,504,bytes/key
+memory,valkey,hashes keys loaded,1,,,,,,,,1000000,keys
+memory,valkey,sets of 10 rss,1,,,,,,,,449,bytes/key
+memory,valkey,sets of 10 used_memory,1,,,,,,,,440,bytes/key
+memory,valkey,intsets of 10 rss,1,,,,,,,,108,bytes/key
+memory,valkey,intsets of 10 used_memory,1,,,,,,,,104,bytes/key
+memory,valkey,zsets of 10 rss,1,,,,,,,,449,bytes/key
+memory,valkey,zsets of 10 used_memory,1,,,,,,,,440,bytes/key
+memory,valkey,strings 32 B rss,2,,,,,,,,81,bytes/key
+memory,valkey,strings 32 B used_memory,2,,,,,,,,78,bytes/key
+memory,valkey,strings 32 B EX rss,2,,,,,,,,113,bytes/key
+memory,valkey,strings 32 B EX used_memory,2,,,,,,,,109,bytes/key
+memory,valkey,hashes 10x32 B rss,2,,,,,,,,511,bytes/key
+memory,valkey,hashes 10x32 B used_memory,2,,,,,,,,504,bytes/key
+memory,valkey,hashes keys loaded,2,,,,,,,,1000000,keys
+memory,valkey,sets of 10 rss,2,,,,,,,,449,bytes/key
+memory,valkey,sets of 10 used_memory,2,,,,,,,,440,bytes/key
+memory,valkey,intsets of 10 rss,2,,,,,,,,108,bytes/key
+memory,valkey,intsets of 10 used_memory,2,,,,,,,,104,bytes/key
+memory,valkey,zsets of 10 rss,2,,,,,,,,449,bytes/key
+memory,valkey,zsets of 10 used_memory,2,,,,,,,,440,bytes/key
+memory,valkey,strings 32 B rss,3,,,,,,,,81,bytes/key
+memory,valkey,strings 32 B used_memory,3,,,,,,,,78,bytes/key
+memory,valkey,strings 32 B EX rss,3,,,,,,,,113,bytes/key
+memory,valkey,strings 32 B EX used_memory,3,,,,,,,,109,bytes/key
+memory,valkey,hashes 10x32 B rss,3,,,,,,,,511,bytes/key
+memory,valkey,hashes 10x32 B used_memory,3,,,,,,,,504,bytes/key
+memory,valkey,hashes keys loaded,3,,,,,,,,1000000,keys
+memory,valkey,sets of 10 rss,3,,,,,,,,449,bytes/key
+memory,valkey,sets of 10 used_memory,3,,,,,,,,440,bytes/key
+memory,valkey,intsets of 10 rss,3,,,,,,,,108,bytes/key
+memory,valkey,intsets of 10 used_memory,3,,,,,,,,104,bytes/key
+memory,valkey,zsets of 10 rss,3,,,,,,,,449,bytes/key
+memory,valkey,zsets of 10 used_memory,3,,,,,,,,440,bytes/key

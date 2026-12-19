@@ -316,6 +316,29 @@ second. That is the reference server's default pub/sub hard limit
 (`client-output-buffer-limit pubsub 32mb`), which Redis applies the same
 way; it just never produced messages that fast here.
 
+### 0.2 on hizir: keys with a TTL (2026-12-19)
+
+The expiry index kept a copy of every key with a TTL in a B-tree; now it
+keeps 8 bytes a key and finds the key again through the table (`12b0909`).
+`--workload memory`, which now also sets the 10M strings with `EX 86400`,
+three runs each (medians; they were within 3 bytes); 0.1.3 release
+against `main` at `3aef26e`, raw CSV in `bench/compare/results/2026-12-19/`.
+Bytes per key:
+
+| | 0.1.3 RSS | 0.2 RSS | Redis 8.12 RSS | Valkey 9.2 RSS | 0.1.3 `used_memory` | 0.2 `used_memory` |
+|---|---:|---:|---:|---:|---:|---:|
+| strings, 32 B | 107 | **106** | 106 | 81 | 101 | 101 |
+| strings, 32 B, with `EX` | 215 | **128** | 126 | 113 | 192 | 120 |
+| hashes of 10 x 32 B | 477 | **476** | 505 | 511 | 437 | 437 |
+| sets of 10 | 477 | **476** | 443 | 449 | 408 | 408 |
+| sets of 10 integers | 135 | **135** | 102 | 108 | 118 | 118 |
+| sorted sets of 10 | 476 | **477** | 443 | 449 | 422 | 422 |
+
+A TTL cost 108 bytes a key; now 22 (Redis 20, Valkey 32), and a key with
+a TTL is level with Redis. Nothing else moved. Still ahead of us: Valkey
+on strings (its keys and values sit in one allocation) and both on sets,
+intsets and sorted sets of 10.
+
 ### One hot key: commands queue for the stripe's holder (2026-12-15)
 
 When every connection writes the same key, every command needs the same

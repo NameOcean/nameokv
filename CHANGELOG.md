@@ -48,7 +48,9 @@ All notable changes to NameoKV. The format follows
   a key (deadline in ms and the top of the key's hash, finding the key
   again through the table) instead of a copy of the key. Laptop, 2M
   string keys with 32-byte values and `EX`: 193.5 -> 123.0 B/key of
-  `used_memory` (Redis 8.6 108.1); keys without a TTL unchanged.
+  `used_memory` (Redis 8.6 108.1); keys without a TTL unchanged. On the
+  Linux build (10M keys): 215 -> 128 bytes of RSS a key, Redis 8.12 126.
+  See docs/benchmarks.md.
 
 ### Fixed
 

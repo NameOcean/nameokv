@@ -1025,9 +1025,14 @@ checks of item 4, then the release commit and the tag on the user's word.
    random GEO commands identical to Redis 8.6. Decoded latitudes depend
    on FMA contraction, which upstream gets from the compiler on aarch64
    and not on x86-64; NameoKV does the same per architecture.
-4. [ ] Before the tag: hizir `memory` workload (strings with `EX` added),
-   `Fuzz and soak` run 50471803374 (new seeds with field TTLs), a 24-hour
-   soak on hizir of the release build (run 50471806509).
+4. [ ] Before the tag:
+   - [x] hizir `memory` workload, 2026-12-19 (strings with `EX` added;
+     docs/benchmarks.md "0.2 on hizir"): RSS per key with `EX` 215 -> 128
+     (Redis 126, Valkey 113); every other row unchanged.
+   - [ ] `Fuzz and soak` run 50471803374 (new seeds with field TTLs).
+   - [ ] 24-hour soak on hizir of release run 50471806509 (server code of
+     `12b0909`), queued 2026-12-19 ~10:30 UTC after the memory run;
+     `/opt/kvbench/logs/soak-2026-12-19-094335.log`.
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
