@@ -984,7 +984,14 @@ within days.
    2026-12-18, the user's call.
 8. [x] Released 2026-12-19 on the user's word ("tüm sunucuları 0.1.3'e
    taşı"), after the soak and before items 2 and 6, which move to 0.1.4.
-   Server code is that of the soaked `fb3d502`.
+   Server code is that of the soaked `fb3d502`. `v0.1.3` on `c68d568`
+   (release run 50467445215), image `ghcr.io/nameocean/nameokv:0.1.3`,
+   Homebrew tap updated (`fab homebrew`).
+9. [x] Every project of ours and neo2's rspamd on 0.1.3, 2026-12-19
+   08:50-09:05 UTC (`fab dist --run-id 50467445215`, `fab setup-redis`
+   in each, nameocean-fwd `fab deploy` + `fab smoke`): `nameokv_git_sha1`
+   `c68d5686` everywhere, keys without a TTL the same before and after in
+   every kept database, RQ workers back, sites 200.
 
 **v0.1.4** (from `main`): 0.1.3's items 2 and 6. glitchtip and immich
 onto NameoKV (`valkey/valkey:9`, RDB 80), and a week of watching the
