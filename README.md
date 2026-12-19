@@ -150,7 +150,8 @@ Verified against Redis 8.6: a dump with every type and encoding round-trips both
 - The `--save` rules trigger `BGSAVE` automatically. On Ctrl-C or SIGTERM, a final snapshot is written if rules are configured.
 - A snapshot that can't be read stops startup instead of being silently overwritten.
 - Every database is saved and loaded. A file with keys in a database beyond `--databases` stops startup instead of losing them.
-- Not supported yet: module data, functions, hash field TTLs, and the IDMP state of Redis 8.6 streams (loaded and dropped). Streams themselves load and save in every RDB stream format.
+- Hash fields with their own TTL load and save (Redis 7.4+ and Valkey 9 files); a snapshot holding some is written as RDB 12, which Redis 7.4 and later read, and one without stays RDB 11.
+- Not supported yet: module data, functions, set members with their own TTL (Redis 8.12), and the IDMP state of Redis 8.6 streams (loaded and dropped). Streams themselves load and save in every RDB stream format.
 
 ## Persistence (AOF)
 
@@ -259,7 +260,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`).
 - Command statistics count execution time with the command's locks held, and calls refused before running (wrong arity, `NOAUTH`, `OOM`, ...) as rejected, like the reference server. `SLOWLOG GET|LEN|RESET` records slow commands (`slowlog-log-slower-than`, `slowlog-max-len`).
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `timeout`, `maxclients`, `protected-mode`, `requirepass`, `busy-reply-threshold` (`lua-time-limit`), `save`, `appendfsync`, `slowlog-*` and `hz` at runtime; every pair is validated before any is applied. Listen address, data paths and `databases` are immutable. `CONFIG RESETSTAT` resets the counters; `CONFIG REWRITE` updates the config file (an error when the server started without one).
 
-## Supported commands (v0.1)
+## Supported commands (v0.2)
 
 Every command of the reference server, with what NameoKV does with it: [docs/commands.md](docs/commands.md).
 
@@ -268,11 +269,13 @@ Every command of the reference server, with what NameoKV does with it: [docs/com
 | Strings | `GET` `SET` (EX/PX/EXAT/PXAT/NX/XX/GET/KEEPTTL) `MGET` `MSET` `MSETNX` `SETNX` `SETEX` `PSETEX` `GETSET` `GETDEL` `GETEX` `APPEND` `STRLEN` `SETRANGE` `GETRANGE` `INCR` `DECR` `INCRBY` `DECRBY` `INCRBYFLOAT` |
 | Bitmaps | `SETBIT` `GETBIT` `BITCOUNT` (BYTE/BIT) `BITPOS` (BYTE/BIT) `BITOP` (AND/OR/XOR/NOT/DIFF/DIFF1/ANDOR/ONE) `BITFIELD` `BITFIELD_RO` |
 | HyperLogLog | `PFADD` `PFCOUNT` `PFMERGE` |
-| Hashes | `HSET` `HMSET` `HSETNX` `HSETEX` (no field TTLs) `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HGETDEL` `HGETEX` (no field TTLs) `HSCAN` (NOVALUES) |
+| Hashes | `HSET` `HMSET` `HSETNX` `HSETEX` `HGET` `HMGET` `HDEL` `HEXISTS` `HLEN` `HSTRLEN` `HKEYS` `HVALS` `HGETALL` `HINCRBY` `HINCRBYFLOAT` `HRANDFIELD` `HGETDEL` `HGETEX` `HSCAN` (NOVALUES) |
+| Hash field TTLs | `HEXPIRE` `HPEXPIRE` `HEXPIREAT` `HPEXPIREAT` (NX/XX/GT/LT) `HTTL` `HPTTL` `HEXPIRETIME` `HPEXPIRETIME` `HPERSIST`, and the deadlines of `HSETEX`/`HGETEX` |
 | Lists | `LPUSH` `RPUSH` `LPUSHX` `RPUSHX` `LPOP` `RPOP` `LLEN` `LINDEX` `LSET` `LRANGE` `LTRIM` `LREM` `LINSERT` `LPOS` `LMOVE` `RPOPLPUSH` `LMPOP` `BLPOP` `BRPOP` `BLMOVE` `BRPOPLPUSH` `BLMPOP` |
 | Sets | `SADD` `SREM` `SMEMBERS` `SISMEMBER` `SMISMEMBER` `SCARD` `SPOP` `SRANDMEMBER` `SMOVE` `SINTER` `SUNION` `SDIFF` `SINTERSTORE` `SUNIONSTORE` `SDIFFSTORE` `SINTERCARD` `SSCAN` |
+| Geo | `GEOADD` `GEOPOS` `GEODIST` `GEOHASH` `GEOSEARCH` `GEOSEARCHSTORE` `GEORADIUS` `GEORADIUSBYMEMBER` (and their `_RO` forms) |
 | Sorted sets | `ZADD` (NX/XX/GT/LT/CH/INCR) `ZINCRBY` `ZSCORE` `ZMSCORE` `ZREM` `ZCARD` `ZCOUNT` `ZRANK` `ZREVRANK` `ZRANGE` (BYSCORE/BYLEX/REV/LIMIT/WITHSCORES) `ZRANGESTORE` `ZREVRANGE` `ZRANGEBYSCORE` `ZREVRANGEBYSCORE` `ZRANGEBYLEX` `ZREVRANGEBYLEX` `ZLEXCOUNT` `ZUNION` `ZINTER` `ZDIFF` `ZUNIONSTORE` `ZINTERSTORE` `ZDIFFSTORE` `ZINTERCARD` `ZRANDMEMBER` `ZPOPMIN` `ZPOPMAX` `ZREMRANGEBYSCORE` `ZREMRANGEBYRANK` `ZREMRANGEBYLEX` `ZSCAN` `ZMPOP` `BZPOPMIN` `BZPOPMAX` `BZMPOP` |
-| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DUMP` `RESTORE` `DBSIZE` `FLUSHDB` `FLUSHALL` |
+| Keys | `DEL` `UNLINK` `EXISTS` `TYPE` `KEYS` `SCAN` (MATCH/COUNT/TYPE) `RANDOMKEY` `TOUCH` `OBJECT` `RENAME` `RENAMENX` `COPY` `MOVE` `SWAPDB` `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `EXPIRETIME` `PEXPIRETIME` `TTL` `PTTL` `PERSIST` `DUMP` `RESTORE` `SORT` `SORT_RO` `DBSIZE` `FLUSHDB` `FLUSHALL` |
 | Transactions | `MULTI` `EXEC` `DISCARD` `WATCH` `UNWATCH` |
 | Scripting | `EVAL` `EVALSHA` `EVAL_RO` `EVALSHA_RO` `SCRIPT LOAD\|EXISTS\|FLUSH\|KILL\|HELP` |
 | Connection | `PING` `ECHO` `SELECT` `QUIT` `AUTH` `HELLO 2|3` (AUTH/SETNAME) `CLIENT` (all subcommands except `TRACKING`/`REPLY`/`CACHING`) |
@@ -280,7 +283,7 @@ Every command of the reference server, with what NameoKV does with it: [docs/com
 | Persistence | `SAVE` `BGSAVE` `BGREWRITEAOF` `LASTSAVE` `SHUTDOWN [NOSAVE\|SAVE]` |
 | Server | `INFO` `MEMORY` `COMMAND` `CONFIG GET\|SET\|RESETSTAT\|REWRITE` `SLOWLOG` `TIME` `WAIT` `WAITAOF` |
 
-HyperLogLog values use the reference server's string format (sparse and dense encodings, cached count), byte for byte, so `GET`/`SET` and `DUMP`/`RESTORE` move them between servers. `RESTORE` accepts payloads from other servers in any RDB encoding (listpack, intset, quicklist, ...); `DUMP` writes RDB 11, which servers from 7.2 on load. `WAIT` returns 0 (no replicas); `WAITAOF` fsyncs the AOF and reports it.
+HyperLogLog values use the reference server's string format (sparse and dense encodings, cached count), byte for byte, so `GET`/`SET` and `DUMP`/`RESTORE` move them between servers. `RESTORE` accepts payloads from other servers in any RDB encoding (listpack, intset, quicklist, ...); `DUMP` writes RDB 11, which servers from 7.2 on load (RDB 12, for 7.4 on, for a hash with field TTLs). `WAIT` returns 0 (no replicas); `WAITAOF` fsyncs the AOF and reports it.
 
 Pipelining and inline commands are supported. Each command locks only the stripes of the keys it names, so clients working on different keys don't wait for each other; commands that span the keyspace (`KEYS`, `FLUSHALL`, `EXEC`, ...) take it exclusively. Type mismatches return `WRONGTYPE`, and collections that become empty are deleted, as clients expect.
 

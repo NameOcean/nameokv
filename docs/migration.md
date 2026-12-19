@@ -15,25 +15,26 @@ can't be loaded yet:
 
 | Data | How to find it on the old server |
 |---|---|
-| Hash fields with their own TTL (`HEXPIRE`, `HSETEX`; Redis 7.4+, Valkey 9.0+) | Redis: `INFO keyspace`, a `subexpiry=` count above 0; Valkey: `HTTL` on the hashes that use them |
-| Set members with their own TTL (Redis 8.12) | as above (`subexpiry=`) |
+| Set members with their own TTL (Redis 8.12) | `INFO keyspace`: a `subexpiry=` count above 0 (it counts hashes with field TTLs too, which load) |
 | Arrays (Redis 8.8+), roaring bitmaps (8.12), path hashes (Valkey 9.2) | `redis-cli --scan --type <type> \| head` |
 | Stream entries given back with `XNACK` (Redis 8.8+) | `XPENDING`: entries no consumer owns |
 | Server-side functions | `FUNCTION LIST` |
 | Module data (vector sets, JSON, search, ...) | `MODULE LIST`, and `redis-cli --scan --type vectorset \| head` for vector sets |
 
 If one of these turns up, startup stops with a message naming it and the
-key (for example `unsupported in this version: hash fields with their own
-TTL (HEXPIRE, HSETEX) in key "sessions"`), and the file is left untouched.
-Field and member TTLs that have already passed are no obstacle: those
-fields are dropped while loading, as the old server would have expired
-them, and the startup log counts them. Module data is no obstacle either
+key (for example `unsupported in this version: set members with their own
+TTL in key "sessions"`), and the file is left untouched.
+Hash fields with their own TTL load, deadlines included (since 0.2). Set
+member TTLs that have already passed are no obstacle: those members are
+dropped while loading, as the old server would have expired them, and the
+startup log counts them (as it counts hash fields that expired before
+loading). Module data is no obstacle either
 when it is empty (a module loaded but unused) or its module marks it as
 safe to drop.
 
 Also check the old server's commands against
-[commands.md](commands.md): the usual gaps are `SORT`, `FUNCTION`/`FCALL`,
-geo commands, `CLIENT TRACKING` and `MONITOR`.
+[commands.md](commands.md): the usual gaps are `FUNCTION`/`FCALL`,
+`CLIENT TRACKING` and `MONITOR`.
 
 ## 2. Check the configuration
 

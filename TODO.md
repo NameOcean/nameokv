@@ -997,14 +997,37 @@ within days.
 onto NameoKV (`valkey/valkey:9`, RDB 80), and a week of watching the
 fleet on 0.1.3, with what both turn up fixed here.
 
-**v0.2.0: hash field TTLs.**
-1. `HEXPIRE` family, `HSETEX`/`HGETEX` with expiry, RDB types 22-25 with
-   live TTLs (loading refuses those today), the `hexpire`, `hexpired` and
-   `hpersist` events. Redis 7.4+ clients use them. Medium to large; needs a
-   decision on writing RDB 12 when field TTLs exist.
-2. Memory per string key, the rest (Task C item 7).
-3. Small missing commands, as time allows: `SORT`/`SORT_RO`, `GEO*`
-   (`LCS`, `MSETEX`, `DELEX`, `DIGEST` moved to 0.1.3).
+**v0.2.0: hash field TTLs.** Scope done 2026-12-19; to release: the
+checks of item 4, then the release commit and the tag on the user's word.
+1. [x] Hash field TTLs (`300fe1a`): `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+   `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`,
+   `HPERSIST`, `HSETEX`/`HGETEX` deadlines; lazy and background expiry
+   (`hexpired`, `del` for an emptied hash); `INFO` `subexpiry` and
+   `expired_subkeys`. RDB types 22-25 and Valkey 9 hashes load live TTLs.
+   Decided: a snapshot (or `DUMP`) holding field TTLs is written as RDB
+   12 (types 24/25), which Redis 7.4+ reads; without them it stays RDB 11
+   for 7.2. `compat/diff/hashttl.txt`, events and `scripts/rdb_compat.py`
+   against Redis 8.6.2: 0 differences, both ways.
+2. [x] Memory per key, part 2 (`12b0909`): the expiry index keeps 8 bytes
+   a key (deadline ms + top 24 bits of the key's hash; the key is found
+   again through the table's slots) instead of a copy of the key. Laptop
+   2M keys of 32 B with `EX`: 193.5 -> 123.0 B/key `used_memory` (Redis
+   8.6 108.1); without TTL unchanged (103.5; Redis 94.1). Not done:
+   `Entry` 40 -> 32 B (one u64 for a ms deadline and a 24-bit access
+   stamp, as Redis does): deadlines past ~34 years from startup would need
+   a side table and every `expires_at()` caller would move to a `Part`
+   API; not worth it in this release. hizir RSS: see item 4.
+3. [x] `SORT`/`SORT_RO` (`0829add`) and every `GEO*` command
+   (`c18303b`), ported from upstream (geohash, search boxes, order of
+   unsorted replies, distances). On the way: doubles in replies now go
+   through a port of upstream's `d2string`/fpconv (Grisu2), e.g. `1e-7`
+   and `1.5e+300` instead of long decimals; 400k random doubles and 2.3k
+   random GEO commands identical to Redis 8.6. Decoded latitudes depend
+   on FMA contraction, which upstream gets from the compiler on aarch64
+   and not on x86-64; NameoKV does the same per architecture.
+4. [ ] Before the tag: hizir `memory` workload (strings with `EX` added),
+   `Fuzz and soak` run 50471803374 (new seeds with field TTLs), a 24-hour
+   soak on hizir of the release build (run 50471806509).
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
