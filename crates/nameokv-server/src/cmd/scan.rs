@@ -82,6 +82,7 @@ pub(super) fn scan(s: &mut dyn Keys, a: &Args) -> Frame {
 
 pub(super) fn hscan(s: &mut dyn Keys, a: &Args) -> Frame {
     let o = tri!(options(a, 2, b"HSCAN"));
+    super::hash::expire_fields(s, &a[1]);
     let Some(h) = tri!(lookup(s, &a[1], Value::as_hash_mut)) else {
         return reply(0, vec![]);
     };

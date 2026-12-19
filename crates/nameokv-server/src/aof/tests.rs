@@ -625,6 +625,77 @@ fn logs_conditional_expiries() {
 }
 
 #[test]
+fn logs_field_deadlines_as_absolute_effects() {
+    use crate::cmd::{self, Outcome};
+    use crate::config::Config;
+    use crate::db::{Db, Value};
+    use crate::pubsub::Client;
+    use nameokv_protocol::Frame;
+
+    let tmp = TempDir::new("fieldttl");
+    let config = Config {
+        dir: tmp.0.clone(),
+        appendonly: true,
+        ..Config::in_memory()
+    };
+    let db = Db::with_config(config.clone());
+    crate::persist::load_on_startup(&db).unwrap();
+    let (mut client, _inbox) = Client::new(db.hub().clone());
+    let mut run = |parts: &[&str]| {
+        let frame = Frame::Array(parts.iter().map(|p| Frame::bulk(p.as_bytes())).collect());
+        match cmd::execute(frame, &db, &mut client) {
+            Outcome::Reply(f) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    run(&[
+        "HSET", "h", "a", "1", "b", "2", "c", "3", "d", "4", "EX", "x",
+    ]);
+    // Only b gets one: a's NX fails later, z doesn't exist.
+    run(&["HEXPIRE", "h", "1000", "FIELDS", "2", "b", "z"]);
+    run(&["HEXPIRE", "h", "2000", "NX", "FIELDS", "2", "a", "b"]);
+    // Nothing changes: not logged.
+    run(&["HEXPIRE", "h", "10", "NX", "FIELDS", "1", "b"]);
+    run(&["HPERSIST", "h", "FIELDS", "1", "c"]);
+    // A past deadline is logged as the HDEL it did.
+    run(&["HPEXPIRE", "h", "0", "FIELDS", "1", "d"]);
+    // HSETEX and HGETEX: a relative deadline becomes PXAT; a field named
+    // EX is no option.
+    run(&["HSETEX", "h", "PX", "3000000", "FIELDS", "1", "EX", "v"]);
+    run(&["HGETEX", "h", "EX", "4000", "FIELDS", "1", "c"]);
+    run(&["HSETEX", "t", "EX", "1", "FIELDS", "1", "f", "v"]);
+    db.persistence().aof().unwrap().flush().unwrap();
+    let text =
+        String::from_utf8(fs::read(tmp.0.join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap())
+            .unwrap();
+    assert_eq!(text.matches("HPEXPIREAT").count(), 2, "{text}");
+    assert!(
+        !text.contains("HEXPIRE\r\n") && !text.contains("NX"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("HPERSIST") && !text.contains("\r\nz\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("HDEL\r\n$1\r\nh\r\n$1\r\nd\r\n"), "{text}");
+    assert_eq!(text.matches("PXAT").count(), 3, "{text}");
+    let deadlines = |ks: &mut crate::db::Keyspace| match &ks.db(0).get(b"h").unwrap().value {
+        Value::Hash(h) => ["a", "b", "c", "d", "EX"].map(|f| h.ttl(f.as_bytes())),
+        other => panic!("{other:?}"),
+    };
+    let want = deadlines(&mut db.lock());
+    assert!(want[..2].iter().all(Option::is_some) && want[3].is_none());
+    drop(db);
+    // Wait past t's one-second deadline: replay drops it.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (mut ks, _) = load(&tmp.0.join("appendonlydir"), "appendonly.aof", 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(deadlines(&mut ks), want, "the deadlines survive a replay");
+    assert!(ks.db(0).get(b"t").is_none());
+}
+
+#[test]
 fn upgrades_a_single_file_aof() {
     // Plain commands, as written by servers before 7.0.
     let tmp = TempDir::new("legacy");

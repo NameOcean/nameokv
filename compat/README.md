@@ -40,13 +40,13 @@ and `XTRIM` and no consumer groups, so it passes since streams landed.
 CI runs every suite on each push (`.github/workflows/ci.yml`) and every
 one must pass.
 
-Stream replies (consumer groups included), the EXPIRE options and the
-Redis 8.4 string commands are also compared byte for byte with the
-reference server, in RESP2 and RESP3:
+Stream replies (consumer groups included), the EXPIRE options, the
+Redis 8.4 string commands and hash field TTLs are also compared byte for
+byte with the reference server, in RESP2 and RESP3:
 
     redis-server --port 6379 --save "" &
     target/release/nameokv-server --port 6390 --save "" &
-    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt compat/diff/groups.txt compat/diff/expire.txt compat/diff/strings.txt
+    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt compat/diff/groups.txt compat/diff/expire.txt compat/diff/strings.txt compat/diff/hashttl.txt
 
 Keyspace notifications are compared the same way: the events each command
 publishes, and their order.

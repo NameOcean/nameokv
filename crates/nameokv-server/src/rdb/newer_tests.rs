@@ -6,7 +6,8 @@
 
 use super::decode::{MODULE_CHARS, meta_class_name, module_name};
 use super::*;
-use crate::db::Value;
+use crate::db::{Entry, Keyspace, Value};
+use crate::dict::Dict;
 use crate::stream::StreamId;
 
 fn len(out: &mut Vec<u8>, n: u64) {
@@ -141,10 +142,12 @@ fn restores_redis_8_6_dumps() {
 }
 
 #[test]
-fn refuses_live_field_ttls_naming_the_key() {
-    let what = unsupported(include_bytes!("fixtures/redis-8.6-field-ttl.rdb"));
-    assert!(what.contains("hash fields with their own TTL"), "{what}");
-    assert!(what.contains("in key \"sessions\""), "{what}");
+fn loads_live_field_ttls() {
+    let (mut ks, _) = read(include_bytes!("fixtures/redis-8.6-field-ttl.rdb"), 16).unwrap();
+    match &ks.db(0).get(b"sessions").expect("sessions").value {
+        Value::Hash(h) => assert!(h.ttl_count() > 0, "{h:?}"),
+        other => panic!("{other:?}"),
+    }
 
     // A listpack hash with a TTL in 2100, as a DUMP payload.
     let mut v = vec![TYPE_HASH_LISTPACK_EX];
@@ -153,10 +156,53 @@ fn refuses_live_field_ttls_naming_the_key() {
         &mut v,
         &lp(&[b"a", b"1", b"0", b"b", b"2", b"4102444800000"]),
     );
-    match restore(&payload(&v, 12)) {
-        Err(RestoreError::Unsupported(what)) => assert!(what.contains("TTL"), "{what}"),
-        other => panic!("{other:?}"),
+    let Value::Hash(h) = restore(&payload(&v, 12)).unwrap() else {
+        panic!("hash")
+    };
+    assert_eq!((h.ttl(b"a"), h.ttl(b"b")), (None, Some(4102444800000)));
+    // Our own DUMP of it is the same bytes.
+    assert_eq!(dump(&Value::Hash(h)), payload(&v, 12));
+}
+
+#[test]
+fn field_ttls_round_trip() {
+    let far = 4102444800000u64;
+    for packed in [true, false] {
+        let mut h = Dict::from_pairs(
+            (0..if packed { 3 } else { 600 })
+                .map(|i| (format!("f{i}").into_bytes(), b"v".to_vec()))
+                .collect(),
+        );
+        assert_eq!(h.is_packed(), packed);
+        h.set_ttl(b"f1", far);
+        h.set_ttl(b"f2", far + 5);
+        let value = Value::Hash(h.clone());
+        let back = restore(&dump(&value)).unwrap();
+        let Value::Hash(b) = &back else { panic!() };
+        assert_eq!(*b, h);
+        assert_eq!((b.ttl(b"f0"), b.ttl(b"f2")), (None, Some(far + 5)));
+
+        let mut ks = Keyspace::new(16);
+        ks.db(0).set(b"h".to_vec(), Entry::new(value.clone()));
+        ks.db(0)
+            .set(b"s".to_vec(), Entry::new(Value::Str(b"x".to_vec().into())));
+        let mut out = Vec::new();
+        write(&ks, &mut out).unwrap();
+        assert_eq!(&out[..9], b"REDIS0012");
+        let (mut ks, _) = read(&out, 16).unwrap();
+        match &ks.db(0).get(b"h").unwrap().value {
+            Value::Hash(b) => assert_eq!(*b, h),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ks.db(0).field_expiring_count(), 1);
     }
+    // Without field deadlines a file stays at RDB 11.
+    let mut ks = Keyspace::new(16);
+    ks.db(0)
+        .set(b"s".to_vec(), Entry::new(Value::Str(b"x".to_vec().into())));
+    let mut out = Vec::new();
+    write(&ks, &mut out).unwrap();
+    assert_eq!(&out[..9], b"REDIS0011");
 }
 
 /// A hash with field TTLs in Valkey's form (type 22 from RDB 80 on).
@@ -193,11 +239,14 @@ fn reads_valkey_9_files() {
         assert_eq!(hash(&mut ks, "h"), kv(&[("keep", "1")]));
     }
 
-    // A live field TTL refuses the file, naming the key.
+    // A live field TTL is kept.
     let mut live = vec![VALKEY_TYPE_HASH_2, 3, b'k', b'e', b'y'];
     live.extend(&valkey_hash(&[("f", "v", 4102444800000)])[1..]);
-    let what = unsupported(&file(b"VALKEY080", &live));
-    assert!(what.contains("TTL") && what.contains("\"key\""), "{what}");
+    let (mut ks, _) = read(&file(b"VALKEY080", &live), 16).unwrap();
+    match &ks.db(0).get(b"key").unwrap().value {
+        Value::Hash(h) => assert_eq!(h.ttl(b"f"), Some(4102444800000)),
+        other => panic!("{other:?}"),
+    }
 
     // Valkey 9.2's path hashes are a type NameoKV doesn't have.
     let what = unsupported(&file(
@@ -246,10 +295,10 @@ fn restores_valkey_9_dumps() {
     // Read as Redis's type 22 (pre-GA table hash), these bytes are not a hash.
     assert!(restore(&payload(&v, 12)).is_err());
     let live = valkey_hash(&[("a", "1", 4102444800000)]);
-    assert!(matches!(
-        restore(&payload(&live, 80)),
-        Err(RestoreError::Unsupported(_))
-    ));
+    let Value::Hash(h) = restore(&payload(&live, 80)).unwrap() else {
+        panic!("hash")
+    };
+    assert_eq!(h.ttl(b"a"), Some(4102444800000));
 }
 
 /// An empty type 27 stream with one group whose PEL holds `nacked`

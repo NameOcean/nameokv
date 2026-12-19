@@ -112,8 +112,16 @@ struct Encoded {
 /// The file cut into pieces: header and AUX fields, then per database
 /// its SELECTDB/RESIZEDB and one piece per stripe, then EOF.
 fn pieces(ks: Keyspace, now: Instant) -> io::Result<Vec<Piece>> {
+    let dbs = ks.into_parts();
+    // Field deadlines need the types of RDB 12; files without them stay
+    // readable by older servers.
+    let version = if dbs.iter().flatten().any(|p| p.field_expiring_count() > 0) {
+        FIELD_TTL_VERSION
+    } else {
+        WRITE_VERSION
+    };
     let mut w = Enc { out: Vec::new() };
-    w.bytes(format!("REDIS{WRITE_VERSION:04}").as_bytes())?;
+    w.bytes(format!("REDIS{version:04}").as_bytes())?;
     let aux: [(&str, String); 5] = [
         ("redis-ver", "7.2.4".into()),
         ("redis-bits", "64".into()),
@@ -127,7 +135,7 @@ fn pieces(ks: Keyspace, now: Instant) -> io::Result<Vec<Piece>> {
         w.string(value.as_bytes())?;
     }
     let mut pieces = Vec::new();
-    for (index, parts) in ks.into_parts().into_iter().enumerate() {
+    for (index, parts) in dbs.into_iter().enumerate() {
         let (keys, expiring) = parts
             .iter()
             .map(|p| p.live_counts(now))
@@ -288,6 +296,8 @@ fn value_type(value: &Value) -> u8 {
             Some((false, _)) => TYPE_SET_LISTPACK,
             None => TYPE_SET,
         },
+        Value::Hash(h) if h.ttl_count() > 0 && h.is_packed() => TYPE_HASH_LISTPACK_EX,
+        Value::Hash(h) if h.ttl_count() > 0 => TYPE_HASH_METADATA,
         Value::Hash(h) if h.is_packed() => TYPE_HASH_LISTPACK,
         Value::Hash(_) => TYPE_HASH,
         Value::ZSet(z) if z.is_packed() => TYPE_ZSET_LISTPACK,
@@ -314,6 +324,30 @@ fn write_value<S: Sink>(w: &mut Enc<S>, value: &Value) -> io::Result<()> {
                 }
             }
         },
+        Value::Hash(hash) if hash.ttl_count() > 0 => {
+            let min = hash.min_ttl().expect("has deadlines");
+            w.bytes(&min.to_le_bytes())?;
+            if hash.is_packed() {
+                // Triples: field, value, deadline or 0.
+                let ttls: Vec<Vec<u8>> = hash
+                    .iter_ttl()
+                    .map(|(_, _, at)| at.unwrap_or(0).to_string().into_bytes())
+                    .collect();
+                let items = hash
+                    .iter()
+                    .zip(&ttls)
+                    .flat_map(|((f, v), t)| [f, v, t.as_slice()]);
+                w.string(&packed::encode_listpack(items))?;
+            } else {
+                // Per field 0, or 1 + its distance from the soonest.
+                w.len(hash.len() as u64)?;
+                for (field, value, at) in hash.iter_ttl() {
+                    w.len(at.map_or(0, |at| at - min + 1))?;
+                    w.string(field)?;
+                    w.string(value)?;
+                }
+            }
+        }
         Value::Hash(hash) if hash.is_packed() => {
             let items = hash.iter().flat_map(|(f, v)| [f, v]);
             w.string(&packed::encode_listpack(items))?;
@@ -476,7 +510,12 @@ pub fn dump(value: &Value) -> Vec<u8> {
     // Writing to a Vec can't fail.
     let _ = w.byte(value_type(value));
     let _ = write_value(&mut w, value);
-    let _ = w.bytes(&(WRITE_VERSION as u16).to_le_bytes());
+    let version = if value.has_field_ttls() {
+        FIELD_TTL_VERSION
+    } else {
+        WRITE_VERSION
+    };
+    let _ = w.bytes(&(version as u16).to_le_bytes());
     let crc = crc64::update(0, &w.out);
     w.out.extend_from_slice(&crc.to_le_bytes());
     w.out

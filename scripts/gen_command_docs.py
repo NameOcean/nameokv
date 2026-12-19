@@ -20,8 +20,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PARTIAL = {
     "AUTH": "Only the default user (`requirepass`); there are no ACL users.",
     "HELLO": "`AUTH` accepts only the default user (no ACL users).",
-    "HSETEX": "No hash-field TTLs: `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL` return an error; `FNX`/`FXX` work.",
-    "HGETEX": "No hash-field TTLs: only `PERSIST` (a no-op) is accepted.",
     "XADD": "No `IDMP`/`IDMPAUTO` (idempotent producers, Redis 8.6) and no `KEEPREF`/`DELREF`/`ACKED` (Redis 8.2).",
     "XTRIM": "No `KEEPREF`/`DELREF`/`ACKED` (Redis 8.2).",
     "XREADGROUP": "No `CLAIM` option (Redis 8.4).",

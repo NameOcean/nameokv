@@ -247,6 +247,10 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
                 "rejected_connections:{}",
                 stats.rejected_connections.load(Ordering::Relaxed)
             ));
+            line(format!(
+                "expired_subkeys:{}",
+                crate::dict::EXPIRED_FIELDS.load(Ordering::Relaxed)
+            ));
             line(format!("expired_keys:{expired}"));
             line(format!("evicted_keys:{}", ks.evicted));
             line(format!("keyspace_hits:{hits}"));
@@ -317,9 +321,10 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
             line("# Keyspace".into());
             for (i, s) in ks.iter().filter(|(_, s)| !s.is_empty()) {
                 line(format!(
-                    "db{i}:keys={},expires={},avg_ttl=0,subexpiry=0",
+                    "db{i}:keys={},expires={},avg_ttl=0,subexpiry={}",
                     s.len(),
-                    s.expiring_count()
+                    s.expiring_count(),
+                    s.field_expiring_count()
                 ));
             }
         }

@@ -680,6 +680,13 @@ fn wrote(name: &[u8], a: &Args, reply: &Frame) -> bool {
         (b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT", Frame::Integer(0)) => false,
         // Nothing set or deleted.
         (b"MSETEX" | b"DELEX", Frame::Integer(0)) => false,
+        // No field's deadline changed.
+        (
+            b"HEXPIRE" | b"HPEXPIRE" | b"HEXPIREAT" | b"HPEXPIREAT" | b"HPERSIST",
+            Frame::Array(items),
+        ) => items
+            .iter()
+            .any(|i| matches!(i, Frame::Integer(1) | Frame::Integer(2))),
         _ => !is_plain_read(name, a),
     }
 }
@@ -694,7 +701,7 @@ fn is_plain_read(name: &[u8], a: &Args) -> bool {
             .any(|o| words.iter().any(|w| o.eq_ignore_ascii_case(w)))
     };
     match name {
-        b"HGETEX" => !has(&[b"EX", b"PX", b"EXAT", b"PXAT"]),
+        b"HGETEX" => !has(&[b"EX", b"PX", b"EXAT", b"PXAT", b"PERSIST"]),
         b"BITFIELD" => !has(&[b"SET", b"INCRBY"]),
         b"XGROUP" => a[1].eq_ignore_ascii_case(b"HELP"),
         _ => false,
@@ -831,6 +838,15 @@ fn dispatch(
         b"HGETDEL" => arity(a, 5, ANY, |a| hash::hgetdel(s, a)),
         b"HGETEX" => arity(a, 5, ANY, |a| hash::hgetex(s, a)),
         b"HRANDFIELD" => arity(a, 2, ANY, |a| hash::hrandfield(s, a)),
+        b"HEXPIRE" => arity(a, 6, ANY, |a| hash::hexpire(s, a, 1000, unix_ms())),
+        b"HPEXPIRE" => arity(a, 6, ANY, |a| hash::hexpire(s, a, 1, unix_ms())),
+        b"HEXPIREAT" => arity(a, 6, ANY, |a| hash::hexpire(s, a, 1000, 0)),
+        b"HPEXPIREAT" => arity(a, 6, ANY, |a| hash::hexpire(s, a, 1, 0)),
+        b"HTTL" => arity(a, 5, ANY, |a| hash::httl(s, a, hash::TtlForm::Secs)),
+        b"HPTTL" => arity(a, 5, ANY, |a| hash::httl(s, a, hash::TtlForm::Ms)),
+        b"HEXPIRETIME" => arity(a, 5, ANY, |a| hash::httl(s, a, hash::TtlForm::AtSecs)),
+        b"HPEXPIRETIME" => arity(a, 5, ANY, |a| hash::httl(s, a, hash::TtlForm::AtMs)),
+        b"HPERSIST" => arity(a, 5, ANY, |a| hash::hpersist(s, a)),
 
         // lists
         b"LPUSH" => arity(a, 3, ANY, |a| list::push(s, a, true, false)),
@@ -928,6 +944,9 @@ fn dispatch(
 fn aof_entries(name: &[u8], args: &Args, reply: &Frame) -> Vec<Vec<Vec<u8>>> {
     match name {
         b"XREADGROUP" | b"XCLAIM" | b"XAUTOCLAIM" => xgroup::take_effects(),
+        // What each field's condition let through: the deadlines set, and
+        // the fields a past deadline deleted.
+        b"HPEXPIREAT" | b"HEXPIREAT" => hash::hexpire_effects(args, reply),
         _ => aof_entry(name, args, reply).into_iter().collect(),
     }
 }
@@ -1009,6 +1028,17 @@ fn normalize_relative_expiry(args: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<&'s
         Some(at.to_string().into_bytes())
     };
     match name {
+        // Only with enough arguments, so an arity error names the command.
+        b"HEXPIRE" | b"HPEXPIRE" | b"HEXPIREAT" if args.len() >= 6 => {
+            let unit = if name == b"HPEXPIRE" { 1 } else { 1000 };
+            let base = if name == b"HEXPIREAT" { 0 } else { unix_ms() };
+            if let Some(at) = hash::absolute_deadline(&args[2], unit, base) {
+                args[0] = b"HPEXPIREAT".to_vec();
+                args[2] = at;
+                return Some(b"HPEXPIREAT");
+            }
+        }
+        b"HSETEX" | b"HGETEX" => hash::normalize_expiry(args, name == b"HSETEX"),
         b"EXPIRE" | b"PEXPIRE" if args.len() >= 3 => {
             let unit = if name == b"EXPIRE" { 1000 } else { 1 };
             if let Some(at) = absolute(&args[2], unit) {
@@ -1110,7 +1140,7 @@ const WRITE_COMMANDS: &[&[u8]] = &[
     b"DEL", b"UNLINK", b"MOVE", b"SWAPDB", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
     b"RENAME", b"RENAMENX", b"COPY", b"RESTORE",
     b"HSET", b"HMSET", b"HSETNX", b"HSETEX", b"HDEL", b"HINCRBY", b"HINCRBYFLOAT",
-    b"HGETDEL", b"HGETEX",
+    b"HGETDEL", b"HGETEX", b"HEXPIRE", b"HPEXPIRE", b"HEXPIREAT", b"HPEXPIREAT", b"HPERSIST",
     b"LPUSH", b"RPUSH", b"LPUSHX", b"RPUSHX", b"LPOP", b"RPOP", b"LSET", b"LTRIM",
     b"LREM", b"LINSERT", b"LMOVE", b"RPOPLPUSH",
     b"SADD", b"SREM", b"SPOP", b"SMOVE", b"SINTERSTORE", b"SUNIONSTORE", b"SDIFFSTORE",

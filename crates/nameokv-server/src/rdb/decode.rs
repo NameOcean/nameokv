@@ -274,11 +274,11 @@ impl<'a> Reader<'a> {
                         ),
                         t => Some(t),
                     };
-                    if self.keep(at, HASH_FIELD_TTL)? {
-                        pairs.push((field, value));
+                    if self.live_field(at) {
+                        pairs.push((field, value, at));
                     }
                 }
-                Value::Hash(Dict::from_pairs(pairs))
+                Value::Hash(Dict::from_triples(pairs))
             }
             TYPE_HASH_LISTPACK_EX_PRE_GA | TYPE_HASH_LISTPACK_EX => {
                 // [min TTL] a listpack of (field, value, absolute TTL or 0).
@@ -292,11 +292,12 @@ impl<'a> Reader<'a> {
                 let mut pairs = Vec::with_capacity(items.len() / 3);
                 let mut it = items.into_iter();
                 while let (Some(f), Some(v), Some(t)) = (it.next(), it.next(), it.next()) {
-                    if self.keep(ttl_item(&t)?, HASH_FIELD_TTL)? {
-                        pairs.push((f.into_bytes(), v.into_bytes()));
+                    let at = ttl_item(&t)?;
+                    if self.live_field(at) {
+                        pairs.push((f.into_bytes(), v.into_bytes(), at));
                     }
                 }
-                Value::Hash(Dict::from_pairs(pairs))
+                Value::Hash(Dict::from_triples(pairs))
             }
             TYPE_SET_LISTPACK_EX => {
                 // Min TTL, then a listpack of (member, absolute TTL or 0).
@@ -397,11 +398,11 @@ impl<'a> Reader<'a> {
                                 .map_err(|_| RdbError::Corrupt("hash field TTL out of range"))?,
                         ),
                     };
-                    if self.keep(at, HASH_FIELD_TTL)? {
-                        pairs.push((field, value));
+                    if self.live_field(at) {
+                        pairs.push((field, value, at));
                     }
                 }
-                Ok(Value::Hash(Dict::from_pairs(pairs)))
+                Ok(Value::Hash(Dict::from_triples(pairs)))
             }
             other => Err(RdbError::Unsupported(type_name(other, self.family))),
         }
@@ -411,6 +412,18 @@ impl<'a> Reader<'a> {
     /// (unix ms): one already past is dropped, as the reference server
     /// expires it at once; a live one can't be kept yet, so the key is
     /// refused (`what` says what it is).
+    /// Whether to load a hash field whose own deadline is `at` (unix ms):
+    /// not one already past, as the reference server expires it at once.
+    fn live_field(&mut self, at: Option<u64>) -> bool {
+        match at {
+            Some(at) if at <= self.now_ms => {
+                self.expired_fields += 1;
+                false
+            }
+            _ => true,
+        }
+    }
+
     fn keep(&mut self, at: Option<u64>, what: &str) -> R<bool> {
         match at {
             None => Ok(true),
@@ -801,7 +814,6 @@ fn parse_score(bytes: &[u8]) -> R<f64> {
     Ok(v)
 }
 
-const HASH_FIELD_TTL: &str = "hash fields with their own TTL (HEXPIRE, HSETEX)";
 const SET_MEMBER_TTL: &str = "set members with their own TTL";
 
 /// A field or member TTL in a listpack: 0 for none.

@@ -332,16 +332,157 @@ fn hsetex_without_field_ttls() {
     assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(2));
     assert_eq!(
         set(&["HSETEX", "h", "FIELDS", "2", "a", "1"]),
-        wrong_args(b"HSETEX")
+        Frame::error("ERR wrong number of arguments")
     );
     assert_eq!(
         set(&["HSETEX", "h", "BOGUS", "FIELDS", "1", "a", "1"]),
-        syntax_error()
+        Frame::error("ERR unknown argument: BOGUS")
+    );
+}
+
+#[test]
+fn hash_field_ttls() {
+    let db = Db::new();
+    let ints = |v: &[i64]| Frame::Array(v.iter().map(|&n| Frame::Integer(n)).collect());
+    run(&db, &["HSET", "h", "a", "1", "b", "2", "c", "3"]);
+    assert_eq!(
+        run(&db, &["HEXPIRE", "h", "100", "FIELDS", "2", "a", "x"]),
+        ints(&[1, -2])
+    );
+    let encoding = run(&db, &["OBJECT", "ENCODING", "h"]);
+    assert!(
+        encoding == bulk("listpackex") || encoding == bulk("hashtable"),
+        "{encoding:?}"
+    );
+    assert_eq!(
+        run(&db, &["HTTL", "h", "FIELDS", "3", "a", "b", "x"]),
+        ints(&[100, -1, -2])
+    );
+    assert_eq!(
+        run(&db, &["HEXPIRE", "nokey", "100", "FIELDS", "2", "a", "b"]),
+        ints(&[-2, -2])
+    );
+    // Conditions; no deadline counts as an infinite one.
+    assert_eq!(
+        run(&db, &["HEXPIRE", "h", "50", "NX", "FIELDS", "2", "a", "b"]),
+        ints(&[0, 1])
+    );
+    assert_eq!(
+        run(&db, &["HEXPIRE", "h", "200", "GT", "FIELDS", "2", "a", "c"]),
+        ints(&[1, 0])
+    );
+    assert_eq!(
+        run(&db, &["HEXPIRE", "h", "10", "LT", "FIELDS", "1", "c"]),
+        ints(&[1])
+    );
+    assert_eq!(
+        run(&db, &["HEXPIRE", "h", "10", "XX", "GT", "FIELDS", "1", "c"]),
+        Frame::error("ERR Multiple condition flags specified")
+    );
+    // HSET drops a deadline, HINCRBY keeps it.
+    run(&db, &["HSET", "h", "c", "4"]);
+    run(&db, &["HINCRBY", "h", "a", "1"]);
+    assert_eq!(
+        run(&db, &["HTTL", "h", "FIELDS", "2", "a", "c"]),
+        ints(&[200, -1])
+    );
+    assert_eq!(
+        run(&db, &["HPERSIST", "h", "FIELDS", "3", "a", "c", "x"]),
+        ints(&[1, -1, -2])
+    );
+    // A deadline already past deletes, and the key with the last field.
+    assert_eq!(
+        run(&db, &["HPEXPIREAT", "h", "1", "FIELDS", "3", "a", "b", "c"]),
+        ints(&[2, 2, 2])
+    );
+    assert_eq!(run(&db, &["EXISTS", "h"]), Frame::Integer(0));
+    assert_eq!(
+        run(
+            &db,
+            &["HPEXPIREAT", "h", "70368744177664", "FIELDS", "1", "a"]
+        ),
+        Frame::error("ERR invalid expire time in 'hpexpireat' command")
+    );
+    assert_eq!(
+        run(&db, &["HEXPIRE", "h", "-1", "FIELDS", "1", "a"]),
+        Frame::error("ERR invalid expire time, must be >= 0")
+    );
+
+    // HSETEX with a deadline, KEEPTTL, and without (drops it).
+    assert_eq!(
+        run(
+            &db,
+            &[
+                "HSETEX", "h", "EX", "100", "FIELDS", "2", "a", "1", "b", "2"
+            ]
+        ),
+        Frame::Integer(1)
+    );
+    run(&db, &["HSETEX", "h", "FIELDS", "1", "a", "9"]);
+    run(&db, &["HSETEX", "h", "KEEPTTL", "FIELDS", "1", "b", "9"]);
+    assert_eq!(
+        run(&db, &["HTTL", "h", "FIELDS", "2", "a", "b"]),
+        ints(&[-1, 100])
+    );
+    // HGETEX sets, drops, and deletes with a past deadline.
+    assert_eq!(
+        run(&db, &["HGETEX", "h", "PX", "5000", "FIELDS", "1", "a"]),
+        Frame::Array(vec![bulk("9")])
     );
     assert!(matches!(
-        set(&["HSETEX", "h", "EX", "10", "FIELDS", "1", "a", "1"]),
-        Frame::Error(_)
+        run(&db, &["HPTTL", "h", "FIELDS", "1", "a"]),
+        Frame::Array(v) if matches!(v[0], Frame::Integer(4900..=5000))
     ));
+    run(&db, &["HGETEX", "h", "PERSIST", "FIELDS", "1", "a"]);
+    assert_eq!(run(&db, &["HTTL", "h", "FIELDS", "1", "a"]), ints(&[-1]));
+
+    // A field whose deadline passes is gone for every command.
+    run(&db, &["HPEXPIRE", "h", "30", "FIELDS", "1", "b"]);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    assert_eq!(run(&db, &["HGET", "h", "b"]), Frame::Null);
+    assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(1));
+    run(&db, &["HPEXPIRE", "h", "30", "FIELDS", "1", "a"]);
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    assert_eq!(run(&db, &["HGETALL", "h"]), Frame::Array(vec![]));
+    assert_eq!(run(&db, &["EXISTS", "h"]), Frame::Integer(0));
+}
+
+#[test]
+fn hash_field_ttls_are_swept() {
+    let db = Db::new();
+    run(&db, &["HSET", "h", "a", "1", "b", "2"]);
+    run(&db, &["HSET", "g", "a", "1"]);
+    run(&db, &["HPEXPIRE", "h", "20", "FIELDS", "1", "a"]);
+    run(&db, &["HPEXPIRE", "g", "20", "FIELDS", "1", "a"]);
+    run(&db, &["HPEXPIRE", "g", "100000", "FIELDS", "1", "a"]);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    db.lock().sweep_expired(100);
+    // Neither read: the sweeper took `h`'s field, and left `g` (its
+    // deadline moved).
+    let info = String::from_utf8(match run(&db, &["INFO", "keyspace"]) {
+        Frame::Bulk(b) => b,
+        other => panic!("{other:?}"),
+    })
+    .unwrap();
+    assert!(
+        info.contains("keys=2,expires=0,avg_ttl=0,subexpiry=1"),
+        "{info}"
+    );
+    assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(1));
+    assert_eq!(run(&db, &["HLEN", "g"]), Frame::Integer(1));
+    // RENAME and DEL keep the index right.
+    run(&db, &["RENAME", "g", "g2"]);
+    let info = match run(&db, &["INFO", "keyspace"]) {
+        Frame::Bulk(b) => String::from_utf8(b).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(info.contains("subexpiry=1"), "{info}");
+    run(&db, &["DEL", "g2"]);
+    let info = match run(&db, &["INFO", "keyspace"]) {
+        Frame::Bulk(b) => String::from_utf8(b).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(info.contains("subexpiry=0"), "{info}");
 }
 
 #[test]
@@ -2982,7 +3123,10 @@ fn hgetdel_and_hgetex() {
         Frame::Array(vec![bulk("2")])
     );
     assert_eq!(run(&db, &["HLEN", "h"]), Frame::Integer(1));
-    assert!(run(&db, &["HGETEX", "h", "EX", "100", "FIELDS", "1", "c"]).is_error());
+    assert_eq!(
+        run(&db, &["HGETEX", "h", "EX", "100", "FIELDS", "1", "c"]),
+        Frame::Array(vec![bulk("3")])
+    );
     assert_eq!(
         run(&db, &["HGETDEL", "h", "FIELDS", "1", "c"]),
         Frame::Array(vec![bulk("3")])
@@ -3003,6 +3147,7 @@ fn hash_commands_on_tables() {
     assert_eq!(run(&db, &["OBJECT", "ENCODING", "h"]), bulk("hashtable"));
     hashes();
     hsetex_without_field_ttls();
+    hash_field_ttls();
     random_members_and_fields();
     hgetdel_and_hgetex();
     scan_family();

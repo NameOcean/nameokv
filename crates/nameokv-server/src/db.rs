@@ -58,6 +58,11 @@ impl Value {
         }
     }
 
+    /// Whether this is a hash with field deadlines.
+    pub fn has_field_ttls(&self) -> bool {
+        matches!(self, Value::Hash(h) if h.ttl_count() > 0)
+    }
+
     /// The string's bytes as a `Vec`, to change in place (an inline
     /// string moves to a `Vec`).
     pub fn as_vec_mut(&mut self) -> Option<&mut Vec<u8>> {
@@ -201,6 +206,11 @@ pub struct Part {
     expiries: BTreeSet<(Instant, Vec<u8>)>,
     /// Keys deleted because their TTL passed.
     pub expired: u64,
+    /// Hashes with field deadlines: `(soonest deadline in Unix ms, key)`,
+    /// one per key, and the deadline each key is filed under. Kept by
+    /// [`Part::note_fields`]; the sweeper walks it in order.
+    field_expiries: BTreeSet<(u64, Vec<u8>)>,
+    field_expiry_of: HashMap<Vec<u8>, u64>,
 }
 
 impl std::fmt::Debug for Part {
@@ -317,6 +327,8 @@ impl Part {
 
     /// Inserts or replaces `key`, including its TTL.
     pub fn set(&mut self, key: Vec<u8>, mut entry: Entry) {
+        let fields = !self.field_expiry_of.is_empty() || entry.value.has_field_ttls();
+        let fkey = fields.then(|| key.clone());
         let at = entry.expires_at();
         if let Some(at) = at {
             self.expiries.insert((at, key.clone()));
@@ -345,11 +357,81 @@ impl Part {
                 self.map.push_new((crate::key::Key::from(key), entry));
             }
         }
+        if let Some(key) = fkey {
+            self.note_fields(&key);
+        }
     }
 
     /// Drops `key` from the map (not from `expiries`).
     fn unlink(&mut self, key: &[u8]) -> Option<Entry> {
+        if !self.field_expiry_of.is_empty() {
+            self.unfile_fields(key);
+        }
         self.map.remove(key).map(|(_, e)| e)
+    }
+
+    fn unfile_fields(&mut self, key: &[u8]) {
+        if let Some(at) = self.field_expiry_of.remove(key) {
+            self.field_expiries.remove(&(at, key.to_vec()));
+        }
+    }
+
+    /// Files `key` in the field-deadline index under its hash's soonest
+    /// field deadline, or takes it out when it has none (no such key, not
+    /// a hash, or no deadline left). Called after anything that may have
+    /// changed a hash's field deadlines.
+    pub fn note_fields(&mut self, key: &[u8]) {
+        let soonest = match self.entry(key) {
+            Some(Entry {
+                value: Value::Hash(h),
+                ..
+            }) => h.min_ttl(),
+            _ => None,
+        };
+        if self.field_expiry_of.get(key).copied() == soonest {
+            return;
+        }
+        self.unfile_fields(key);
+        if let Some(at) = soonest {
+            self.field_expiry_of.insert(key.to_vec(), at);
+            self.field_expiries.insert((at, key.to_vec()));
+        }
+    }
+
+    /// Hashes that have fields with a deadline (`INFO keyspace`
+    /// `subexpiry`).
+    pub fn field_expiring_count(&self) -> usize {
+        self.field_expiry_of.len()
+    }
+
+    /// Removes the fields whose deadline passed from up to `budget`
+    /// hashes (`hexpired`, then `del` for a hash left empty); returns how
+    /// many hashes it looked at.
+    pub fn sweep_expired_fields(&mut self, budget: usize, now_ms: u64) -> usize {
+        for done in 0..budget {
+            match self.field_expiries.first() {
+                Some((at, _)) if *at <= now_ms => {}
+                _ => return done,
+            }
+            let (_, key) = self.field_expiries.pop_first().expect("checked");
+            self.field_expiry_of.remove(&key);
+            // A key whose own TTL passed goes as a whole.
+            let Some(entry) = self.get_untouched(&key) else {
+                continue;
+            };
+            if let Value::Hash(h) = &mut entry.value {
+                if h.expire_fields(now_ms) > 0 {
+                    notify::event(notify::HASH, "hexpired", &key);
+                    if h.is_empty() {
+                        self.remove(&key);
+                        notify::event(notify::GENERIC, "del", &key);
+                        continue;
+                    }
+                }
+            }
+            self.note_fields(&key);
+        }
+        budget
     }
 
     /// Sets or clears the TTL of a live key. Returns false if the key does
@@ -450,6 +532,8 @@ impl Part {
     pub fn clear(&mut self) {
         self.map = Table::default();
         self.expiries.clear();
+        self.field_expiries.clear();
+        self.field_expiry_of.clear();
     }
 
     /// One SCAN step from `cursor`: live keys from about `count` keys'
@@ -1147,6 +1231,26 @@ impl Store {
                 left -= part.sweep_expired(left);
             }
         }
+        let now_ms = crate::clock::unix_now().as_millis() as u64;
+        let mut left = budget;
+        for part in self.parts_mut() {
+            if left == 0 {
+                return;
+            }
+            if part.field_expiring_count() > 0 {
+                left -= part.sweep_expired_fields(left, now_ms);
+            }
+        }
+    }
+
+    /// Hashes with field deadlines, in every stripe.
+    pub fn field_expiring_count(&self) -> usize {
+        self.parts().map(Part::field_expiring_count).sum()
+    }
+
+    /// See [`Part::note_fields`].
+    pub fn note_fields(&mut self, key: &[u8]) {
+        self.part_mut(key).note_fields(key)
     }
 
     /// Zeroes the hit, miss and expired counters (`CONFIG RESETSTAT`).
@@ -1154,6 +1258,7 @@ impl Store {
         for p in self.parts_mut() {
             (p.hits, p.misses, p.expired) = (0, 0, 0);
         }
+        crate::dict::EXPIRED_FIELDS.store(0, Ordering::Relaxed);
     }
 
     /// Totals of the hit, miss and expired counters.
@@ -1245,6 +1350,8 @@ pub trait Keys {
     fn remove(&mut self, key: &[u8]) -> bool;
     fn take(&mut self, key: &[u8]) -> Option<Entry>;
     fn remove_if_empty(&mut self, key: &[u8]);
+    /// See [`Part::note_fields`].
+    fn note_fields(&mut self, key: &[u8]);
     /// The whole database; `None` in a [`StripeView`]. Commands that need
     /// it (DBSIZE, KEYS, SCAN, ...) never run on one.
     fn whole(&mut self) -> Option<&mut Store>;
@@ -1282,6 +1389,9 @@ impl Keys for Store {
     fn remove_if_empty(&mut self, key: &[u8]) {
         Store::remove_if_empty(self, key)
     }
+    fn note_fields(&mut self, key: &[u8]) {
+        Store::note_fields(self, key)
+    }
     fn whole(&mut self) -> Option<&mut Store> {
         Some(self)
     }
@@ -1314,6 +1424,9 @@ impl Keys for StripeView<'_> {
     }
     fn remove_if_empty(&mut self, key: &[u8]) {
         self.part_mut(key).remove_if_empty(key)
+    }
+    fn note_fields(&mut self, key: &[u8]) {
+        self.part_mut(key).note_fields(key)
     }
     fn whole(&mut self) -> Option<&mut Store> {
         None
@@ -1725,7 +1838,7 @@ impl Keyspace {
 
     pub fn sweep_expired(&mut self, budget: usize) {
         for (i, store) in self.dbs.iter_mut().enumerate() {
-            if store.expiring_count() > 0 {
+            if store.expiring_count() > 0 || store.field_expiring_count() > 0 {
                 notify::in_db(i, || store.sweep_expired(budget));
             }
         }

@@ -15,8 +15,10 @@ and reads every key back from it. Then:
    same;
 2. an empty NameoKV gets every key by RESTORE of the server's DUMP payload,
    and again every key must read the same;
-3. a hash with a live field TTL (HEXPIRE) must stop NameoKV's startup with
-   an error naming the key, and RESTORE of it must fail the same way.
+3. hashes with live field TTLs (HEXPIRE) load from the file and by
+   RESTORE with the same deadlines;
+4. the other way: the server loads a file NameoKV saved with field TTLs
+   (RDB 12), and RESTOREs NameoKV's DUMP payloads, every key the same.
 
 --fixture-dir copies the dump.rdb files it made there (named after the
 server's RDB version) for unit tests. Exits 1 on any difference. Needs
@@ -249,7 +251,10 @@ def key_view(c, key):
     elif t == "zset":
         v = ok(c("ZRANGE", key, 0, -1, "WITHSCORES"))
     elif t == "hash":
-        v = sorted(pairs(ok(c("HGETALL", key))).items())
+        fields = sorted(pairs(ok(c("HGETALL", key))).items())
+        # Field deadlines, where the server has them (Redis 7.4+, Valkey 9).
+        at = c("HPEXPIRETIME", key, "FIELDS", len(fields), *(f for f, _ in fields))
+        v = (fields, None if isinstance(at, Error) else at)
     elif t == "stream":
         v = stream_view(c, key)
     else:
@@ -275,6 +280,19 @@ def dumps(c, dbs=(0, 3)):
             out[(db, key)] = (ok(c("DUMP", key)), ok(c("PEXPIRETIME", key)))
     ok(c("SELECT", 0))
     return out
+
+
+def restore_all(c, payloads):
+    failed = 0
+    for (db, key), (payload, at) in payloads.items():
+        ok(c("SELECT", db))
+        args = ["RESTORE", key, max(at, 0), payload, "REPLACE"] + (["ABSTTL"] if at > 0 else [])
+        r = c(*args)
+        if r != "OK":
+            failed += 1
+            print("  RESTORE %r: %s" % (key, r))
+    ok(c("SELECT", 0))
+    return failed == 0
 
 
 def compare(name, want, got):
@@ -332,12 +350,16 @@ def main():
         good_rdb = os.path.join(work, "good.rdb")
         shutil.copy(rdb, good_rdb)
 
-        # A hash with a live field TTL, which NameoKV must refuse.
+        # Hashes with live field TTLs (a listpack and a table).
         c("FLUSHALL")
         c("SET", "plain", "x")
         c("HSET", "h:live-ttl", "a", "1", "b", "2")
         ok(c("HEXPIRE", "h:live-ttl", 3600, "FIELDS", 1, "a"))
-        ttl_dump = ok(c("DUMP", "h:live-ttl"))
+        c("HSET", "h:live-ttl-big", *(x for i in range(1000) for x in ("f%d" % i, "v%d" % i)))
+        ok(c("HEXPIRE", "h:live-ttl-big", 3600, "FIELDS", 2, "f1", "f2"))
+        ok(c("HPEXPIRE", "h:live-ttl-big", 7200000, "FIELDS", 1, "f3"))
+        ttl_dumps = dumps(c)
+        ttl_want = snapshot(c)
         ok(c("SAVE"))
         ttl_rdb = os.path.join(work, "live-ttl.rdb")
         shutil.copy(rdb, ttl_rdb)
@@ -376,23 +398,43 @@ def main():
         good &= failed == 0
         good &= compare("DUMP/RESTORE", want, snapshot(c))
 
-        # 3. Field TTLs are refused, naming the key.
-        r = c("RESTORE", "h:live-ttl", 0, ttl_dump)
-        print("RESTORE of a hash with a field TTL:", r)
-        good &= isinstance(r, Error) and "TTL" in r
+        # 3. Field TTLs, by RESTORE.
+        ok(c("FLUSHALL"))
+        good &= restore_all(c, ttl_dumps)
+        good &= compare("field TTLs by DUMP/RESTORE", ttl_want, snapshot(c))
     finally:
         stop(n)
 
+    # 3. ... and from the file.
     tdir = os.path.join(work, "ttl")
     os.makedirs(tdir, exist_ok=True)
     shutil.copy(ttl_rdb, os.path.join(tdir, "dump.rdb"))
     port = free_port()
-    log = os.path.join(work, "ttl.log")
-    proc = subprocess.run([nameokv, "--port", str(port), "--dir", tdir, "--save", ""],
-                          capture_output=True, text=True, timeout=30)
-    msg = (proc.stdout + proc.stderr).strip().splitlines()
-    print("Startup on a file with a field TTL: exit %d, %s" % (proc.returncode, msg[-1:]))
-    good &= proc.returncode != 0 and any("h:live-ttl" in l for l in msg)
+    n = start([nameokv, "--port", str(port), "--dir", tdir, "--save", ""],
+              port, os.path.join(work, "ttl.log"))
+    try:
+        c = Conn(port)
+        good &= compare("field TTLs from the RDB file", ttl_want, snapshot(c))
+        # 4. The other way: NameoKV saves them, the server loads them.
+        ok(c("SAVE"))
+        ours = os.path.join(tdir, "dump.rdb")
+        print("NameoKV saved", rdb_version(ours))
+        back_dumps = dumps(c)
+    finally:
+        stop(n)
+    port = free_port()
+    shutil.copy(ours, os.path.join(src_dir, "dump.rdb"))
+    back = docker_command(a.docker, port, src_dir) if a.docker else [a.server, "--dir", src_dir]
+    src = start(back + ["--port", str(port), "--save", "", "--appendonly", "no"],
+                port, os.path.join(work, "source-back.log"))
+    try:
+        c = Conn(port)
+        good &= compare("source loading NameoKV's RDB", ttl_want, snapshot(c))
+        ok(c("FLUSHALL"))
+        good &= restore_all(c, back_dumps)
+        good &= compare("source restoring NameoKV's DUMPs", ttl_want, snapshot(c))
+    finally:
+        stop(src)
 
     if a.fixture_dir:
         name = magic.lower()

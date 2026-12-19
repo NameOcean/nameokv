@@ -5,9 +5,12 @@
 //!
 //! The packed buffer is `<count: u32 LE>` then, per field, `<varint len>
 //! field <varint len> value`; an empty hash is an empty buffer (no
-//! allocation). Lookups compare fields in order. Per-field expiry, when it
-//! comes, gets its own variant (as upstream's `listpackex`) instead of
-//! changing this layout.
+//! allocation). Lookups compare fields in order. A hash some of whose
+//! fields have their own expiry (`HEXPIRE`, `HSETEX`) is an
+//! [`Expiring`]: one of the two layouts plus the fields' deadlines, as
+//! upstream's `listpackex` keeps them beside the listpack.
+
+use std::collections::{BTreeSet, HashMap};
 
 use crate::table::Table;
 
@@ -251,7 +254,82 @@ pub type FieldRef<'a> = (&'a [u8], &'a [u8]);
 #[derive(Debug, Clone)]
 pub enum Dict {
     Packed(Packed),
-    Table(Box<Table<Pair>>),
+    /// A table, or fields with deadlines: one boxed variant, so `Dict`
+    /// stays 16 bytes.
+    Big(Box<Big>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Big {
+    Table(Table<Pair>),
+    /// Fields with their own deadlines. Stays so once made, as upstream's
+    /// `listpackex` does, even when no deadline is left.
+    Expiring(Expiring),
+}
+
+/// What a [`Dict`] is, seen through its box.
+enum View<'a> {
+    Packed(&'a Packed),
+    Table(&'a Table<Pair>),
+    Expiring(&'a Expiring),
+}
+
+enum ViewMut<'a> {
+    Packed(&'a mut Packed),
+    Table(&'a mut Table<Pair>),
+    Expiring(&'a mut Expiring),
+}
+
+impl Dict {
+    fn view(&self) -> View<'_> {
+        match self {
+            Dict::Packed(p) => View::Packed(p),
+            Dict::Big(b) => match &**b {
+                Big::Table(t) => View::Table(t),
+                Big::Expiring(e) => View::Expiring(e),
+            },
+        }
+    }
+
+    fn view_mut(&mut self) -> ViewMut<'_> {
+        match self {
+            Dict::Packed(p) => ViewMut::Packed(p),
+            Dict::Big(b) => match &mut **b {
+                Big::Table(t) => ViewMut::Table(t),
+                Big::Expiring(e) => ViewMut::Expiring(e),
+            },
+        }
+    }
+}
+
+/// A hash whose fields may have their own deadline (Unix milliseconds).
+#[derive(Debug, Clone, Default)]
+pub struct Expiring {
+    /// The fields and values; never itself an `Expiring`.
+    dict: Dict,
+    /// Field -> deadline, for the fields that have one.
+    ttl: HashMap<Vec<u8>, u64, foldhash::fast::FixedState>,
+    /// The same, by deadline.
+    order: BTreeSet<(u64, Vec<u8>)>,
+}
+
+impl Expiring {
+    fn clear_ttl(&mut self, field: &[u8]) -> bool {
+        match self.ttl.remove(field) {
+            Some(at) => {
+                self.order.remove(&(at, field.to_vec()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn set_ttl(&mut self, field: &[u8], at: u64) {
+        if let Some(old) = self.ttl.insert(field.to_vec(), at) {
+            self.order.remove(&(old, field.to_vec()));
+        }
+        self.order.insert((at, field.to_vec()));
+    }
 }
 
 impl Default for Dict {
@@ -277,11 +355,16 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+/// Fields whose deadline passed, removed by [`Dict::expire_fields`] (since
+/// startup; `INFO stats` `expired_subkeys`).
+pub static EXPIRED_FIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Dict {
     pub fn len(&self) -> usize {
-        match self {
-            Dict::Packed(p) => p.len(),
-            Dict::Table(t) => t.len(),
+        match self.view() {
+            View::Packed(p) => p.len(),
+            View::Table(t) => t.len(),
+            View::Expiring(e) => e.dict.len(),
         }
     }
 
@@ -289,46 +372,55 @@ impl Dict {
         self.len() == 0
     }
 
+    /// Whether the fields are in one packed buffer (also with deadlines).
     pub fn is_packed(&self) -> bool {
-        matches!(self, Dict::Packed(_))
+        match self.view() {
+            View::Packed(_) => true,
+            View::Table(_) => false,
+            View::Expiring(e) => e.dict.is_packed(),
+        }
     }
 
     /// The name `OBJECT ENCODING` reports.
     pub fn encoding(&self) -> &'static str {
-        match self {
-            Dict::Packed(_) => "listpack",
-            Dict::Table(_) => "hashtable",
+        match self.view() {
+            View::Packed(_) => "listpack",
+            View::Table(_) => "hashtable",
+            View::Expiring(e) if e.dict.is_packed() => "listpackex",
+            View::Expiring(_) => "hashtable",
         }
     }
 
     pub fn get(&self, field: &[u8]) -> Option<&[u8]> {
-        match self {
-            Dict::Packed(p) => p.get(field),
-            Dict::Table(t) => t.get(field).map(|e| e.1.as_slice()),
+        match self.view() {
+            View::Packed(p) => p.get(field),
+            View::Table(t) => t.get(field).map(|e| e.1.as_slice()),
+            View::Expiring(e) => e.dict.get(field),
         }
     }
 
     pub fn contains_key(&self, field: &[u8]) -> bool {
-        match self {
-            Dict::Packed(p) => p.find(field).is_some(),
-            Dict::Table(t) => t.contains(field),
+        match self.view() {
+            View::Packed(p) => p.find(field).is_some(),
+            View::Table(t) => t.contains(field),
+            View::Expiring(e) => e.dict.contains_key(field),
         }
     }
 
     fn convert(&mut self) -> &mut Table<Pair> {
         if let Dict::Packed(p) = self {
-            *self = Dict::Table(Box::new(p.to_table()));
+            *self = Dict::Big(Box::new(Big::Table(p.to_table())));
         }
-        match self {
-            Dict::Table(t) => t,
-            Dict::Packed(_) => unreachable!(),
+        match self.view_mut() {
+            ViewMut::Table(t) => t,
+            _ => unreachable!(),
         }
     }
 
     /// Sets a field in a packed hash if it stays within the limits;
     /// `None` when it doesn't (or the hash is a table).
     fn set_packed(&mut self, field: &[u8], value: &[u8]) -> Option<bool> {
-        let Dict::Packed(p) = self else {
+        let ViewMut::Packed(p) = self.view_mut() else {
             return None;
         };
         let lim = crate::limits::get();
@@ -348,8 +440,12 @@ impl Dict {
         }
     }
 
-    /// Sets a field; returns whether it is new.
+    /// Sets a field, dropping its deadline; returns whether it is new.
     pub fn insert(&mut self, field: Vec<u8>, value: Vec<u8>) -> bool {
+        if let ViewMut::Expiring(e) = self.view_mut() {
+            e.clear_ttl(&field);
+            return e.dict.insert(field, value);
+        }
         if let Some(new) = self.set_packed(&field, &value) {
             return new;
         }
@@ -365,6 +461,10 @@ impl Dict {
     /// [`insert`](Self::insert) from borrowed bytes, copying only what is
     /// kept.
     pub fn insert_from(&mut self, field: &[u8], value: &[u8]) -> bool {
+        if let ViewMut::Expiring(e) = self.view_mut() {
+            e.clear_ttl(field);
+            return e.dict.insert_from(field, value);
+        }
         if let Some(new) = self.set_packed(field, value) {
             return new;
         }
@@ -377,18 +477,125 @@ impl Dict {
         true
     }
 
+    /// Sets a field's value and keeps its deadline (`HINCRBY`).
+    pub fn insert_keep_ttl(&mut self, field: &[u8], value: &[u8]) -> bool {
+        match self.view_mut() {
+            ViewMut::Expiring(e) => e.dict.insert_from(field, value),
+            _ => self.insert_from(field, value),
+        }
+    }
+
     pub fn remove(&mut self, field: &[u8]) -> Option<Vec<u8>> {
-        match self {
-            Dict::Packed(p) => p.remove(field),
-            Dict::Table(t) => t.remove(field).map(|e| e.1),
+        match self.view_mut() {
+            ViewMut::Packed(p) => p.remove(field),
+            ViewMut::Table(t) => t.remove(field).map(|e| e.1),
+            ViewMut::Expiring(e) => {
+                e.clear_ttl(field);
+                e.dict.remove(field)
+            }
         }
     }
 
     pub fn iter(&self) -> Iter<'_> {
-        match self {
-            Dict::Packed(p) => Iter::Packed(p.iter()),
-            Dict::Table(t) => Iter::Table(t.iter()),
+        match self.view() {
+            View::Packed(p) => Iter::Packed(p.iter()),
+            View::Table(t) => Iter::Table(t.iter()),
+            View::Expiring(e) => e.dict.iter(),
         }
+    }
+
+    /// A field's deadline (Unix ms), if it has one.
+    pub fn ttl(&self, field: &[u8]) -> Option<u64> {
+        match self.view() {
+            View::Expiring(e) => e.ttl.get(field).copied(),
+            _ => None,
+        }
+    }
+
+    /// Gives an existing field a deadline (Unix ms).
+    pub fn set_ttl(&mut self, field: &[u8], at: u64) {
+        debug_assert!(self.contains_key(field));
+        if !matches!(self.view(), View::Expiring(_)) {
+            let dict = std::mem::take(self);
+            *self = Dict::Big(Box::new(Big::Expiring(Expiring {
+                dict,
+                ..Expiring::default()
+            })));
+        }
+        if let ViewMut::Expiring(e) = self.view_mut() {
+            e.set_ttl(field, at);
+        }
+    }
+
+    /// Drops a field's deadline; false if it had none.
+    pub fn persist(&mut self, field: &[u8]) -> bool {
+        match self.view_mut() {
+            ViewMut::Expiring(e) => e.clear_ttl(field),
+            _ => false,
+        }
+    }
+
+    /// The soonest field deadline.
+    pub fn min_ttl(&self) -> Option<u64> {
+        match self.view() {
+            View::Expiring(e) => e.order.first().map(|(at, _)| *at),
+            _ => None,
+        }
+    }
+
+    /// How many fields have a deadline.
+    pub fn ttl_count(&self) -> usize {
+        match self.view() {
+            View::Expiring(e) => e.ttl.len(),
+            _ => 0,
+        }
+    }
+
+    /// Removes the fields whose deadline is `now` (Unix ms) or earlier;
+    /// returns how many.
+    pub fn expire_fields(&mut self, now: u64) -> usize {
+        let ViewMut::Expiring(e) = self.view_mut() else {
+            return 0;
+        };
+        let mut n = 0;
+        while let Some((at, _)) = e.order.first() {
+            if *at > now {
+                break;
+            }
+            let (_, field) = e.order.pop_first().expect("checked");
+            e.ttl.remove(&field);
+            e.dict.remove(&field);
+            n += 1;
+        }
+        if n > 0 {
+            EXPIRED_FIELDS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// Every field with its value and deadline.
+    pub fn iter_ttl(&self) -> impl Iterator<Item = (&[u8], &[u8], Option<u64>)> {
+        self.iter().map(|(f, v)| (f, v, self.ttl(f)))
+    }
+
+    /// A hash from fields with deadlines (later duplicates win).
+    pub fn from_triples(triples: Vec<(Vec<u8>, Vec<u8>, Option<u64>)>) -> Dict {
+        let mut ttls = Vec::new();
+        let mut pairs = Vec::with_capacity(triples.len());
+        for (f, v, at) in triples {
+            if let Some(at) = at {
+                ttls.push((f.clone(), at));
+            } else if !ttls.is_empty() {
+                // A later duplicate without one drops an earlier deadline.
+                ttls.retain(|(g, _)| *g != f);
+            }
+            pairs.push((f, v));
+        }
+        let mut d = Dict::from_pairs(pairs);
+        for (f, at) in ttls {
+            d.set_ttl(&f, at);
+        }
+        d
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
@@ -402,35 +609,42 @@ impl Dict {
     /// Bytes of the packed buffer, or of the table's arrays (not what its
     /// entries point to).
     pub fn table_bytes(&self) -> usize {
-        match self {
-            Dict::Packed(p) => p.0.len(),
-            Dict::Table(t) => t.table_bytes() + size_of::<Table<Pair>>(),
+        match self.view() {
+            View::Packed(p) => p.0.len(),
+            View::Table(t) => t.table_bytes() + size_of::<Table<Pair>>(),
+            View::Expiring(e) => {
+                let per = size_of::<(u64, Vec<u8>)>() * 2 + 8;
+                e.dict.table_bytes()
+                    + size_of::<Expiring>()
+                    + e.ttl.keys().map(|f| per + 2 * f.len()).sum::<usize>()
+            }
         }
     }
 
     /// Picks fields by index into `0..len`, in storage order: O(1) each
     /// for a table, one pass for a packed hash.
     pub fn pick(&self, indexes: &[usize]) -> Vec<FieldRef<'_>> {
-        match self {
-            Dict::Packed(p) => {
+        match self.view() {
+            View::Packed(p) => {
                 let all: Vec<_> = p.iter().collect();
                 indexes.iter().map(|&i| all[i]).collect()
             }
-            Dict::Table(t) => indexes
+            View::Table(t) => indexes
                 .iter()
                 .map(|&i| {
                     let (f, v) = t.at(i);
                     (f.as_slice(), v.as_slice())
                 })
                 .collect(),
+            View::Expiring(e) => e.dict.pick(indexes),
         }
     }
 
     /// One HSCAN call; see [`Table::scan`]. A packed hash comes back whole.
     pub fn scan(&self, cursor: u64, count: usize) -> (Vec<FieldRef<'_>>, u64) {
-        match self {
-            Dict::Packed(p) => (p.iter().collect(), 0),
-            Dict::Table(t) => {
+        match self.view() {
+            View::Packed(p) => (p.iter().collect(), 0),
+            View::Table(t) => {
                 let (items, next) = t.scan(cursor, count);
                 (
                     items
@@ -440,6 +654,7 @@ impl Dict {
                     next,
                 )
             }
+            View::Expiring(e) => e.dict.scan(cursor, count),
         }
     }
 
@@ -458,7 +673,7 @@ impl Dict {
         let mut d = if fits {
             Dict::default()
         } else {
-            Dict::Table(Box::default())
+            Dict::Big(Box::new(Big::Table(Table::default())))
         };
         for (f, v) in pairs {
             d.insert(f, v);
@@ -481,7 +696,10 @@ fn distinct(pairs: &[Pair]) -> bool {
 
 impl PartialEq for Dict {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().all(|(f, v)| other.get(f) == Some(v))
+        self.len() == other.len()
+            && self
+                .iter()
+                .all(|(f, v)| other.get(f) == Some(v) && self.ttl(f) == other.ttl(f))
     }
 }
 

@@ -7,6 +7,25 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Hash field TTLs** (Redis 7.4): `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+  `HPEXPIREAT` (with `NX`/`XX`/`GT`/`LT`), `HTTL`, `HPTTL`,
+  `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, and the deadline options of
+  `HSETEX` (`EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`) and `HGETEX`. Expired
+  fields disappear when the hash is next used and in the background
+  (`hexpired` events; the hash goes with its last field), `HSET` drops a
+  field's deadline and `HINCRBY` keeps it, as in the reference server.
+  `INFO keyspace` reports `subexpiry`, `INFO stats` `expired_subkeys`.
+  Replies and keyspace events were compared with Redis 8.6
+  (`compat/diff/hashttl.txt`, `compat/diff/events.txt`).
+- RDB files and `DUMP` payloads with live field TTLs load (Redis 7.4+
+  types 24 and 25, Valkey 9's hashes); they stopped startup before. A file
+  NameoKV saves while some field has a deadline is `REDIS0012`, which
+  Redis 7.4 and later read; without field deadlines it stays `REDIS0011`.
+  Checked both ways with Redis 8.6 (`scripts/rdb_compat.py`). The AOF logs
+  relative field deadlines as absolute ones.
+
 ## [0.1.3] - 2026-12-19
 
 ### Added

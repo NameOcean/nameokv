@@ -30,6 +30,9 @@ pub use packed::encode_listpack;
 
 /// Version written into new files (`REDIS0011`).
 pub const WRITE_VERSION: u32 = 11;
+/// Version written instead when hash fields have their own deadline
+/// (types 24 and 25 came with Redis 7.4's `REDIS0012`).
+pub const FIELD_TTL_VERSION: u32 = 12;
 /// Newest `REDIS` version we read (Redis 8.12 writes 17).
 pub const MAX_READ_VERSION: u32 = 17;
 /// `VALKEY` versions we read: 80 (Valkey 9.0, 9.1) and 81 (9.2).
