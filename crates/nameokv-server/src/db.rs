@@ -126,6 +126,24 @@ pub struct Entry {
     access: u32,
 }
 
+/// Bits of a key's hash in an expiry index item.
+const ITEM_HASH_BITS: u32 = 24;
+/// Bits of the deadline (ms since `deadline_base()`) in an expiry index
+/// item: 34 years. Later deadlines all share the last value; they come
+/// after every earlier one, which is all the index needs.
+const ITEM_MS_BITS: u32 = 64 - ITEM_HASH_BITS;
+
+/// An expiry index item: the packed deadline `at` in whole ms (an item
+/// is swept once the clock is past its ms), then the top bits of the
+/// key's hash.
+fn expiry_item(at: NonZeroU64, key_hash: u64) -> u64 {
+    (item_ms(at) << ITEM_HASH_BITS) | (key_hash >> (64 - ITEM_HASH_BITS))
+}
+
+fn item_ms(at: NonZeroU64) -> u64 {
+    ((at.get() - 1) / 1_000_000).min((1 << ITEM_MS_BITS) - 1)
+}
+
 /// The zero point of stored deadlines: well before any deadline this
 /// process sees (earlier ones are clamped to it, and are past anyway).
 fn deadline_base() -> Instant {
@@ -143,11 +161,6 @@ fn pack_deadline(at: Option<Instant>) -> Option<NonZeroU64> {
 
 fn unpack_deadline(d: Option<NonZeroU64>) -> Option<Instant> {
     d.map(|n| deadline_base() + Duration::from_nanos(n.get() - 1))
-}
-
-/// `at` as it reads back after being stored in an entry.
-fn normalize_deadline(at: Option<Instant>) -> Option<Instant> {
-    unpack_deadline(pack_deadline(at))
 }
 
 impl Entry {
@@ -202,8 +215,14 @@ pub struct Part {
     /// Keys and entries, in a table whose hash order serves SCAN and
     /// RANDOMKEY directly.
     map: Table<(crate::key::Key, Entry)>,
-    /// Exactly one `(deadline, key)` per key that has a TTL.
-    expiries: BTreeSet<(Instant, Vec<u8>)>,
+    /// The keys that have a TTL, as [`expiry_item`]s: deadline in ms and
+    /// the top bits of the key's hash in 8 bytes, without a copy of the
+    /// key ([`Part::find_expiring`] finds a key again through the table).
+    /// Keys whose items are equal share one element, which stays while
+    /// any of them has that deadline.
+    expiries: BTreeSet<u64>,
+    /// Keys with a TTL (an item can stand for more than one).
+    expiring: usize,
     /// Keys deleted because their TTL passed.
     pub expired: u64,
     /// Hashes with field deadlines: `(soonest deadline in Unix ms, key)`,
@@ -229,6 +248,43 @@ impl Part {
 
     fn entry_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
         self.map.get_mut(key).map(|(_, e)| e)
+    }
+
+    /// Files `key` in the expiry index under the packed deadline `at`.
+    fn file(&mut self, key: &[u8], at: Option<NonZeroU64>) {
+        if let Some(at) = at {
+            self.expiries
+                .insert(expiry_item(at, crate::scan::hash(key)));
+            self.expiring += 1;
+        }
+    }
+
+    /// Takes `key`'s deadline `at` out of the index, once the key's entry
+    /// is gone or has another deadline: the item goes unless another key
+    /// shares it.
+    fn unfile(&mut self, key: &[u8], at: Option<NonZeroU64>) {
+        if let Some(at) = at {
+            self.expiring -= 1;
+            let item = expiry_item(at, crate::scan::hash(key));
+            if self.find_expiring(item).is_none() {
+                self.expiries.remove(&item);
+            }
+        }
+    }
+
+    /// The table index of a key an expiry index item stands for.
+    fn find_expiring(&self, item: u64) -> Option<usize> {
+        let ms = item >> ITEM_HASH_BITS;
+        let bits = item << ITEM_MS_BITS;
+        self.map.index_by_hash(bits, ITEM_HASH_BITS, |(k, e)| {
+            e.expires_at.is_some_and(|at| item_ms(at) == ms)
+                && crate::scan::hash(k) >> ITEM_MS_BITS == bits >> ITEM_MS_BITS
+        })
+    }
+
+    /// A key an expiry index item stands for.
+    fn expiring_key(&self, item: u64) -> Option<Vec<u8>> {
+        self.find_expiring(item).map(|i| self.map.at(i).0.to_vec())
     }
 
     /// Returns the live entry for `key`, deleting it first if it has
@@ -271,8 +327,8 @@ impl Part {
 
     /// Deletes a key whose TTL has passed.
     fn expire(&mut self, key: &[u8]) {
-        if let Some(at) = self.unlink(key).and_then(|e| e.expires_at()) {
-            self.expiries.remove(&(at, key.to_vec()));
+        if let Some(e) = self.unlink(key) {
+            self.unfile(key, e.expires_at);
         }
         self.expired += 1;
         notify::event(notify::EXPIRED, "expired", key);
@@ -305,20 +361,23 @@ impl Part {
     /// deadline at or after a random point between the soonest and the
     /// latest one.
     pub fn sample_volatile(&self, r: u64) -> Option<Vec<u8>> {
-        let (first, _) = self.expiries.first()?;
-        let (last, _) = self.expiries.last()?;
-        let span = last.saturating_duration_since(*first);
-        let at = *first + span.mul_f64((r >> 11) as f64 / (1u64 << 53) as f64);
-        self.expiries
-            .range((at, Vec::new())..)
+        let &first = self.expiries.first()?;
+        let &last = self.expiries.last()?;
+        let at = first + ((last - first) as f64 * ((r >> 11) as f64 / (1u64 << 53) as f64)) as u64;
+        let item = self
+            .expiries
+            .range(at..)
             .next()
-            .or_else(|| self.expiries.last())
-            .map(|(_, k)| k.clone())
+            .or_else(|| self.expiries.last())?;
+        self.expiring_key(*item)
     }
 
     /// The key with the soonest deadline.
     pub fn soonest_expiry(&self) -> Option<(Instant, Vec<u8>)> {
-        self.expiries.first().cloned()
+        // Items in the same ms are in hash order: the soonest of them is
+        // within that ms, close enough for `volatile-ttl`.
+        let key = self.expiring_key(*self.expiries.first()?)?;
+        Some((self.entry(&key)?.expires_at()?, key))
     }
 
     pub fn contains(&mut self, key: &[u8]) -> bool {
@@ -329,31 +388,28 @@ impl Part {
     pub fn set(&mut self, key: Vec<u8>, mut entry: Entry) {
         let fields = !self.field_expiry_of.is_empty() || entry.value.has_field_ttls();
         let fkey = fields.then(|| key.clone());
-        let at = entry.expires_at();
-        if let Some(at) = at {
-            self.expiries.insert((at, key.clone()));
-        }
+        let at = entry.expires_at;
         match self.map.index_of(&key).map(|i| &mut self.map.at_mut(i).1) {
             Some(old) => {
                 entry.access =
                     crate::evict::on_store(entry.access, Some(old.access), crate::evict::now());
-                let old_at = old.expires_at();
+                let old_at = old.expires_at;
                 *old = entry;
                 // Overwriting a key that had expired: it was gone already.
-                if old_at.is_some_and(|t| t <= crate::clock::now()) {
+                if unpack_deadline(old_at).is_some_and(|t| t <= crate::clock::now()) {
                     self.expired += 1;
                     notify::event(notify::EXPIRED, "expired", &key);
                     notify::event(notify::NEW, "new", &key);
                 }
-                if let Some(old_at) = old_at {
-                    if Some(old_at) != at {
-                        self.expiries.remove(&(old_at, key));
-                    }
+                if old_at != at {
+                    self.unfile(&key, old_at);
+                    self.file(&key, at);
                 }
             }
             None => {
                 entry.access = crate::evict::on_store(entry.access, None, crate::evict::now());
                 notify::event(notify::NEW, "new", &key);
+                self.file(&key, at);
                 self.map.push_new((crate::key::Key::from(key), entry));
             }
         }
@@ -440,14 +496,12 @@ impl Part {
         let Some(entry) = self.get(key) else {
             return false;
         };
-        let old_at = entry.expires_at();
-        entry.expires_at = pack_deadline(at);
-        let at = normalize_deadline(at);
-        if let Some(old_at) = old_at {
-            self.expiries.remove(&(old_at, key.to_vec()));
-        }
-        if let Some(at) = at {
-            self.expiries.insert((at, key.to_vec()));
+        let old_at = entry.expires_at;
+        let at = pack_deadline(at);
+        entry.expires_at = at;
+        if old_at != at {
+            self.unfile(key, old_at);
+            self.file(key, at);
         }
         true
     }
@@ -457,16 +511,17 @@ impl Part {
         let Some(entry) = self.entry(key) else {
             return false;
         };
-        let Some(at) = entry.expires_at() else {
+        let at = entry.expires_at;
+        if at.is_none() {
             self.unlink(key);
             return true;
-        };
-        if at <= crate::clock::now() {
+        }
+        if entry.is_expired(crate::clock::now()) {
             self.expire(key);
             return false;
         }
         self.unlink(key);
-        self.expiries.remove(&(at, key.to_vec()));
+        self.unfile(key, at);
         true
     }
 
@@ -474,9 +529,7 @@ impl Part {
     pub fn take(&mut self, key: &[u8]) -> Option<Entry> {
         self.get(key)?;
         let entry = self.unlink(key)?;
-        if let Some(at) = entry.expires_at() {
-            self.expiries.remove(&(at, key.to_vec()));
-        }
+        self.unfile(key, entry.expires_at);
         Some(entry)
     }
 
@@ -506,18 +559,21 @@ impl Part {
     }
 
     pub fn expiring_count(&self) -> usize {
-        self.expiries.len()
+        self.expiring
     }
 
-    /// Keys and keys with a TTL, leaving out those whose deadline is at
-    /// or before `now` (expired, not swept yet).
+    /// Keys and keys with a TTL, leaving out those whose deadline had
+    /// passed by the ms before `now` (expired, not swept yet). An item
+    /// shared by several keys counts once: never fewer live keys than
+    /// there are.
     pub fn live_counts(&self, now: Instant) -> (usize, usize) {
+        let now = pack_deadline(Some(now)).map_or(0, item_ms);
         let dead = self
             .expiries
             .iter()
-            .take_while(|(at, _)| *at <= now)
+            .take_while(|item| *item >> ITEM_HASH_BITS < now)
             .count();
-        (self.map.len() - dead, self.expiries.len() - dead)
+        (self.map.len() - dead, self.expiring - dead)
     }
 
     pub fn keys(&self, pattern: &[u8]) -> Vec<Vec<u8>> {
@@ -532,6 +588,7 @@ impl Part {
     pub fn clear(&mut self) {
         self.map = Table::default();
         self.expiries.clear();
+        self.expiring = 0;
         self.field_expiries.clear();
         self.field_expiry_of.clear();
     }
@@ -573,16 +630,22 @@ impl Part {
     /// Removes up to `budget` keys whose deadline has passed; returns how
     /// many it removed.
     pub fn sweep_expired(&mut self, budget: usize) -> usize {
-        let now = Instant::now();
-        for done in 0..budget {
+        // Items whose ms has passed: every key they stand for is expired.
+        let now = pack_deadline(Some(Instant::now())).map_or(0, item_ms);
+        let mut done = 0;
+        while done < budget {
             match self.expiries.first() {
-                Some((at, _)) if *at <= now => {}
+                Some(&item) if item >> ITEM_HASH_BITS < now => {}
                 _ => return done,
             }
-            if let Some((_, key)) = self.expiries.pop_first() {
+            let item = self.expiries.pop_first().expect("checked");
+            while let Some(i) = self.find_expiring(item) {
+                let key = self.map.at(i).0.to_vec();
                 self.unlink(&key);
+                self.expiring -= 1;
                 self.expired += 1;
                 notify::event(notify::EXPIRED, "expired", &key);
+                done += 1;
             }
         }
         budget
@@ -2194,6 +2257,115 @@ mod tests {
         st.sweep_expired(100);
         assert_eq!(st.len(), 2);
         assert_eq!(st.expiring_count(), 1);
+    }
+
+    /// The expiry index keeps hashes, not keys: the sweeper, volatile
+    /// sampling and the soonest deadline find their keys again, in a small
+    /// table (compared in order) and a big one (through its slots), with
+    /// deadlines shared by many keys and TTLs that changed.
+    #[test]
+    fn expiry_index_finds_keys_by_hash() {
+        for n in [5usize, 3000, 20_000] {
+            let mut p = Part::default();
+            let now = Instant::now();
+            let past = |i: usize| now - Duration::from_millis(1 + (i % 7) as u64);
+            let future = |i: usize| now + Duration::from_secs(60 + (i % 5) as u64);
+            for i in 0..n {
+                let key = format!("key:{i}").into_bytes();
+                let at = match i % 4 {
+                    0 => Some(past(i)),
+                    1 | 2 => Some(future(i)),
+                    _ => None,
+                };
+                p.set(key, Entry::with_expiry(s("v"), at));
+            }
+            // Every fourth key from 1 gets a past deadline instead, every
+            // fourth from 2 loses its TTL, every fourth from 3 gains one.
+            for i in 0..n {
+                let key = format!("key:{i}").into_bytes();
+                match i % 4 {
+                    1 if i % 8 == 1 => assert!(p.set_expiry(&key, Some(past(i)))),
+                    2 => assert!(p.set_expiry(&key, None)),
+                    3 => assert!(p.set_expiry(&key, Some(future(i)))),
+                    _ => {}
+                }
+            }
+            let expired = (0..n).filter(|i| i % 4 == 0 || i % 8 == 1).count();
+            let volatile = (0..n).filter(|i| i % 4 == 1 || i % 4 == 3).count();
+            assert_eq!(
+                p.expiring_count(),
+                volatile + (0..n).filter(|i| i % 4 == 0).count()
+            );
+
+            let (at, key) = p.soonest_expiry().unwrap();
+            assert_eq!(p.peek(&key).and_then(Entry::expires_at), Some(at));
+            for r in 0..50u64 {
+                let key = p
+                    .sample_volatile(r.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    .unwrap();
+                assert!(p.peek(&key).unwrap().expires_at().is_some());
+            }
+
+            assert_eq!(p.sweep_expired(usize::MAX), expired);
+            assert_eq!(p.len(), n - expired);
+            assert_eq!(
+                p.expiring_count(),
+                volatile - (0..n).filter(|i| i % 8 == 1).count()
+            );
+            for i in 0..n {
+                let key = format!("key:{i}").into_bytes();
+                assert_eq!(p.peek(&key).is_some(), i % 4 != 0 && i % 8 != 1, "{i}");
+            }
+        }
+    }
+
+    /// Keys whose hashes start alike and whose deadlines fall in the same
+    /// ms share one index item: it stays while either has that deadline,
+    /// and sweeping it takes both.
+    #[test]
+    fn keys_sharing_an_expiry_item() {
+        let prefix = |k: &[u8]| crate::scan::hash(k) >> (64 - ITEM_HASH_BITS);
+        let mut seen = HashMap::new();
+        let (a, b) = (0u32..)
+            .find_map(|i| {
+                let k = format!("k{i}").into_bytes();
+                seen.insert(prefix(&k), k.clone()).map(|other| (other, k))
+            })
+            .unwrap();
+        for filler in [0usize, 2000] {
+            let mut p = Part::default();
+            for i in 0..filler {
+                p.set(format!("f{i}").into_bytes(), Entry::new(s("x")));
+            }
+            let soon = Instant::now() + Duration::from_millis(30);
+            p.set(a.clone(), Entry::with_expiry(s("a"), Some(soon)));
+            p.set(b.clone(), Entry::with_expiry(s("b"), Some(soon)));
+            assert_eq!((p.expiries.len(), p.expiring_count()), (1, 2));
+            // One leaves the item: it stays for the other.
+            p.set_expiry(&a, None);
+            assert_eq!((p.expiries.len(), p.expiring_count()), (1, 1));
+            p.set_expiry(&a, Some(soon));
+            std::thread::sleep(Duration::from_millis(40));
+            assert_eq!(p.sweep_expired(100), 2);
+            assert!(p.peek(&a).is_none() && p.peek(&b).is_none());
+            assert_eq!(
+                (p.expiries.len(), p.expiring_count(), p.len()),
+                (0, 0, filler)
+            );
+            // Deleting both by hand empties it too.
+            p.set(
+                a.clone(),
+                Entry::with_expiry(s("a"), Some(soon + Duration::from_secs(60))),
+            );
+            p.set(
+                b.clone(),
+                Entry::with_expiry(s("b"), Some(soon + Duration::from_secs(60))),
+            );
+            assert!(p.remove(&b));
+            assert_eq!((p.expiries.len(), p.expiring_count()), (1, 1));
+            assert!(p.take(&a).is_some());
+            assert_eq!((p.expiries.len(), p.expiring_count()), (0, 0));
+        }
     }
 
     #[test]

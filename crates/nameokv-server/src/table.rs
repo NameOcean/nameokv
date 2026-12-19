@@ -221,6 +221,25 @@ impl Slots {
         None
     }
 
+    /// The position of a slot with a hash in `lo..=hi` whose entry `is`
+    /// the one.
+    fn find_in(&self, lo: u32, hi: u32, is: impl Fn(usize) -> bool) -> Option<usize> {
+        let last_home = self.home(hi);
+        let mut i = self.home(lo);
+        while let Some(&s) = self.s.get(i) {
+            if is_free(s) || slot_hash(s) > hi {
+                // Free homes may come before `hi`'s home, not after it.
+                if i >= last_home {
+                    return None;
+                }
+            } else if slot_hash(s) >= lo && is(slot_idx(s)) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Puts a slot in hash order, shifting the run after it.
     fn place(&mut self, new: Slot) {
         let h = slot_hash(new);
@@ -380,6 +399,28 @@ impl<T: Keyed> Table<T> {
         let side = self.side(h);
         let at = side.find(h, |i| self.entries.get(i).key() == key)?;
         Some(slot_idx(side.s[at]))
+    }
+
+    /// The index of an entry whose [`crate::scan::hash`] starts with the
+    /// top `bits` bits of `prefix` and that `is` accepts, found through
+    /// the slots without the key (for an index that keeps hash prefixes
+    /// instead of keys; `bits` at most 32). `is` also sees other entries
+    /// (every entry of a small table), so it checks the hash itself.
+    pub fn index_by_hash(&self, prefix: u64, bits: u32, is: impl Fn(&T) -> bool) -> Option<usize> {
+        if self.linear() {
+            return self.entries.iter().position(is);
+        }
+        let lo = ((prefix >> 32) as u32) & u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+        let hi = lo | u32::MAX.checked_shr(bits).unwrap_or(0);
+        let is = |i: usize| is(self.entries.get(i));
+        let mut sides = [Some(self.side(lo)), None];
+        if !std::ptr::eq(self.side(lo), self.side(hi)) {
+            sides[1] = Some(self.side(hi));
+        }
+        sides
+            .into_iter()
+            .flatten()
+            .find_map(|side| side.find_in(lo, hi, is).map(|at| slot_idx(side.s[at])))
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&T> {

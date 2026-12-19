@@ -42,6 +42,14 @@ All notable changes to NameoKV. The format follows
   Checked both ways with Redis 8.6 (`scripts/rdb_compat.py`). The AOF logs
   relative field deadlines as absolute ones.
 
+### Changed
+
+- A key with a TTL takes 70 bytes less: the expiry index keeps 8 bytes
+  a key (deadline in ms and the top of the key's hash, finding the key
+  again through the table) instead of a copy of the key. Laptop, 2M
+  string keys with 32-byte values and `EX`: 193.5 -> 123.0 B/key of
+  `used_memory` (Redis 8.6 108.1); keys without a TTL unchanged.
+
 ### Fixed
 
 - Doubles in replies (`ZSCORE`, `WITHSCORES`, `ZINCRBY`, ...) are written
