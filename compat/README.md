@@ -44,9 +44,9 @@ Stream replies (consumer groups included), the EXPIRE options, the
 Redis 8.4 string commands and hash field TTLs are also compared byte for
 byte with the reference server, in RESP2 and RESP3:
 
-    redis-server --port 6379 --save "" &
+    LC_ALL=C redis-server --port 6379 --save "" &
     target/release/nameokv-server --port 6390 --save "" &
-    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt compat/diff/groups.txt compat/diff/expire.txt compat/diff/strings.txt compat/diff/hashttl.txt
+    python scripts/diff_replies.py 6379 6390 compat/diff/streams.txt compat/diff/groups.txt compat/diff/expire.txt compat/diff/strings.txt compat/diff/hashttl.txt compat/diff/sort.txt
 
 Keyspace notifications are compared the same way: the events each command
 publishes, and their order.

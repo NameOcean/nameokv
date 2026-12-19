@@ -29,6 +29,7 @@ mod scan;
 mod script;
 mod server;
 mod set;
+mod sort;
 mod stream;
 mod string;
 mod table;
@@ -478,6 +479,9 @@ fn note_locked_write(
 /// Commands of [`dispatch`] that can't run with the keyspace held shared:
 /// they need the whole database, or more than its keys.
 const NEEDS_WHOLE_DB: &[&[u8]] = &[
+    // BY and GET read keys named by the elements.
+    b"SORT",
+    b"SORT_RO",
     b"DBSIZE",
     b"FLUSHDB",
     b"KEYS",
@@ -636,6 +640,16 @@ fn written_keys(name: &[u8], a: &Args, mut f: impl FnMut(&[u8])) {
             f(&a[2]);
         }
         b"COPY" => f(&a[2]),
+        // Only a SORT that stores writes, and only its destination.
+        b"SORT" => {
+            let store = a
+                .iter()
+                .rposition(|w| w.eq_ignore_ascii_case(b"STORE"))
+                .and_then(|i| a.get(i + 1));
+            if let Some(dest) = store {
+                f(dest);
+            }
+        }
         b"XGROUP" => {
             if let Some(key) = a.get(2) {
                 f(key);
@@ -702,6 +716,7 @@ fn is_plain_read(name: &[u8], a: &Args) -> bool {
     };
     match name {
         b"HGETEX" => !has(&[b"EX", b"PX", b"EXAT", b"PXAT", b"PERSIST"]),
+        b"SORT" => !has(&[b"STORE"]),
         b"BITFIELD" => !has(&[b"SET", b"INCRBY"]),
         b"XGROUP" => a[1].eq_ignore_ascii_case(b"HELP"),
         _ => false,
@@ -809,6 +824,8 @@ fn dispatch(
         b"TOUCH" => arity(a, 2, ANY, |a| keys::exists(s, a)),
         b"OBJECT" => arity(a, 2, ANY, |a| keys::object(s, a)),
         b"HSCAN" => arity(a, 3, ANY, |a| scan::hscan(s, a)),
+        b"SORT" => arity(a, 2, ANY, |a| sort::sort(s, a, false)),
+        b"SORT_RO" => arity(a, 2, ANY, |a| sort::sort(s, a, true)),
         b"SSCAN" => arity(a, 3, ANY, |a| scan::sscan(s, a)),
         b"ZSCAN" => arity(a, 3, ANY, |a| scan::zscan(s, a)),
         b"RENAME" => arity(a, 3, 3, |a| keys::rename(s, a, false)),
@@ -1135,7 +1152,7 @@ fn unix_ms() -> i64 {
 const WRITE_COMMANDS: &[&[u8]] = &[
     b"SET", b"MSET", b"APPEND", b"INCR", b"DECR", b"INCRBY", b"DECRBY", b"INCRBYFLOAT",
     b"GETSET", b"GETDEL", b"GETEX", b"SETNX", b"SETEX", b"PSETEX", b"MSETNX", b"SETRANGE",
-    b"MSETEX", b"DELEX",
+    b"MSETEX", b"DELEX", b"SORT",
     b"SETBIT", b"BITOP", b"BITFIELD", b"PFADD", b"PFMERGE",
     b"DEL", b"UNLINK", b"MOVE", b"SWAPDB", b"EXPIRE", b"PEXPIRE", b"EXPIREAT", b"PEXPIREAT", b"PERSIST", b"FLUSHDB", b"FLUSHALL",
     b"RENAME", b"RENAMENX", b"COPY", b"RESTORE",

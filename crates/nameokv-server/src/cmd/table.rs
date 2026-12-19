@@ -156,6 +156,8 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("SMEMBERS", 2, 2),
     ("SMISMEMBER", 3, ANY),
     ("SMOVE", 4, 4),
+    ("SORT", 2, ANY),
+    ("SORT_RO", 2, ANY),
     ("SPOP", 2, 3),
     ("SRANDMEMBER", 2, 3),
     ("SREM", 3, ANY),

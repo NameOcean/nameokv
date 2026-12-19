@@ -19,6 +19,14 @@ All notable changes to NameoKV. The format follows
   `INFO keyspace` reports `subexpiry`, `INFO stats` `expired_subkeys`.
   Replies and keyspace events were compared with Redis 8.6
   (`compat/diff/hashttl.txt`, `compat/diff/events.txt`).
+- **`SORT` and `SORT_RO`**: lists, sets and sorted sets, as numbers or
+  `ALPHA`, `ASC`/`DESC`, `LIMIT`, `BY` and `GET` patterns (string keys
+  and hash fields with `->`, `#`, `BY nosort`), `STORE` as a list
+  (`sortstore` event). `ALPHA` compares bytes, as the reference server
+  does in the C locale (it uses the locale's collation); a set under
+  `BY nosort` comes sorted alphabetically, as the reference server does
+  for `STORE` and scripts. Compared with Redis 8.6
+  (`compat/diff/sort.txt`).
 - RDB files and `DUMP` payloads with live field TTLs load (Redis 7.4+
   types 24 and 25, Valkey 9's hashes); they stopped startup before. A file
   NameoKV saves while some field has a deadline is `REDIS0012`, which

@@ -1,0 +1,101 @@
+# SORT and SORT_RO, compared byte for byte with the reference server
+# (scripts/diff_replies.py). Sets are only sorted (their own order is the
+# server's hash order), or stored, which sorts them alphabetically in both.
+# ALPHA compares bytes; the reference server uses strcoll, so start it in
+# the C locale (LC_ALL=C redis-server ...) for the same order.
+
+@flush
+SORT nokey
+SORT nokey STORE dst
+EXISTS dst
+RPUSH l 3 1 2 10 -1.5 1e2 0x 1
+SORT l
+RPUSH n 3 1 2 10 -1.5 1e2 1 inf -inf " 7"
+SORT n
+SORT n DESC
+SORT n LIMIT 1 3
+SORT n LIMIT 0 0
+SORT n LIMIT -5 2
+SORT n LIMIT 3 -1
+SORT n LIMIT 50 2
+SORT n LIMIT 2 50
+SORT n LIMIT x 1
+SORT n LIMIT 1
+SORT n ALPHA
+SORT n ALPHA DESC LIMIT 0 3
+SORT n DESC ASC
+SORT n FOO
+SORT_RO n DESC
+SORT_RO n STORE dst
+SORT l ALPHA
+RPUSH words banana Apple cherry apple "" b
+SORT words ALPHA
+SORT words
+# equal scores: by the element
+RPUSH ties b a c 1 01 1.0
+SORT ties
+SORT ties DESC
+# sets and sorted sets
+SADD s 5 3 9 1 22
+SORT s
+SORT s DESC LIMIT 1 2
+SADD sw x b a
+SORT sw ALPHA
+SORT sw
+ZADD z 1 c 2 b 3 a
+SORT z ALPHA
+SORT z BY nosort
+SORT z BY nosort DESC
+SORT z BY nosort LIMIT 1 1
+SORT z BY nosort DESC LIMIT 0 2
+SORT l BY nosort
+SORT l BY nosort DESC
+SORT l BY nosort LIMIT 2 3
+SORT sw BY nosort STORE dst
+LRANGE dst 0 -1
+SET str x
+SORT str
+SORT str FOO
+# BY and GET patterns
+@flush
+RPUSH ids 1 2 3 4
+SET w_1 30
+SET w_2 10
+SET w_3 20
+MSET name_1 one name_2 two name_3 three name_4 four
+HSET obj_1 age 40 name ann
+HSET obj_2 age 20 name bob
+HSET obj_3 age 30 name cid
+SORT ids BY w_*
+SORT ids BY w_* DESC
+SORT ids BY w_* GET name_*
+SORT ids BY w_* GET # GET name_* GET nope_*
+SORT ids BY obj_*->age GET obj_*->name
+SORT ids BY obj_*->age DESC GET obj_*->name GET obj_*->missing
+SORT ids BY obj_*->name ALPHA GET # GET obj_*->age
+SORT ids BY name_* ALPHA GET name_*
+SORT ids BY name_* ALPHA DESC
+SORT ids GET nostar
+SORT ids GET obj_*->
+SORT ids GET #
+SORT ids BY nostar GET name_*
+SORT ids BY w_* BY nostar
+SORT ids BY name_*
+SORT ids BY obj_*
+SORT ids GET obj_*
+HSET obj_4 age x
+SORT ids BY obj_*->age
+SORT ids BY w_* LIMIT 1 2 GET name_*
+# STORE
+SORT ids BY w_* GET name_* GET nope_* STORE out
+LRANGE out 0 -1
+TYPE out
+SET out x
+SORT ids STORE out
+LRANGE out 0 -1
+SORT nokey STORE out
+EXISTS out
+SORT ids STORE
+SORT ids STORE out STORE out2
+LRANGE out2 0 -1
+EXISTS out

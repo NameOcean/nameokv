@@ -239,6 +239,7 @@ HGETEX h EX 0 FIELDS 1 a
 HEXPIREAT h 1 FIELDS 2 b zz
 HSET h a 1 b 2
 HPEXPIRE h 50 FIELDS 1 a
+@sleep 400
 HPEXPIRE h2 50 FIELDS 1 n
 @sleep 400
 HGET h a
@@ -246,6 +247,16 @@ HSET h3 a 1
 HPEXPIRE h3 100000 FIELDS 1 a
 HSET h3 a 2
 HINCRBY h3 a 1
+
+# SORT STORE
+RPUSH sl 3 1 2
+SORT sl STORE sd
+SORT sl STORE sd
+SET sd2 x
+SORT sl STORE sd2
+SORT nokey STORE sd
+SORT nokey STORE sd
+SORT sl
 
 # lists
 LPUSH l a b

@@ -3892,3 +3892,56 @@ fn redis_84_string_commands() {
     );
     assert_eq!(run(&db, &["LCS", "nokey", "nokey2"]), bulk(""));
 }
+
+#[test]
+fn sort_family() {
+    let db = Db::new();
+    let bulks = |v: &[&str]| Frame::Array(v.iter().map(|s| bulk(s)).collect());
+    run(&db, &["RPUSH", "ids", "3", "1", "2"]);
+    assert_eq!(run(&db, &["SORT", "ids"]), bulks(&["1", "2", "3"]));
+    assert_eq!(
+        run(&db, &["SORT", "ids", "DESC", "LIMIT", "0", "2"]),
+        bulks(&["3", "2"])
+    );
+    run(&db, &["MSET", "w_1", "30", "w_2", "10", "w_3", "20"]);
+    run(&db, &["HSET", "o_1", "n", "a"]);
+    run(&db, &["HSET", "o_2", "n", "b"]);
+    assert_eq!(
+        run(
+            &db,
+            &["SORT", "ids", "BY", "w_*", "GET", "#", "GET", "o_*->n"]
+        ),
+        Frame::Array(vec![
+            bulk("2"),
+            bulk("b"),
+            bulk("3"),
+            Frame::Null,
+            bulk("1"),
+            bulk("a")
+        ])
+    );
+    assert_eq!(
+        run(&db, &["SORT", "ids", "BY", "nosort"]),
+        bulks(&["3", "1", "2"])
+    );
+    run(&db, &["RPUSH", "words", "b", "a"]);
+    assert_eq!(
+        run(&db, &["SORT", "words"]),
+        Frame::error("ERR One or more scores can't be converted into double")
+    );
+    assert_eq!(run(&db, &["SORT", "words", "ALPHA"]), bulks(&["a", "b"]));
+    assert_eq!(
+        run(&db, &["SORT", "ids", "BY", "w_*", "STORE", "out"]),
+        Frame::Integer(3)
+    );
+    assert_eq!(
+        run(&db, &["LRANGE", "out", "0", "-1"]),
+        bulks(&["2", "3", "1"])
+    );
+    assert_eq!(
+        run(&db, &["SORT_RO", "ids", "STORE", "out"]),
+        syntax_error()
+    );
+    run(&db, &["SET", "str", "x"]);
+    assert_eq!(run(&db, &["SORT", "str"]), wrong_type());
+}
