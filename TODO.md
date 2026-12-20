@@ -196,9 +196,15 @@ lookup itself. In order of size:
      instead of the vDSO's `CLOCK_MONOTONIC_COARSE`, which was 7.7% of
      the cycles. [vdso] gone from the profile; ~4,720 instructions per
      request, 7.03-7.24M (avg 7.14M, +1.5%).
-2. Borrowed arguments: parse into slices of the input buffer, copy only
-   what is stored (`Vec<Vec<u8>>` and `Frame` now cost ~11% with
-   malloc/free).
+2. ~~Borrowed arguments~~ **done 2026-12-21 (`f37ea82`)**, as reused
+   buffers rather than slices of the input: `parse_command_into` refills
+   the `Vec`s of a per-connection `ArgBuffers` (up to 16 arguments of
+   4 KiB kept), and `execute_command_in` runs on them, so no handler
+   changed. ~4,355 instructions per request (-7.6%), 7.34-7.54M
+   (avg 7.43M, +4%); Garnet measured right after: 7.38-7.62M (avg
+   7.52M), ~3,450 instructions, on 7 cores. Values are still copied once
+   into the store (`a[2].clone()`); slices of the input would save that
+   copy too, but need every handler changed.
 3. Replies written into `output` directly for GET/SET-like commands.
 4. One stripe guard for single-key commands (no `Vec<MutexGuard>`).
 5. Statistics, the slow-log clock and `note_client_state` once per batch

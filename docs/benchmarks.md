@@ -155,6 +155,11 @@ a `perf record` of v0.1.3 built with frame pointers (`fab bench-build
   A handler table in place of `dispatch`'s name match was tried and
   reverted: no change in instructions, rustc already compiles the match
   to a jump.
+- Then (`f37ea82`, 2026-12-21): each connection parses commands into
+  argument buffers it reuses, so a command no longer allocates its
+  arguments: ~4,355 instructions per request, 7.43M on average (3 runs)
+  against 7.52M for Garnet measured right after: about 1% apart, within
+  the run-to-run spread (was ~7% at the start of this work).
 
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
