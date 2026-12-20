@@ -1,0 +1,12 @@
+60592:C 20 Dec 2026 03:46:06.508 * oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo
+60592:C 20 Dec 2026 03:46:06.508 * Redis version=8.6.2, bits=64, commit=00000000, modified=1, pid=60592, just started
+60592:C 20 Dec 2026 03:46:06.508 * Configuration loaded
+60592:M 20 Dec 2026 03:46:06.508 * monotonic clock: ARM CNTVCT @ 1000 ticks/us
+60592:M 20 Dec 2026 03:46:06.509 * Running mode=standalone, port=6499.
+60592:M 20 Dec 2026 03:46:06.509 # WARNING: The TCP backlog setting of 511 cannot be enforced because kern.ipc.somaxconn is set to the lower value of 128.
+60592:M 20 Dec 2026 03:46:06.510 * Server initialized
+60592:M 20 Dec 2026 03:46:06.510 * Ready to accept connections tcp
+60592:M 20 Dec 2026 03:46:06.510 # WARNING: Redis does not require authentication. Redis will accept connections from any IP address on the configured network interface.
+60592:signal-handler (1797727669) Received SIGTERM scheduling shutdown...
+60592:M 20 Dec 2026 03:47:49.812 * User requested shutdown...
+60592:M 20 Dec 2026 03:47:49.812 # Redis is now ready to exit, bye bye...

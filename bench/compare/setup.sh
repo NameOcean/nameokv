@@ -85,6 +85,15 @@ if [[ ! -x $SDB/bin/sabledb ]]; then
   echo "sabledb ${SABLEDB_COMMIT:0:12}: installed in $SDB"
 fi
 
+PK="$ROOT/pika-$PIKA_VERSION"
+if [[ ! -x $PK/bin/pika ]]; then
+  fetch "$PIKA_URL" "$PIKA_SHA256" "pika-$PIKA_VERSION.tar.gz"
+  mkdir -p "$PK"
+  tar -xzf "$ROOT/src/pika-$PIKA_VERSION.tar.gz" -C "$PK"
+  echo "pika $PIKA_VERSION: installed in $PK"
+fi
+for img in "$KEYDB_IMAGE" "$KVROCKS_IMAGE" "$GARNET_IMAGE"; do docker pull -q "$img" >/dev/null; done
+
 NK="$ROOT/nameokv-${NAMEOKV_COMMIT:0:12}"
 mkdir -p "$NK/bin"
 install -m 755 "$NAMEOKV_BIN" "$NK/bin/nameokv-server"
@@ -98,6 +107,10 @@ REDIS_DIR=$ROOT/redis-$REDIS_VERSION
 VALKEY_DIR=$ROOT/valkey-$VALKEY_VERSION
 DRAGONFLY_BIN=$DF/bin/dragonfly
 SABLEDB_BIN=$SDB/bin/sabledb
+PIKA_BIN=$PK/bin/pika
+KEYDB_IMAGE=$KEYDB_IMAGE
+KVROCKS_IMAGE=$KVROCKS_IMAGE
+GARNET_IMAGE=$GARNET_IMAGE
 NAMEOKV_BIN=$NK/bin/nameokv-server
 NAMEOKV_COMMIT=$NAMEOKV_COMMIT
 MEMTIER_IMAGE=$MEMTIER_IMAGE
@@ -112,6 +125,10 @@ EOF
   echo "valkey: $("$ROOT/valkey-$VALKEY_VERSION/bin/valkey-server" --version)  sha256 $VALKEY_SHA256"
   echo "dragonfly: $("$DF/bin/dragonfly" --version 2>&1 | head -1 | sed 's/\x1b\[[0-9;]*m//g')  sha256 $DRAGONFLY_SHA256"
   echo "sabledb: commit $SABLEDB_COMMIT (benchmark submodule $SABLEDB_BENCH_COMMIT)  sha256 $(sha256sum "$SDB/bin/sabledb" | cut -d' ' -f1)"
+  echo "pika: $PIKA_VERSION  sha256 $PIKA_SHA256"
+  echo "keydb: $KEYDB_VERSION $KEYDB_IMAGE"
+  echo "kvrocks: $KVROCKS_VERSION $KVROCKS_IMAGE"
+  echo "garnet: $GARNET_VERSION $GARNET_IMAGE"
   echo "nameokv: $("$NK/bin/nameokv-server" --version 2>&1 | head -1)  commit $NAMEOKV_COMMIT  sha256 $(sha256sum "$NK/bin/nameokv-server" | cut -d' ' -f1)"
   echo "memtier: $MEMTIER_IMAGE"
 } >"$ROOT/manifest.txt"

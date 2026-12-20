@@ -1,0 +1,5 @@
+NameoKV 0.1.3 (9f4069e8, aarch64-apple-darwin) by NameOcean, listening on 127.0.0.1:6499
+serving clients on 8 threads
+WARNING: no password and protected mode off: anyone who can reach 127.0.0.1:6499 has full access
+snapshots: /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/nameokv/dump.rdb (save disabled)
+shutting down (snapshots disabled, nothing saved)
