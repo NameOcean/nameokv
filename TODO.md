@@ -205,7 +205,18 @@ lookup itself. In order of size:
    7.52M), ~3,450 instructions, on 7 cores. Values are still copied once
    into the store (`a[2].clone()`); slices of the input would save that
    copy too, but need every handler changed.
-3. Replies written into `output` directly for GET/SET-like commands.
+3. ~~Replies written into `output` directly~~ **tried 2026-12-21, not
+   worth it now**: a static "OK" (`Frame::Simple` as `Cow<'static, str>`,
+   `34ef4f4`, reverted) gave the same ~4,355 instructions per request
+   and 7.33M vs 7.43M (noise); `Frame::encode` is 0.6% of cycles and
+   GET's `to_vec` of a 32 B value about 1% by estimate, below the
+   run-to-run spread (±1.5%) and needing MULTI/Lua kept on `Frame`.
+   Also tried: the coarse clock once per batch of commands (`95f45ed`,
+   reverted): 7.37M, noise; the ~10% of cycles perf shows on `RDTSC` in
+   `execute_command_in` is skid from the command's work around it.
+   What is left between us and Garnet (~4,355 vs ~3,450 instructions per
+   request) is spread over `Table::find` (4.9%), `Part::get` (4.5%),
+   the handlers, `arity`, `parse_command_into`: no single item above 5%.
 4. One stripe guard for single-key commands (no `Vec<MutexGuard>`).
 5. Statistics, the slow-log clock and `note_client_state` once per batch
    (per command when MONITOR/slowlog thresholds need it), and skip
