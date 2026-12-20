@@ -170,6 +170,25 @@ Goal: launch with the claim "fast in most areas" backed by the hizir
 comparison (`docs/benchmarks.md`, "Comparison"). Every number below is from
 hizir: server on cores 0-7, memtier on the other CCD, 200 connections.
 
+**Next: per-command overhead (found 2026-12-20).** Garnet 2.2.15 is 2%
+ahead pipelined (7.41M vs 7.24M) on 13% fewer cycles per request; the
+profile in `docs/benchmarks.md` ("Why Garnet is ahead with pipelining")
+puts ~40% of NameoKV's cycles in per-command overhead and ~10% in the
+lookup itself. In order of size:
+1. Dispatch once: a command id from the name without uppercasing into a
+   new `Vec` (`execute_command`), so `run_shared`/`execute_args` match an
+   id, not strings; `introspect::slot`/`slot_meta`/`stripe_mask` from it.
+2. Borrowed arguments: parse into slices of the input buffer, copy only
+   what is stored (`Vec<Vec<u8>>` and `Frame` now cost ~11% with
+   malloc/free).
+3. Replies written into `output` directly for GET/SET-like commands.
+4. One stripe guard for single-key commands (no `Vec<MutexGuard>`).
+5. Statistics, the slow-log clock and `note_client_state` once per batch
+   (per command when MONITOR/slowlog thresholds need it), and skip
+   `notify::Scope::flush` when notifications are off.
+Measure each with `fab bench-build` + `fab bench-perfstat --variant
+nameokv-dev` (instructions per request: 5,067 now, Garnet 3,499).
+
 **Done so far (2026-12-09).**
 - foldhash instead of SipHash, one table lookup in `Store::get`/`set`,
   cheaper eviction clock (commit `915aeeb`).

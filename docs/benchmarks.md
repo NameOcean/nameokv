@@ -93,6 +93,59 @@ official images with `--network host`. Results:
 - A first try on the M3 Max laptop was useless: every server capped at
   ~100k requests/s there (see `bench/macos/README.md`).
 
+### Why Garnet is ahead with pipelining (2026-12-20)
+
+GET:SET 10:1 with `-P 16`, 200 connections, 10 s under `perf stat` and
+`perf trace -s` (`fab bench-perfstat`, `bench/compare/perfstat.sh`), then
+a `perf record` of v0.1.3 built with frame pointers (`fab bench-build
+--ref v0.1.3`, `fab bench-profile`):
+
+| per request | NameoKV 0.1.3 | Garnet 2.2.15 | Valkey 9.2.1 io8 |
+|---|---:|---:|---:|
+| ops/s in this window | 6.92M | 7.50M | 3.74M |
+| cores busy (of 8) | 7.97 | 7.05 | 7.98 |
+| CPU time | 1,151 ns | 941 ns | 2,131 ns |
+| instructions | 5,067 | 3,499 | 13,345 |
+| cycles | 4,160 | 3,548 | 8,568 |
+| system calls | 0.125 | 0.232 | 0.136 |
+| context switches | 0.000 | 0.022 | 0.000 |
+
+- Not the network: NameoKV makes one `recvfrom` and one `sendto` per
+  16-command batch (0.125 per request), half of Garnet's calls
+  (`recvfrom` 56%, `sendto` 28%, `epoll_wait` 9%, `sched_yield` 7%).
+- It is the work per command: NameoKV runs 45% more instructions per
+  request than Garnet and is out of CPU, while Garnet still has a core
+  free. Unpipelined, the per-request network cost hides this and NameoKV
+  leads; batching 16 commands per read leaves the per-command cost.
+- Where NameoKV's cycles go (self time, v0.1.3): the actual lookup and
+  store (`Table::find`, `Part::get`, `string::set`) are ~10%; kernel,
+  mostly the loopback TCP send that also delivers to the client, ~34%
+  inclusive. Per-command overhead is ~40%:
+  - dispatch and bookkeeping ~23%: `execute_command` 12% self
+    (uppercasing the name into a new `Vec`, statistics with a clock read,
+    `note_client_state`'s eight atomic stores for CLIENT LIST),
+    `execute_args` 3.7%, `arity` 2.0%, `introspect::{slot, slot_meta,
+    command_index, stripe_mask}` 3.5%, `memcmp` 1.5% (commands matched by
+    name, one string compare after another);
+  - `run_shared` 9.4% self, plus stripe locking ~3.5% (`StripeMask`, a
+    `Vec<MutexGuard>` per command, `StripeView` drop);
+  - parsing into owned arguments ~6% (`parse_command`, `blob`, `memcpy`,
+    `Frame` drop) and allocation ~5% (mimalloc `malloc`/`free`: the
+    argument `Vec`s, the name, the reply `Frame`);
+  - `notify::Scope::flush` 0.7% with notifications off.
+- Garnet's design avoids exactly these (its `RespServerSession` and
+  `website/docs/dev/processing.md`): it parses commands in place from the
+  receive buffer (pointers, no copies), finds the command with a fast
+  parse into an enum, writes replies straight into the send buffer
+  (`dcurr`), enters epoch protection and records metrics once per batch,
+  and Tsavorite's hash index takes no lock per operation.
+- What would close the gap: a fast path for single-key commands that
+  borrows arguments from the input buffer, dispatches on a command id
+  computed once, encodes the reply straight into `output`, locks one
+  stripe without a `Vec`, and moves statistics and CLIENT LIST state to
+  once per batch. Halving the per-command overhead is ~20% of the cycles,
+  ~+25% pipelined (9M requests/s, ahead of Garnet). See `TODO.md`.
+
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
 Made with [bench/compare/](../bench/compare/README.md) (scripts, settings
