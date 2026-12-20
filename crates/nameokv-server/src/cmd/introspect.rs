@@ -107,6 +107,38 @@ pub fn slot(name: &[u8], a: &Args) -> Option<usize> {
     Some(base)
 }
 
+/// The uppercase name of the top-level command at `index`
+/// ([`command_index`]), precomputed: commands match on it, and making it
+/// from the typed name would allocate for every command.
+pub(super) fn upper_name(index: usize) -> &'static [u8] {
+    static UPPER: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    &UPPER.get_or_init(|| {
+        META.iter()
+            .map(|m| m.name.to_ascii_uppercase().into_bytes())
+            .collect()
+    })[index]
+}
+
+/// [`slot`] for a command already found at `index`, except that an
+/// unknown subcommand of a container command gives `None` (it is refused
+/// before it runs, so it isn't counted); a container named alone keeps
+/// its own slot.
+pub(super) fn slot_at(index: usize, a: &Args) -> Option<usize> {
+    let base = offsets()[index];
+    let m = &META[index];
+    if m.subs.is_empty() {
+        return Some(base);
+    }
+    let Some(sub) = a.get(1) else {
+        return Some(base);
+    };
+    let sub = sub.to_ascii_lowercase();
+    m.subs
+        .iter()
+        .position(|s| s.name.as_bytes().get(m.name.len() + 1..) == Some(sub.as_slice()))
+        .map(|j| base + 1 + j)
+}
+
 /// Position in [`META`] of a top-level command (any case).
 pub(super) fn command_index(name: &[u8]) -> Option<usize> {
     // Pipelines mostly repeat a few commands (a script's EVALSHA and the
