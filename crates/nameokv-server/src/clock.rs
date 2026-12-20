@@ -117,6 +117,38 @@ mod tsc {
 /// source never changes in a process, so differences stay meaningful.
 #[inline]
 pub fn coarse_ms() -> u64 {
+    if let Some(ms) = BATCH_MS.with(|b| b.get()) {
+        return ms;
+    }
+    read_coarse_ms()
+}
+
+thread_local! {
+    static BATCH_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, [`coarse_ms`] on this thread returns the time read when
+/// it was made: a connection holds one while it runs the commands of one
+/// read, so a pipeline of them reads the clock once, not twice per
+/// command (`RDTSC` was ~10% of the cycles of a pipelined GET/SET).
+/// Redis likewise stamps keys with an LRU clock it updates periodically.
+pub struct CoarseBatch(Option<u64>);
+
+impl CoarseBatch {
+    pub fn start() -> Self {
+        let now = read_coarse_ms();
+        CoarseBatch(BATCH_MS.with(|b| b.replace(Some(now))))
+    }
+}
+
+impl Drop for CoarseBatch {
+    fn drop(&mut self) {
+        BATCH_MS.with(|b| b.set(self.0));
+    }
+}
+
+#[inline]
+fn read_coarse_ms() -> u64 {
     if let Some(ns) = tsc::now_ns() {
         return ns / 1_000_000;
     }
