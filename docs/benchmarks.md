@@ -145,6 +145,10 @@ a `perf record` of v0.1.3 built with frame pointers (`fab bench-build
   stripe without a `Vec`, and moves statistics and CLIENT LIST state to
   once per batch. Halving the per-command overhead is ~20% of the cycles,
   ~+25% pipelined (9M requests/s, ahead of Garnet). See `TODO.md`.
+- First step (`13bcb78`, 2026-12-20): looking the command up once per call
+  instead of three times and taking its uppercase name from a table cut
+  instructions per request from 5,267 to ~4,845 and gave +2-4.5%
+  (7.03-7.23M); the rest is in `TODO.md`.
 
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 

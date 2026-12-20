@@ -175,9 +175,18 @@ ahead pipelined (7.41M vs 7.24M) on 13% fewer cycles per request; the
 profile in `docs/benchmarks.md` ("Why Garnet is ahead with pipelining")
 puts ~40% of NameoKV's cycles in per-command overhead and ~10% in the
 lookup itself. In order of size:
-1. Dispatch once: a command id from the name without uppercasing into a
-   new `Vec` (`execute_command`), so `run_shared`/`execute_args` match an
-   id, not strings; `introspect::slot`/`slot_meta`/`stripe_mask` from it.
+1. ~~Dispatch once~~ **done 2026-12-20 (`13bcb78`)**: the command index is
+   looked up once per call, the uppercase name comes from a table
+   (`introspect::upper_name`), the slot from the index (`slot_at`, no
+   `slot_meta` search), `run_shared` takes the index, and precomputed
+   flags (`CONNECTION`, `RELATIVE_EXPIRY`) skip the connection commands and
+   the expiry rewrite. Measured with `fab bench-perfstat --variant
+   nameokv-dev` (P=16): instructions per request 5,267 -> ~4,845 (-8%),
+   6.92M -> 7.03-7.23M requests/s (+2-4.5%); `execute_command` self
+   11.9% -> 4.2%. Still to do in this item: `dispatch` (inside
+   `run_shared`'s closure, now the top symbol at 9.9%) still matches
+   the name against ~200 byte strings; a table of handlers by index would
+   end that.
 2. Borrowed arguments: parse into slices of the input buffer, copy only
    what is stored (`Vec<Vec<u8>>` and `Frame` now cost ~11% with
    malloc/free).
