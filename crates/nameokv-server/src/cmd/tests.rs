@@ -3985,3 +3985,32 @@ fn slot_at_matches_slot() {
     let i = introspect::command_index(&a[0]).unwrap();
     assert_eq!(introspect::slot_at(i, &a), None);
 }
+
+#[test]
+fn shared_commands_have_handlers() {
+    // run_shared calls dispatch_at by index: a command that takes that
+    // path without a table entry would answer "unknown command".
+    let mut handlers = 0;
+    for i in 0..introspect::commands() {
+        let has = handler_for(introspect::upper_name(i)).is_some();
+        handlers += has as usize;
+        // Connection commands (DISCARD, ...) return before run_shared.
+        if command_flags(i) & SHARED != 0 && command_flags(i) & CONNECTION == 0 {
+            assert!(
+                has,
+                "{} runs shared but has no handler",
+                introspect::meta_at(i).name
+            );
+        }
+    }
+    // The 186 keyspace commands of the dispatch table (GETRANGE and SUBSTR,
+    // DEL and UNLINK share code but each has its own entry).
+    assert_eq!(handlers, 186);
+    let get = introspect::command_index(b"GET").unwrap();
+    assert!(handler_for(b"GET").is_some() && handler_for(b"get").is_none());
+    assert!(dispatch_table_has(get));
+}
+
+fn dispatch_table_has(i: usize) -> bool {
+    handler_for(introspect::upper_name(i)).is_some()
+}
