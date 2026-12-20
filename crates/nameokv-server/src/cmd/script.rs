@@ -158,7 +158,7 @@ fn to_frame(v: &Value) -> Frame {
                 return Frame::Error(single_line(&e.to_string_lossy()));
             }
             if let Ok(Value::String(s)) = t.raw_get::<Value>("ok") {
-                return Frame::Simple(single_line(&s.to_string_lossy()).into());
+                return Frame::Simple(single_line(&s.to_string_lossy()));
             }
             match t.raw_get::<Value>("double") {
                 Ok(Value::Number(n)) => return Frame::Double(n),

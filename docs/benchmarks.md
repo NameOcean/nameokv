@@ -160,6 +160,9 @@ a `perf record` of v0.1.3 built with frame pointers (`fab bench-build
   arguments: ~4,355 instructions per request, 7.43M on average (3 runs)
   against 7.52M for Garnet measured right after: about 1% apart, within
   the run-to-run spread (was ~7% at the start of this work).
+- Tried after that and reverted, as no change was measurable (3 runs
+  each): reading the coarse clock once per batch, and fixed status
+  replies without an allocation. See `TODO.md`.
 
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 

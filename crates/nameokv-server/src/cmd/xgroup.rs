@@ -92,10 +92,10 @@ fn subcommand_syntax(cmd: &str, a: &Args) -> Frame {
 }
 
 fn help(cmd: &str, lines: &[&str]) -> Frame {
-    let mut out = vec![Frame::Simple(
-        format!("{cmd} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:").into(),
-    )];
-    out.extend(lines.iter().map(|l| Frame::Simple(l.to_string().into())));
+    let mut out = vec![Frame::Simple(format!(
+        "{cmd} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"
+    ))];
+    out.extend(lines.iter().map(|l| Frame::Simple(l.to_string())));
     out.push(Frame::Simple("HELP".into()));
     out.push(Frame::Simple("    Print this help.".into()));
     Frame::Array(out)
