@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use nameokv_protocol::{Frame, Request, parse_command};
+use nameokv_protocol::{Frame, parse_command_into};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -572,6 +572,7 @@ where
     let kill = Arc::clone(&inbox.kill);
     let mut input: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let mut output: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let mut args = ArgBuffers::default();
     loop {
         // Read each time: CONFIG SET can change it.
         let idle_timeout = match db.persistence().live.timeout() {
@@ -603,7 +604,7 @@ where
                     return Ok(());
                 }
                 count_in(db, client, n);
-                let mut after = run_commands(&mut input, &mut output, db, client);
+                let mut after = run_commands(&mut input, &mut output, &mut args, db, client);
                 loop {
                     // Writes must reach the AOF before they are acknowledged.
                     // If the log can't be written, the replies are still
@@ -641,7 +642,7 @@ where
                                 () = db.hub().clients.wait_unpaused() => {}
                                 () = kill.notified() => return Ok(()),
                             }
-                            after = run_commands(&mut input, &mut output, db, client);
+                            after = run_commands(&mut input, &mut output, &mut args, db, client);
                         }
                         After::Block(wait) => {
                             let Some(reply) =
@@ -653,7 +654,7 @@ where
                             reply.encode(&mut output, client.resp3());
                             // Carry on with whatever was pipelined behind
                             // the blocking command.
-                            after = run_commands(&mut input, &mut output, db, client);
+                            after = run_commands(&mut input, &mut output, &mut args, db, client);
                         }
                     }
                 }
@@ -792,32 +793,62 @@ fn push_message(output: &mut Vec<u8>, msg: &[u8], resp3: bool) {
 /// Each command takes the keyspace lock it needs itself: most hold it
 /// shared and lock only their keys' stripes, so connections run side by
 /// side (see `Db::shared`).
-fn run_commands(input: &mut Vec<u8>, output: &mut Vec<u8>, db: &Db, client: &mut Client) -> After {
+/// A connection's argument buffers, reused from one command to the next
+/// so that parsing a command allocates nothing once they have grown to
+/// fit (a command's arguments were ~11% of a pipelined GET/SET's cycles
+/// in `malloc`/`free`).
+#[derive(Default)]
+struct ArgBuffers(Vec<Vec<u8>>);
+
+impl ArgBuffers {
+    /// Most arguments kept, and the largest one kept, between commands:
+    /// beyond them an idle connection would hold on to a big command's
+    /// memory.
+    const MAX_KEPT: usize = 16;
+    const MAX_KEPT_LEN: usize = 4096;
+
+    fn trim(&mut self) {
+        self.0.truncate(Self::MAX_KEPT);
+        for arg in &mut self.0 {
+            if arg.capacity() > Self::MAX_KEPT_LEN {
+                *arg = Vec::new();
+            }
+        }
+    }
+}
+
+fn run_commands(
+    input: &mut Vec<u8>,
+    output: &mut Vec<u8>,
+    buffers: &mut ArgBuffers,
+    db: &Db,
+    client: &mut Client,
+) -> After {
     let mut consumed = 0;
     let mut after = After::Continue;
     while consumed < input.len() {
-        match parse_command(&input[consumed..]) {
-            Ok(Some((request, used))) => {
-                let args = match request {
-                    Request::Args(args) => Ok(args),
-                    Request::Other(frame) => cmd::into_args(frame),
+        let args = &mut buffers.0;
+        match parse_command_into(&input[consumed..], args) {
+            Ok(Some((other, used))) => {
+                let parsed = match other {
+                    None => Ok(()),
+                    Some(frame) => cmd::into_args(frame).map(|a| *args = a),
                 };
                 if let Some(mode) = db.hub().clients.paused() {
                     let none: &[Vec<u8>] = &[];
-                    if cmd::held_by_pause(mode, args.as_deref().unwrap_or(none), client) {
+                    let held = if parsed.is_ok() { &args[..] } else { none };
+                    if cmd::held_by_pause(mode, held, client) {
                         after = After::Paused;
                         break;
                     }
                 }
                 consumed += used;
-                let args = match args {
-                    Ok(args) => args,
-                    Err(reply) => {
-                        reply.encode(output, client.resp3());
-                        continue;
-                    }
-                };
-                let outcome = cmd::execute_command(args, db, client);
+                if let Err(reply) = parsed {
+                    reply.encode(output, client.resp3());
+                    continue;
+                }
+                let outcome = cmd::execute_command_in(args, db, client);
+                buffers.trim();
                 // CLIENT KILL of this very client: reply, then close.
                 if client.info.is_killed() {
                     if let Outcome::Reply(reply) | Outcome::Close(reply) = outcome {

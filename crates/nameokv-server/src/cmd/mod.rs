@@ -75,6 +75,12 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
 
 /// Runs one command line given as its arguments (name first).
 pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
+    execute_command_in(&mut args, db, client)
+}
+
+/// [`execute_command`] on arguments the caller keeps (and reuses: MULTI
+/// takes them, leaving `args` empty; some commands rewrite them).
+pub fn execute_command_in(args: &mut Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
     if args.is_empty() {
         return Outcome::Silent;
     }
@@ -91,7 +97,7 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
     };
     // Unknown commands and unknown subcommands are refused before they
     // run: no statistics, no slow log (as in the reference server).
-    let slot = index.and_then(|i| introspect::slot_at(i, &args));
+    let slot = index.and_then(|i| introspect::slot_at(i, args));
     let slot_flags = slot.map_or(0, introspect::slot_flags);
     let queuing = client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name);
     let mut flags = 0;
@@ -102,7 +108,7 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
         flags |= crate::stats::NO_TOUCH;
     }
     crate::stats::set_flags(flags);
-    let outcome = execute_args(&mut args, name, index, db, client);
+    let outcome = execute_args(args, name, index, db, client);
     crate::stats::set_flags(0);
     // Timed from when the keyspace lock was taken (commands that don't
     // take it are too quick to time).
@@ -128,7 +134,7 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
         stats.record(slot, elapsed, result);
         if stats.is_slow(elapsed) && slot_flags & introspect::SKIP_SLOWLOG == 0 {
             let name = client.info.name().unwrap_or_default();
-            stats.log_slow(&args, elapsed, &client.info.addr, name);
+            stats.log_slow(args, elapsed, &client.info.addr, name);
         }
     }
     note_client_state(client, slot, crate::clients::now_ms());

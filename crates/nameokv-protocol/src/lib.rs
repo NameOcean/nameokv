@@ -109,18 +109,37 @@ pub enum Request {
 /// every malformed input, goes through [`parse`], so the results and
 /// errors are the same.
 pub fn parse_command(buf: &[u8]) -> Result<Option<(Request, usize)>, ProtocolError> {
+    let mut args = Vec::new();
+    Ok(
+        parse_command_into(buf, &mut args)?.map(|(other, used)| match other {
+            None => (Request::Args(args), used),
+            Some(frame) => (Request::Other(frame), used),
+        }),
+    )
+}
+
+/// [`parse_command`] that reads the arguments into `args`, reusing its
+/// buffers (a connection keeps one `args` across commands, so the usual
+/// command allocates nothing). `Some((None, used))`: the command is in
+/// `args`; `Some((Some(frame), used))`: it is something else, as
+/// [`parse_command`]'s `Request::Other`, and `args` holds nothing useful.
+pub fn parse_command_into(
+    buf: &[u8],
+    args: &mut Vec<Vec<u8>>,
+) -> Result<Option<(Option<Frame>, usize)>, ProtocolError> {
     if buf.first() == Some(&b'*') {
-        if let Some(found) = parse_bulk_array(buf) {
-            return Ok(found.map(|(args, used)| (Request::Args(args), used)));
+        if let Some(found) = parse_bulk_array(buf, args) {
+            return Ok(found.map(|used| (None, used)));
         }
     }
-    Ok(parse(buf)?.map(|(frame, used)| (Request::Other(frame), used)))
+    Ok(parse(buf)?.map(|(frame, used)| (Some(frame), used)))
 }
 
 /// The fast path of [`parse_command`]: `Some(None)` if more bytes are
 /// needed, `None` if the input isn't a well-formed array of bulk strings
 /// within the limits (the caller then parses it the general way).
-fn parse_bulk_array(buf: &[u8]) -> Option<Option<(Vec<Vec<u8>>, usize)>> {
+/// The arguments go into `args`, reusing the `Vec`s already there.
+fn parse_bulk_array(buf: &[u8], args: &mut Vec<Vec<u8>>) -> Option<Option<usize>> {
     let Some(line_end) = find_crlf(buf, 1) else {
         return Some(None);
     };
@@ -128,9 +147,9 @@ fn parse_bulk_array(buf: &[u8]) -> Option<Option<(Vec<Vec<u8>>, usize)>> {
     if count > MAX_ARRAY_LEN as usize {
         return None;
     }
-    let mut args = Vec::with_capacity(count.min(1024));
+    args.truncate(count);
     let mut pos = line_end + 2;
-    for _ in 0..count {
+    for i in 0..count {
         match buf.get(pos) {
             None => return Some(None),
             Some(b'$') => {}
@@ -151,10 +170,16 @@ fn parse_bulk_array(buf: &[u8]) -> Option<Option<(Vec<Vec<u8>>, usize)>> {
         if &buf[end..end + 2] != b"\r\n" {
             return None;
         }
-        args.push(buf[start..end].to_vec());
+        match args.get_mut(i) {
+            Some(arg) => {
+                arg.clear();
+                arg.extend_from_slice(&buf[start..end]);
+            }
+            None => args.push(buf[start..end].to_vec()),
+        }
         pos = end + 2;
     }
-    Some(Some((args, pos)))
+    Some(Some(pos))
 }
 
 /// A non-negative length in plain decimal digits (`None` for anything
@@ -659,6 +684,32 @@ mod tests {
                     String::from_utf8_lossy(buf)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn parse_command_into_reuses_buffers() {
+        // One buffer across commands of more, fewer, longer and shorter
+        // arguments, an inline command and incomplete input: each result
+        // is what a fresh parse gives.
+        let inputs: [&[u8]; 7] = [
+            b"*3\r\n$3\r\nSET\r\n$5\r\nkey:1\r\n$10\r\n0123456789\r\n",
+            b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
+            b"*1\r\n$4\r\nPING\r\n",
+            b"*4\r\n$4\r\nMSET\r\n$1\r\na\r\n$0\r\n\r\n$2\r\nbb\r\n",
+            b"PING hello\r\n",
+            b"*2\r\n$3\r\nGET\r\n$5\r\nab",
+            b"*0\r\n",
+        ];
+        let mut args = vec![b"leftover".to_vec(); 5];
+        for input in inputs {
+            let fresh = parse_command(input).unwrap();
+            let reused = parse_command_into(input, &mut args).unwrap();
+            let reused = reused.map(|(other, used)| match other {
+                None => (Request::Args(args.clone()), used),
+                Some(frame) => (Request::Other(frame), used),
+            });
+            assert_eq!(reused, fresh, "{}", String::from_utf8_lossy(input));
         }
     }
 }
