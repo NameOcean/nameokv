@@ -274,7 +274,7 @@ impl<'a> Reader<'a> {
                         ),
                         t => Some(t),
                     };
-                    if self.live_field(at) {
+                    if self.live_field(at)? {
                         pairs.push((field, value, at));
                     }
                 }
@@ -293,7 +293,7 @@ impl<'a> Reader<'a> {
                 let mut it = items.into_iter();
                 while let (Some(f), Some(v), Some(t)) = (it.next(), it.next(), it.next()) {
                     let at = ttl_item(&t)?;
-                    if self.live_field(at) {
+                    if self.live_field(at)? {
                         pairs.push((f.into_bytes(), v.into_bytes(), at));
                     }
                 }
@@ -398,7 +398,7 @@ impl<'a> Reader<'a> {
                                 .map_err(|_| RdbError::Corrupt("hash field TTL out of range"))?,
                         ),
                     };
-                    if self.live_field(at) {
+                    if self.live_field(at)? {
                         pairs.push((field, value, at));
                     }
                 }
@@ -408,19 +408,20 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Whether to load a hash field or set member whose own TTL is `at`
-    /// (unix ms): one already past is dropped, as the reference server
-    /// expires it at once; a live one can't be kept yet, so the key is
-    /// refused (`what` says what it is).
     /// Whether to load a hash field whose own deadline is `at` (unix ms):
     /// not one already past, as the reference server expires it at once.
-    fn live_field(&mut self, at: Option<u64>) -> bool {
+    /// A deadline past the reference server's limit (2^48 - 1 ms) makes
+    /// the file corrupt, as there.
+    fn live_field(&mut self, at: Option<u64>) -> R<bool> {
         match at {
+            Some(at) if at > FIELD_EXPIRY_MAX_MS => {
+                Err(RdbError::Corrupt("hash field TTL out of range"))
+            }
             Some(at) if at <= self.now_ms => {
                 self.expired_fields += 1;
-                false
+                Ok(false)
             }
-            _ => true,
+            _ => Ok(true),
         }
     }
 
@@ -813,6 +814,9 @@ fn parse_score(bytes: &[u8]) -> R<f64> {
     }
     Ok(v)
 }
+
+/// The latest field deadline the reference server accepts (`EB_EXPIRE_TIME_MAX`).
+const FIELD_EXPIRY_MAX_MS: u64 = (1 << 48) - 1;
 
 const SET_MEMBER_TTL: &str = "set members with their own TTL";
 

@@ -498,3 +498,37 @@ fn names_modules_and_metadata_classes() {
     );
     assert_eq!(module_name(u64::MAX), "_________");
 }
+
+/// Found by the fuzzer: a hash field deadline beyond the reference
+/// server's limit (2^48 - 1 ms) loaded, and the file NameoKV then wrote
+/// didn't read back. Such a file is corrupt, as on the reference server.
+#[test]
+fn refuses_field_deadlines_out_of_range() {
+    let data = include_bytes!("../../../../fuzz/seeds/rdb/regress-field-ttl-range.rdb");
+    let Err(err) = crate::rdb::read(data, 16) else {
+        panic!("loaded a field deadline out of range");
+    };
+    assert!(
+        err.to_string().contains("hash field TTL out of range"),
+        "{err}"
+    );
+
+    // At the limit a field loads, writes and reads back.
+    let mut ks = Keyspace::default();
+    let at = (1u64 << 48) - 1;
+    ks.db(0).set(
+        b"h".to_vec(),
+        Entry::new(Value::Hash(Dict::from_triples(vec![(
+            b"f".to_vec(),
+            b"v".to_vec(),
+            Some(at),
+        )]))),
+    );
+    let mut out = Vec::new();
+    crate::rdb::write(&ks, &mut out).unwrap();
+    let (mut again, _) = crate::rdb::read(&out, 16).unwrap();
+    let Some(Value::Hash(h)) = again.db(0).get(b"h").map(|e| e.value.clone()) else {
+        panic!("hash missing");
+    };
+    assert_eq!(h.ttl(b"f"), Some(at));
+}
