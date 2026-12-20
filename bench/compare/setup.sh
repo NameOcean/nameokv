@@ -5,6 +5,7 @@
 #   $ROOT/redis-<v>/bin      redis-server, redis-cli, redis-benchmark (built from the tarball)
 #   $ROOT/valkey-<v>/bin     valkey-server, valkey-cli, valkey-benchmark
 #   $ROOT/dragonfly-<v>/bin  dragonfly (release binary)
+#   $ROOT/sabledb-<sha>/bin  sabledb + server.ini (built from source in a rust container)
 #   $ROOT/nameokv-<sha>/bin  nameokv-server (static musl release build)
 #   memtier_benchmark        Docker image pinned by digest (run with --network host)
 #   $ROOT/servers.env        the binary paths run.sh uses
@@ -61,6 +62,29 @@ if [[ ! -x $DF/bin/dragonfly ]]; then
   echo "dragonfly $DRAGONFLY_VERSION: installed in $DF"
 fi
 
+SDB="$ROOT/sabledb-${SABLEDB_COMMIT:0:12}"
+if [[ ! -x $SDB/bin/sabledb ]]; then
+  fetch "$SABLEDB_URL" "$SABLEDB_SHA256" "sabledb-$SABLEDB_COMMIT.tar.gz"
+  fetch "$SABLEDB_BENCH_URL" "$SABLEDB_BENCH_SHA256" "sabledb-benchmark-$SABLEDB_BENCH_COMMIT.tar.gz"
+  src="$ROOT/src/sabledb-$SABLEDB_COMMIT"
+  rm -rf "$src"
+  tar -xzf "$ROOT/src/sabledb-$SABLEDB_COMMIT.tar.gz" -C "$ROOT/src"
+  rm -rf "$src/submodules/benchmark"
+  mkdir -p "$src/submodules/benchmark"
+  tar -xzf "$ROOT/src/sabledb-benchmark-$SABLEDB_BENCH_COMMIT.tar.gz" -C "$src/submodules/benchmark" --strip-components=1
+  # RocksDB's bindings need clang; the build stays in the container (and a cargo volume).
+  docker volume create kvbench-cargo >/dev/null
+  docker run --rm -v "$src:/src" -v kvbench-cargo:/usr/local/cargo/registry -w /src rust:1.94-bookworm bash -c \
+    "apt-get update -qq && apt-get install -y -qq --no-install-recommends clang libclang-dev >/dev/null \
+     && cargo build -q --release -p sabledb && chown -R $(id -u):$(id -g) /src" \
+    >"$ROOT/src/sabledb-$SABLEDB_COMMIT.build.log" 2>&1 ||
+    { tail -30 "$ROOT/src/sabledb-$SABLEDB_COMMIT.build.log" >&2; exit 1; }
+  mkdir -p "$SDB/bin"
+  install -m 755 "$src/target/release/sabledb" "$SDB/bin/sabledb"
+  install -m 644 "$src/server.ini" "$SDB/bin/server.ini"
+  echo "sabledb ${SABLEDB_COMMIT:0:12}: installed in $SDB"
+fi
+
 NK="$ROOT/nameokv-${NAMEOKV_COMMIT:0:12}"
 mkdir -p "$NK/bin"
 install -m 755 "$NAMEOKV_BIN" "$NK/bin/nameokv-server"
@@ -73,6 +97,7 @@ cat >"$ROOT/servers.env" <<EOF
 REDIS_DIR=$ROOT/redis-$REDIS_VERSION
 VALKEY_DIR=$ROOT/valkey-$VALKEY_VERSION
 DRAGONFLY_BIN=$DF/bin/dragonfly
+SABLEDB_BIN=$SDB/bin/sabledb
 NAMEOKV_BIN=$NK/bin/nameokv-server
 NAMEOKV_COMMIT=$NAMEOKV_COMMIT
 MEMTIER_IMAGE=$MEMTIER_IMAGE
@@ -86,6 +111,7 @@ EOF
   echo "redis: $("$ROOT/redis-$REDIS_VERSION/bin/redis-server" --version)  sha256 $REDIS_SHA256"
   echo "valkey: $("$ROOT/valkey-$VALKEY_VERSION/bin/valkey-server" --version)  sha256 $VALKEY_SHA256"
   echo "dragonfly: $("$DF/bin/dragonfly" --version 2>&1 | head -1 | sed 's/\x1b\[[0-9;]*m//g')  sha256 $DRAGONFLY_SHA256"
+  echo "sabledb: commit $SABLEDB_COMMIT (benchmark submodule $SABLEDB_BENCH_COMMIT)  sha256 $(sha256sum "$SDB/bin/sabledb" | cut -d' ' -f1)"
   echo "nameokv: $("$NK/bin/nameokv-server" --version 2>&1 | head -1)  commit $NAMEOKV_COMMIT  sha256 $(sha256sum "$NK/bin/nameokv-server" | cut -d' ' -f1)"
   echo "memtier: $MEMTIER_IMAGE"
 } >"$ROOT/manifest.txt"

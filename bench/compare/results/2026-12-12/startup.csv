@@ -1,0 +1,31 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+startup,nameokv,load 2388 MB RDB with 20000000 keys,1,,,,,,,,11.80,seconds
+startup,nameokv,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv,load 2388 MB RDB with 20000000 keys,2,,,,,,,,9.77,seconds
+startup,nameokv,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv,load 2388 MB RDB with 20000000 keys,3,,,,,,,,9.00,seconds
+startup,nameokv,keys after load,3,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,1,,,,,,,,1.45,seconds
+startup,nameokv-dev,keys after load,1,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,2,,,,,,,,1.37,seconds
+startup,nameokv-dev,keys after load,2,,,,,,,,20000000,keys
+startup,nameokv-dev,load 2388 MB RDB with 20000000 keys,3,,,,,,,,1.46,seconds
+startup,nameokv-dev,keys after load,3,,,,,,,,20000000,keys
+startup,redis,load 2388 MB RDB with 20000000 keys,1,,,,,,,,7.60,seconds
+startup,redis,keys after load,1,,,,,,,,20000000,keys
+startup,redis,load 2388 MB RDB with 20000000 keys,2,,,,,,,,8.08,seconds
+startup,redis,keys after load,2,,,,,,,,20000000,keys
+startup,redis,load 2388 MB RDB with 20000000 keys,3,,,,,,,,7.94,seconds
+startup,redis,keys after load,3,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,1,,,,,,,,8.84,seconds
+startup,valkey,keys after load,1,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,2,,,,,,,,9.05,seconds
+startup,valkey,keys after load,2,,,,,,,,20000000,keys
+startup,valkey,load 2388 MB RDB with 20000000 keys,3,,,,,,,,9.08,seconds
+startup,valkey,keys after load,3,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,1,,,,,,,,6.37,seconds
+startup,dragonfly,keys after load,1,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,2,,,,,,,,6.64,seconds
+startup,dragonfly,keys after load,2,,,,,,,,20000000,keys
+startup,dragonfly,load 2388 MB RDB with 20000000 keys,3,,,,,,,,6.72,seconds
+startup,dragonfly,keys after load,3,,,,,,,,20000000,keys

@@ -7,6 +7,7 @@
 #
 # Workloads: getset rate types multi memory aof startup notify  (see README.md)
 # Servers:   redis redis-io8 valkey valkey-io8 dragonfly nameokv  (default: all)
+#            sabledb (opt-in: RocksDB on /dev/shm, WAL off)
 #
 # Each server runs alone, pinned to SERVER_CPUS; memtier runs in Docker
 # (--network host) pinned to CLIENT_CPUS. On hizir the two CCDs are CPUs
@@ -118,6 +119,20 @@ start_server() { # start_server <variant> <dir> [extra args...]
     dragonfly)
       cmd=("$DRAGONFLY_BIN" "${common[@]}" --proactor_threads="$THREADS" --dbfilename=
         --version_check=false --logtostderr "$@") ;;
+    sabledb)
+      # Configured by its ini, not flags: upstream server.ini with our port,
+      # $THREADS workers, and the closest to "persistence off" it has: the
+      # RocksDB directory on tmpfs (README's own advice) and the WAL disabled.
+      # A fresh database per start.
+      local db=/dev/shm/kvbench-sabledb ini="$dir/sabledb.ini"
+      rm -rf "$db"
+      sed -e "s|^public_address = .*|public_address = 127.0.0.1:$PORT|" \
+        -e "s|^private_address = .*|private_address = 127.0.0.1:$((PORT + 1000))|" \
+        -e "s|^workers = .*|workers = $THREADS|" -e "s|^log_level = .*|log_level = warn|" \
+        -e "s|^db_path = .*|db_path = \"$db\"|" -e "s|^config_dir = .*|config_dir = \"$dir\"|" \
+        -e "s|^disable_wal = .*|disable_wal = true|" \
+        "$(dirname "${SABLEDB_BIN:?rerun fab bench-setup}")/server.ini" >"$ini"
+      cmd=("$SABLEDB_BIN" "$ini" "$@") ;;
     nameokv|nameokv-dev)
       # Tokio sizes its worker pool from the CPU affinity mask (taskset).
       # nameokv-dev is the build of `fab bench-build` (work in progress).
