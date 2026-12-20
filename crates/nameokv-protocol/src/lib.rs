@@ -22,7 +22,7 @@ pub const MAX_INLINE_LEN: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
-    Simple(String),
+    Simple(std::borrow::Cow<'static, str>),
     Error(String),
     Integer(i64),
     Bulk(Vec<u8>),
@@ -213,7 +213,7 @@ fn parse_at(buf: &[u8], pos: usize, depth: usize) -> ParseResult {
     let after_line = line_end + 2;
 
     match kind {
-        b'+' => Ok(Some((Frame::Simple(utf8(line)?), after_line))),
+        b'+' => Ok(Some((Frame::Simple(utf8(line)?.into()), after_line))),
         b'-' => Ok(Some((Frame::Error(utf8(line)?), after_line))),
         b':' => Ok(Some((Frame::Integer(parse_int(line)?), after_line))),
         b'$' => {

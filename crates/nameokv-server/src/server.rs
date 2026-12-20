@@ -1064,7 +1064,6 @@ fn run_commands(
     db: &Db,
     client: &mut Client,
 ) -> After {
-    let _clock = crate::clock::CoarseBatch::start();
     let mut consumed = 0;
     let mut after = After::Continue;
     // An upgrade waits for batches that passed the pause check.
