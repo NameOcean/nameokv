@@ -13,25 +13,38 @@ It is a clean-room implementation: written from the protocol and documented comm
 
 ## Performance
 
-One server on 8 cores, 200 connections, 3 runs of 60 s per case
-(2026-12-09; [full results and method](docs/benchmarks.md)). NameoKV's
-throughput against each:
+A cache load (GET:SET 10:1, 32 B values, 1M keys) from 200 connections,
+each server alone on the same 8 cores, 3 runs of 30 s, median
+(2026-12-20, NameoKV 0.1.3; [full results and method](docs/benchmarks.md)):
 
-| | Redis | Redis io8 | Valkey io8 | Dragonfly |
+| | Requests/s | p99 | 16 pipelined | p99 |
 |---|---:|---:|---:|---:|
-| Cache (GET/SET 10:1) | 7.7x | +19% | +14% | +7% |
-| Cache, 16 commands pipelined | 5.5x | 2.1x | 2.1x | 1.4x |
-| Queue (LPUSH+RPOP) | 6.7x | +11% | +9% | +6% |
-| Queue, 16 commands pipelined | 5.8x | 2.5x | 3.4x | 1.6x |
+| **NameoKV** | **1.16M** | **0.27 ms** | 7.24M | **0.61 ms** |
+| Valkey, 8 I/O threads | 1.06M | 0.28 ms | 3.77M | 1.37 ms |
+| Redis, 8 I/O threads | 1.01M | 0.38 ms | 3.58M | 1.07 ms |
+| Garnet | 861k | 0.76 ms | **7.41M** | 1.34 ms |
+| PikiwiDB | 743k | 0.97 ms | 1.79M | 2.65 ms |
+| SableDB | 706k | 0.39 ms | 1.59M | 3.66 ms |
+| Apache Kvrocks | 694k | 0.57 ms | 2.01M | 2.78 ms |
+| KeyDB | 285k | 12.03 ms | 1.75M | 3.77 ms |
+| Valkey, default (one thread) | 167k | 2.29 ms | 1.62M | 3.87 ms |
+| Redis, default (one thread) | 157k | 2.43 ms | 1.38M | 4.54 ms |
+
+NameoKV serves the most requests one at a time and has the lowest tail
+latency in both columns; pipelined, Garnet is 2% ahead (within its own
+run-to-run spread) at twice the p99. The disk-backed servers (PikiwiDB,
+SableDB, Kvrocks) ran with their RocksDB on tmpfs, their fastest setting.
+Against Dragonfly (full run of 2026-12-09) NameoKV was 7% ahead
+unpipelined and 1.4x pipelined, and lists used as queues (LPUSH+RPOP) rank
+like the cache load.
 
 Below peak load every server answers in 0.2-0.3 ms (p99), so a lightly
-loaded cache won't feel faster; one NameoKV server carries more (1.2M
-requests/s unpipelined, 7.6M pipelined) and keeps its tail latency lower
-with many connections. It is behind in memory per string key (~20% more
-than Redis in 0.1.0, ~10% since short keys and values are stored inline,
-in 0.1.2). One hot key with pipelining, behind in 0.1.0, is level with
-or ahead of Redis with I/O threads since commands queue for whoever holds
-the key (0.1.2; see docs/benchmarks.md).
+loaded cache won't feel faster; one NameoKV server carries more and keeps
+its tail latency lower with many connections. It is behind in memory per
+string key (~20% more than Redis in 0.1.0, ~10% since short keys and
+values are stored inline, in 0.1.2). One hot key with pipelining, behind
+in 0.1.0, is level with or ahead of Redis with I/O threads since commands
+queue for whoever holds the key (0.1.2; see docs/benchmarks.md).
 
 ## Documentation
 
