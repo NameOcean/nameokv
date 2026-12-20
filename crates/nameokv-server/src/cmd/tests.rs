@@ -3945,3 +3945,43 @@ fn sort_family() {
     run(&db, &["SET", "str", "x"]);
     assert_eq!(run(&db, &["SORT", "str"]), wrong_type());
 }
+
+#[test]
+fn precomputed_command_lists_name_real_commands() {
+    // CONNECTION and RELATIVE_EXPIRY come from these lists: a misspelled
+    // name would send that command down the wrong path without an error.
+    for name in CONNECTION_COMMANDS.iter().chain(RELATIVE_EXPIRY_COMMANDS) {
+        let i = introspect::command_index(name)
+            .unwrap_or_else(|| panic!("{} is not a command", String::from_utf8_lossy(name)));
+        assert_eq!(introspect::upper_name(i), *name);
+    }
+    let get = introspect::command_index(b"get").unwrap();
+    assert_eq!(command_flags(get) & (CONNECTION | RELATIVE_EXPIRY), 0);
+    let set = introspect::command_index(b"SET").unwrap();
+    assert_ne!(command_flags(set) & RELATIVE_EXPIRY, 0);
+    let exec = introspect::command_index(b"exec").unwrap();
+    assert_ne!(command_flags(exec) & CONNECTION, 0);
+}
+
+#[test]
+fn slot_at_matches_slot() {
+    let args = |v: &[&str]| v.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+    for a in [
+        args(&["GET", "k"]),
+        args(&["client", "list"]),
+        args(&["CLIENT"]),
+        args(&["config", "get", "x"]),
+    ] {
+        let i = introspect::command_index(&a[0]).unwrap();
+        assert_eq!(
+            introspect::slot_at(i, &a),
+            introspect::slot(&a[0], &a),
+            "{:?}",
+            a[0]
+        );
+    }
+    // An unknown subcommand isn't counted (it used to be filtered after slot()).
+    let a = args(&["CLIENT", "nosuch"]);
+    let i = introspect::command_index(&a[0]).unwrap();
+    assert_eq!(introspect::slot_at(i, &a), None);
+}

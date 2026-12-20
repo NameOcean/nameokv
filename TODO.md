@@ -170,6 +170,49 @@ Goal: launch with the claim "fast in most areas" backed by the hizir
 comparison (`docs/benchmarks.md`, "Comparison"). Every number below is from
 hizir: server on cores 0-7, memtier on the other CCD, 200 connections.
 
+**Next: per-command overhead (found 2026-12-20).** Garnet 2.2.15 is 2%
+ahead pipelined (7.41M vs 7.24M) on 13% fewer cycles per request; the
+profile in `docs/benchmarks.md` ("Why Garnet is ahead with pipelining")
+puts ~40% of NameoKV's cycles in per-command overhead and ~10% in the
+lookup itself. In order of size:
+1. ~~Dispatch once~~ **done 2026-12-20 (`13bcb78`)**: the command index is
+   looked up once per call, the uppercase name comes from a table
+   (`introspect::upper_name`), the slot from the index (`slot_at`, no
+   `slot_meta` search), `run_shared` takes the index, and precomputed
+   flags (`CONNECTION`, `RELATIVE_EXPIRY`) skip the connection commands and
+   the expiry rewrite. Measured with `fab bench-perfstat --variant
+   nameokv-dev` (P=16): instructions per request 5,267 -> ~4,845 (-8%),
+   6.92M -> 7.03-7.23M requests/s (+2-4.5%); `execute_command` self
+   11.9% -> 4.2%.
+   - Tried and reverted (`25f40b2`, `8239d58`): `dispatch`'s name match
+     as a table of handler functions by index. Same instructions per
+     request (~4,845), 6.98M vs 7.03M: rustc already turns the match
+     into a jump, and the indirect call stops the handlers from being
+     inlined. `run_shared`'s closure (9.9% self) is the handlers' own
+     work, not the match.
+   - Done 2026-12-21 (`a43d80b`): `clock::coarse_ms` (read for every
+     command by the key's access stamp and the client's last-command
+     time) comes from the time stamp counter where `mono_ns` uses it,
+     instead of the vDSO's `CLOCK_MONOTONIC_COARSE`, which was 7.7% of
+     the cycles. [vdso] gone from the profile; ~4,720 instructions per
+     request, 7.03-7.24M (avg 7.14M, +1.5%).
+2. ~~Borrowed arguments~~ **done 2026-12-21 (`f37ea82`)**, as reused
+   buffers rather than slices of the input: `parse_command_into` refills
+   the `Vec`s of a per-connection `ArgBuffers` (up to 16 arguments of
+   4 KiB kept), and `execute_command_in` runs on them, so no handler
+   changed. ~4,355 instructions per request (-7.6%), 7.34-7.54M
+   (avg 7.43M, +4%); Garnet measured right after: 7.38-7.62M (avg
+   7.52M), ~3,450 instructions, on 7 cores. Values are still copied once
+   into the store (`a[2].clone()`); slices of the input would save that
+   copy too, but need every handler changed.
+3. Replies written into `output` directly for GET/SET-like commands.
+4. One stripe guard for single-key commands (no `Vec<MutexGuard>`).
+5. Statistics, the slow-log clock and `note_client_state` once per batch
+   (per command when MONITOR/slowlog thresholds need it), and skip
+   `notify::Scope::flush` when notifications are off.
+Measure each with `fab bench-build` + `fab bench-perfstat --variant
+nameokv-dev` (instructions per request: 5,067 now, Garnet 3,499).
+
 **Done so far (2026-12-09).**
 - foldhash instead of SipHash, one table lookup in `Store::get`/`set`,
   cheaper eviction clock (commit `915aeeb`).

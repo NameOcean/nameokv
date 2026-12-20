@@ -7,6 +7,8 @@
 #
 # Workloads: getset rate types multi memory aof startup notify  (see README.md)
 # Servers:   redis redis-io8 valkey valkey-io8 dragonfly nameokv  (default: all)
+#            opt-in: sabledb (RocksDB on /dev/shm, WAL off), pika (RocksDB on
+#            /dev/shm), keydb kvrocks garnet (official images, --network host)
 #
 # Each server runs alone, pinned to SERVER_CPUS; memtier runs in Docker
 # (--network host) pinned to CLIENT_CPUS. On hizir the two CCDs are CPUs
@@ -118,6 +120,48 @@ start_server() { # start_server <variant> <dir> [extra args...]
     dragonfly)
       cmd=("$DRAGONFLY_BIN" "${common[@]}" --proactor_threads="$THREADS" --dbfilename=
         --version_check=false --logtostderr "$@") ;;
+    sabledb)
+      # Configured by its ini, not flags: upstream server.ini with our port,
+      # $THREADS workers, and the closest to "persistence off" it has: the
+      # RocksDB directory on tmpfs (README's own advice) and the WAL disabled.
+      # A fresh database per start.
+      local db=/dev/shm/kvbench-sabledb ini="$dir/sabledb.ini"
+      rm -rf "$db"
+      sed -e "s|^public_address = .*|public_address = 127.0.0.1:$PORT|" \
+        -e "s|^private_address = .*|private_address = 127.0.0.1:$((PORT + 1000))|" \
+        -e "s|^workers = .*|workers = $THREADS|" -e "s|^log_level = .*|log_level = warn|" \
+        -e "s|^db_path = .*|db_path = \"$db\"|" -e "s|^config_dir = .*|config_dir = \"$dir\"|" \
+        -e "s|^disable_wal = .*|disable_wal = true|" \
+        "$(dirname "${SABLEDB_BIN:?rerun fab bench-setup}")/server.ini" >"$ini"
+      cmd=("$SABLEDB_BIN" "$ini" "$@") ;;
+    pika)
+      # RocksDB-backed like SableDB: its directories on tmpfs, a fresh one per start.
+      local pd=/dev/shm/kvbench-pika
+      rm -rf "$pd"; mkdir -p "$pd"
+      sed -e "s|^port .*|port : $PORT|" -e "s|^thread-num .*|thread-num : $THREADS|" \
+        -e "s|^db-path .*|db-path : $pd/db/|" -e "s|^log-path .*|log-path : $pd/log/|" \
+        -e "s|^dump-path .*|dump-path : $pd/dump/|" -e "s|^db-sync-path .*|db-sync-path : $pd/dbsync/|" \
+        -e "s|^pidfile .*|pidfile : $pd/pika.pid|" -e "s|^daemonize .*|daemonize : no|" \
+        "$(dirname "${PIKA_BIN:?rerun fab bench-setup}")/../conf/pika.conf" >"$dir/pika.conf"
+      cmd=("$PIKA_BIN" -c "$dir/pika.conf" "$@") ;;
+    keydb|kvrocks|garnet)
+      # Official images: the container gets the server CPUs, host networking,
+      # and a throwaway filesystem (data dir inside the container).
+      local img args
+      case $v in
+        keydb) img=$KEYDB_IMAGE; args=(keydb-server --port "$PORT" --bind 127.0.0.1 --protected-mode no
+          --save "" --appendonly no --server-threads "$THREADS") ;;
+        kvrocks) img=$KVROCKS_IMAGE; args=(--port "$PORT" --bind 127.0.0.1 --workers "$THREADS"
+          --rocksdb.write_options.disable_wal yes) ;;
+        garnet) img=$GARNET_IMAGE; args=(--port "$PORT" --bind 127.0.0.1) ;;
+      esac
+      docker rm -f kvbench-server >/dev/null 2>&1 || true
+      docker run -d --name kvbench-server --network host --cpuset-cpus "$SERVER_CPUS" \
+        "${img:?rerun fab bench-setup}" "${args[@]}" "$@" >/dev/null
+      SERVER_PID=$(docker inspect -f '{{.State.Pid}}' kvbench-server)
+      SERVER_DOCKER=1
+      wait_ready "${READY_TIMEOUT:-120}" || { echo "$v did not start:" >&2; docker logs --tail 20 kvbench-server >&2; return 1; }
+      return 0 ;;
     nameokv|nameokv-dev)
       # Tokio sizes its worker pool from the CPU affinity mask (taskset).
       # nameokv-dev is the build of `fab bench-build` (work in progress).
@@ -135,14 +179,21 @@ wait_ready() { # wait_ready <seconds>: until PING answers PONG (not LOADING)
   local end=$((SECONDS + $1))
   while ((SECONDS < end)); do
     [[ $(cli ping 2>/dev/null) == PONG ]] && return 0
-    kill -0 "$SERVER_PID" 2>/dev/null || return 1
+    [[ -e /proc/$SERVER_PID ]] || return 1   # not kill -0: a container's server runs as another user
     sleep 0.02
   done
   return 1
 }
 
+SERVER_DOCKER=
 stop_server() {
   [[ -n $SERVER_PID ]] || return 0
+  if [[ -n $SERVER_DOCKER ]]; then
+    docker logs kvbench-server >"$OUT/server-$CUR.log" 2>&1 || true
+    docker rm -f kvbench-server >/dev/null 2>&1 || true
+    SERVER_PID= SERVER_DOCKER=
+    return 0
+  fi
   kill "$SERVER_PID" 2>/dev/null || true
   for _ in $(seq 100); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.1; done
   kill -9 "$SERVER_PID" 2>/dev/null || true

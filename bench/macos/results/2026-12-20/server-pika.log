@@ -1,0 +1,154 @@
+path : /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/pika.conf
+-----------Pika server----------
+pika_version: 4.0.5
+pika_git_sha:e5887a5bc3a4d60511b1304fe1dc506d053e6529
+pika_build_compile_date: 2026-12-20 03:41:12
+redis_version: 4.0.5
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I20261220 03:54:42.993462 44588737 base_conf.cc:336]  1 port 6499
+I20261220 03:54:42.993944 44588737 base_conf.cc:336]  2 db-instance-num 3
+I20261220 03:54:42.993952 44588737 base_conf.cc:336]  3 rocksdb-ttl-second 86400 * 7;
+I20261220 03:54:42.993959 44588737 base_conf.cc:336]  4 rocksdb-periodic-second 86400 * 3;
+I20261220 03:54:42.993964 44588737 base_conf.cc:336]  5 thread-num 8
+I20261220 03:54:42.993969 44588737 base_conf.cc:336]  6 rtc-cache-read yes
+I20261220 03:54:42.993974 44588737 base_conf.cc:336]  7 thread-pool-size 12
+I20261220 03:54:42.993979 44588737 base_conf.cc:336]  8 slow-cmd-pool no
+I20261220 03:54:42.993984 44588737 base_conf.cc:336]  9 slow-cmd-thread-pool-size 1
+I20261220 03:54:42.993989 44588737 base_conf.cc:336] 10 admin-thread-pool-size 2
+I20261220 03:54:42.993994 44588737 base_conf.cc:336] 11 slow-cmd-list 
+I20261220 03:54:42.993999 44588737 base_conf.cc:336] 12 admin-cmd-list info, ping, monitor, auth, config
+I20261220 03:54:42.994004 44588737 base_conf.cc:336] 13 sync-thread-num 6
+I20261220 03:54:42.994009 44588737 base_conf.cc:336] 14 sync-binlog-thread-num 1
+I20261220 03:54:42.994014 44588737 base_conf.cc:336] 15 log-path /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/log/
+I20261220 03:54:42.994019 44588737 base_conf.cc:336] 16 log-retention-time 7
+I20261220 03:54:42.994024 44588737 base_conf.cc:336] 17 log-net-activities no
+I20261220 03:54:42.994029 44588737 base_conf.cc:336] 18 db-path /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/db/
+I20261220 03:54:42.994035 44588737 base_conf.cc:336] 19 write-buffer-size 256M
+I20261220 03:54:42.994040 44588737 base_conf.cc:336] 20 proto-max-bulk-len 512M
+I20261220 03:54:42.994045 44588737 base_conf.cc:336] 21 arena-block-size 
+I20261220 03:54:42.994048 44588737 base_conf.cc:336] 22 timeout 60
+I20261220 03:54:42.994053 44588737 base_conf.cc:336] 23 requirepass 
+I20261220 03:54:42.994058 44588737 base_conf.cc:336] 24 masterauth 
+I20261220 03:54:42.994065 44588737 base_conf.cc:336] 25 instance-mode classic
+I20261220 03:54:42.994071 44588737 base_conf.cc:336] 26 databases 1
+I20261220 03:54:42.994076 44588737 base_conf.cc:336] 27 replication-num 0
+I20261220 03:54:42.994081 44588737 base_conf.cc:336] 28 consensus-level 0
+I20261220 03:54:42.994084 44588737 base_conf.cc:336] 29 dump-prefix 
+I20261220 03:54:42.994092 44588737 base_conf.cc:336] 30 dump-path /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/dump/
+I20261220 03:54:42.994098 44588737 base_conf.cc:336] 31 dump-expire 0
+I20261220 03:54:42.994103 44588737 base_conf.cc:336] 32 pidfile /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/pika.pid
+I20261220 03:54:42.994107 44588737 base_conf.cc:336] 33 maxclients 20000
+I20261220 03:54:42.994112 44588737 base_conf.cc:336] 34 target-file-size-base 20M
+I20261220 03:54:42.994117 44588737 base_conf.cc:336] 35 expire-logs-days 7
+I20261220 03:54:42.994123 44588737 base_conf.cc:336] 36 expire-logs-nums 10
+I20261220 03:54:42.994127 44588737 base_conf.cc:336] 37 root-connection-num 2
+I20261220 03:54:42.994132 44588737 base_conf.cc:336] 38 slowlog-write-errorlog no
+I20261220 03:54:42.994138 44588737 base_conf.cc:336] 39 slowlog-log-slower-than 10000
+I20261220 03:54:42.994143 44588737 base_conf.cc:336] 40 slowlog-max-len 128
+I20261220 03:54:42.994148 44588737 base_conf.cc:336] 41 db-sync-path /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/dbsync/
+I20261220 03:54:42.994153 44588737 base_conf.cc:336] 42 db-sync-speed -1
+I20261220 03:54:42.994158 44588737 base_conf.cc:336] 43 slave-priority 100
+I20261220 03:54:42.994163 44588737 base_conf.cc:336] 44 disable_auto_compactions false
+I20261220 03:54:42.994169 44588737 base_conf.cc:336] 45 max-subcompactions 1
+I20261220 03:54:42.994179 44588737 base_conf.cc:336] 46 sync-window-size 9000
+I20261220 03:54:42.994184 44588737 base_conf.cc:336] 47 max-conn-rbuf-size 268435456
+I20261220 03:54:42.994189 44588737 base_conf.cc:336] 48 write-binlog yes
+I20261220 03:54:42.994192 44588737 base_conf.cc:336] 49 binlog-file-size 104857600
+I20261220 03:54:42.994197 44588737 base_conf.cc:336] 50 max-cache-statistic-keys 0
+I20261220 03:54:42.994202 44588737 base_conf.cc:336] 51 small-compaction-threshold 5000
+I20261220 03:54:42.994206 44588737 base_conf.cc:336] 52 small-compaction-duration-threshold 10000
+I20261220 03:54:42.994211 44588737 base_conf.cc:336] 53 max-write-buffer-size 10737418240
+I20261220 03:54:42.994215 44588737 base_conf.cc:336] 54 max-write-buffer-num 2
+I20261220 03:54:42.994220 44588737 base_conf.cc:336] 55 min-write-buffer-number-to-merge 1
+I20261220 03:54:42.994225 44588737 base_conf.cc:336] 56 max-total-wal-size 1073741824
+I20261220 03:54:42.994230 44588737 base_conf.cc:336] 57 level0-stop-writes-trigger 36
+I20261220 03:54:42.994233 44588737 base_conf.cc:336] 58 level0-slowdown-writes-trigger 20
+I20261220 03:54:42.994237 44588737 base_conf.cc:336] 59 level0-file-num-compaction-trigger 4
+I20261220 03:54:42.994243 44588737 base_conf.cc:336] 60 enable-db-statistics no
+I20261220 03:54:42.994247 44588737 base_conf.cc:336] 61 db-statistics-level 2
+I20261220 03:54:42.994251 44588737 base_conf.cc:336] 62 max-client-response-size 1073741824
+I20261220 03:54:42.994256 44588737 base_conf.cc:336] 63 compression snappy
+I20261220 03:54:42.994261 44588737 base_conf.cc:336] 64 max-background-jobs 3
+I20261220 03:54:42.994266 44588737 base_conf.cc:336] 65 max-background-flushes -1
+I20261220 03:54:42.994269 44588737 base_conf.cc:336] 66 max-background-compactions -1
+I20261220 03:54:42.994273 44588737 base_conf.cc:336] 67 delayed-write-rate 0
+I20261220 03:54:42.994278 44588737 base_conf.cc:336] 68 max-compaction-bytes -1
+I20261220 03:54:42.994283 44588737 base_conf.cc:336] 69 max-cache-files 5000
+I20261220 03:54:42.994287 44588737 base_conf.cc:336] 70 max-bytes-for-level-multiplier 10
+I20261220 03:54:42.994292 44588737 base_conf.cc:336] 71 slotmigrate no
+I20261220 03:54:42.994297 44588737 base_conf.cc:336] 72 slotmigrate-thread-num 1
+I20261220 03:54:42.994300 44588737 base_conf.cc:336] 73 thread-migrate-keys-num 64
+I20261220 03:54:42.994304 44588737 base_conf.cc:336] 74 default-slot-num 1024
+I20261220 03:54:42.994309 44588737 base_conf.cc:336] 75 throttle-bytes-per-second 207200000
+I20261220 03:54:42.994313 44588737 base_conf.cc:336] 76 rsync-timeout-ms 1000
+I20261220 03:54:42.994318 44588737 base_conf.cc:336] 77 max-rsync-parallel-num 4
+I20261220 03:54:42.994323 44588737 base_conf.cc:336] 78 cache-num 16
+I20261220 03:54:42.994326 44588737 base_conf.cc:336] 79 cache-model 1
+I20261220 03:54:42.994331 44588737 base_conf.cc:336] 80 cache-type string, set, zset, list, hash, bit
+I20261220 03:54:42.994336 44588737 base_conf.cc:336] 81 cache-value-item-max-size 1024
+I20261220 03:54:42.994340 44588737 base_conf.cc:336] 82 max-key-size-in-cache 1048576
+I20261220 03:54:42.994345 44588737 base_conf.cc:336] 83 zset-cache-field-num-per-key 512
+I20261220 03:54:42.994349 44588737 base_conf.cc:336] 84 zset-cache-start-direction 0
+I20261220 03:54:42.994354 44588737 base_conf.cc:336] 85 cache-maxmemory 10737418240
+I20261220 03:54:42.994359 44588737 base_conf.cc:336] 86 cache-maxmemory-policy 1
+I20261220 03:54:42.994364 44588737 base_conf.cc:336] 87 cache-maxmemory-samples 5
+I20261220 03:54:42.994367 44588737 base_conf.cc:336] 88 cache-lfu-decay-time 1
+I20261220 03:54:42.994371 44588737 base_conf.cc:336] 89 internal-used-unfinished-full-sync 
+I20261220 03:54:42.994377 44588737 base_conf.cc:336] 90 wash-data true
+I20261220 03:54:42.994381 44588737 base_conf.cc:336] 91 compaction-strategy obd-compact
+I20261220 03:54:42.994386 44588737 base_conf.cc:336] 92 compact-every-num-of-files 10
+I20261220 03:54:42.994390 44588737 base_conf.cc:336] 93 force-compact-file-age-seconds 300
+I20261220 03:54:42.994395 44588737 base_conf.cc:336] 94 force-compact-min-delete-ratio 10
+I20261220 03:54:42.994403 44588737 base_conf.cc:336] 95 dont-compact-sst-created-in-seconds 20
+I20261220 03:54:42.994407 44588737 base_conf.cc:336] 96 best-delete-min-ratio 10
+I20261220 03:54:42.994412 44588737 base_conf.cc:336] 97 progressive-compact-interval 60
+I20261220 03:54:42.994416 44588737 base_conf.cc:336] 98 progressive-compact-max-files 1
+I20261220 03:54:42.994421 44588737 base_conf.cc:336] 99 progressive-compact-max-time-ms 1000
+I20261220 03:54:42.994424 44588737 base_conf.cc:336] 100 progressive-compact-min-rate 70
+I20261220 03:54:42.994429 44588737 base_conf.cc:336] 101 progressive-compact-min-file-age 60
+I20261220 03:54:42.994513 44588737 pika.cc:196] Server at: /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/pika.conf
+I20261220 03:54:42.995047 44588737 net_interfaces.cc:66] got interface lo0
+I20261220 03:54:42.995061 44588737 net_interfaces.cc:108] Using Networker Interface: lo0
+I20261220 03:54:42.995105 44588737 net_interfaces.cc:152] got ip 127.0.0.1
+I20261220 03:54:42.995113 44588737 pika_server.cc:157] host: 127.0.0.1 port: 6499
+I20261220 03:54:42.995216 44588737 pika_server.cc:71] Worker queue limit is 2600
+W20261220 03:54:42.995224 44588737 pika_server.cc:72] 0.0.0.0
+I20261220 03:54:42.995683 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.995934 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.995972 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996007 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996059 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996094 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996131 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996168 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996202 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996234 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996281 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996316 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996357 44588737 pika_server.cc:1694] Dump file is not exist,path: /var/folders/fy/4tsjqpkx25dgfz6h83nfyqbr0000gn/T//kvbench-macos.HN3JLt/pika/dump/
+I20261220 03:54:42.996402 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996757 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:42.996855 44588737 pika_binlog.cc:81] Binlog: Manifest file not exist, we create a new one.
+I20261220 03:54:42.997076 44588737 net_kqueue.cc:23] create kqueue
+I20261220 03:54:43.419767 44588737 pika_db.cc:50] db0 DB Success
+I20261220 03:54:43.420033 44588813 pika_cache_load_thread.cc:191] PikaCacheLoadThread::ThreadMain Start
+I20261220 03:54:43.422467 44588737 net_util.cc:121] TimerTaskThread Starting...
+I20261220 03:54:43.422667 44588737 pika_server.cc:215] Pika Server going to start
+I20261220 03:54:43.422693 44588737 rsync_server.cc:48] start RsyncServer ...
+I20261220 03:54:43.422801 44588737 rsync_server.cc:60] RsyncServer started ...
+I20261220 03:56:30.656177 44588737 pika.cc:108] Catch Signal 15, cleanup...
+I20261220 03:56:30.964712 44588737 pika_server.cc:224] Goodbye...
+I20261220 03:56:34.452996 44588737 rsync_server.cc:65] stop RsyncServer ...
+I20261220 03:56:40.871672 44588737 pika_server.cc:136] PikaServer 0x1ff997f80 exit!!!
+I20261220 03:56:40.871714 44588737 pika_migrate_thread.cc:584] PikaMigrateThread::~PikaMigrateThread
+I20261220 03:56:40.927397 44588737 pika_auxiliary_thread.cc:18] PikaAuxiliary thread 0x170cff000 exit!!!
+I20261220 03:56:41.530866 44588737 rsync_server.cc:40] Rsync server destroyed
+W20261220 03:56:41.531029 44588737 rsync_server.cc:229] RsyncServerThread destroyed
+I20261220 03:56:41.531163 44588737 pika_rsync_service.cc:38] PikaRsyncService exit!!!
+I20261220 03:56:41.531260 44588737 pika_dispatch_thread.cc:26] dispatch thread 0x170be7000 exit!!!
+I20261220 03:56:41.531292 44588737 net_util.cc:111] TimerTaskThread exit !!!
+I20261220 03:56:41.531373 44588737 pika_client_processor.cc:15] PikaClientProcessor exit!!!
+I20261220 03:56:41.531453 44588737 pika_repl_server.cc:26] PikaReplServer exit!!!
+I20261220 03:56:41.531505 44588737 pika_repl_client.cc:49] PikaReplClient exit!!!
+-----------Pika config list----------
+-----------Pika config end----------

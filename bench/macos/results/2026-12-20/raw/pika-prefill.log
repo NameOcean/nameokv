@@ -1,0 +1,19 @@
+Writing results to stdout
+[RUN #1] Preparing benchmark client...
+[RUN #1] Launching threads now...
+[RUN #1 19%,   1 secs]  4 threads  4 conns:      187200 ops,  186482 (avg:  186482) ops/sec, 13.84MB/sec (avg: 13.84MB/sec),  5.47 (avg:  5.47) msec latency[RUN #1 38%,   2 secs]  4 threads  4 conns:      375680 ops,  187879 (avg:  187180) ops/sec, 13.95MB/sec (avg: 13.90MB/sec),  5.44 (avg:  5.45) msec latency[RUN #1 56%,   3 secs]  4 threads  4 conns:      563776 ops,  187153 (avg:  187171) ops/sec, 13.90MB/sec (avg: 13.90MB/sec),  5.46 (avg:  5.46) msec latency[RUN #1 75%,   4 secs]  4 threads  4 conns:      750400 ops,  185689 (avg:  186800) ops/sec, 13.80MB/sec (avg: 13.87MB/sec),  5.50 (avg:  5.47) msec latency[RUN #1 92%,   5 secs]  4 threads  4 conns:      919424 ops,  168173 (avg:  183073) ops/sec, 12.50MB/sec (avg: 13.60MB/sec),  6.07 (avg:  5.58) msec latency[RUN #1 100%,   5 secs]  0 threads  4 conns:     1000000 ops,  168173 (avg:  183689) ops/sec, 12.50MB/sec (avg: 13.64MB/sec),  6.07 (avg:  5.56) msec latency
+
+setting requests to 62500
+4         Threads
+4         Connections per thread
+62500     Requests per client
+
+
+ALL STATS
+============================================================================================================================
+Type         Ops/sec     Hits/sec   Misses/sec    Avg. Latency     p50 Latency     p99 Latency   p99.9 Latency       KB/sec 
+----------------------------------------------------------------------------------------------------------------------------
+Sets       183689.78          ---          ---         5.56259         5.37500        10.11100        86.01500     13972.06 
+Gets            0.00         0.00         0.00             ---             ---             ---             ---         0.00 
+Waits           0.00          ---          ---             ---             ---             ---             ---          --- 
+Totals     183689.78         0.00         0.00         5.56259         5.37500        10.11100        86.01500     13972.06 

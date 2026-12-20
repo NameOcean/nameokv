@@ -58,6 +58,109 @@ string key: short keys and values inline"; hizir numbers to come).
 The slow single requests it seemed to have while the keyspace grows were
 the client's, not the server's (see "Latency while the keyspace grows").
 
+## Against the other Redis alternatives (2026-12-20)
+
+The servers on topselfhosted's `/alternatives/redis/` page, on hizir with
+the `getset` workload of `bench/compare/` (same pinning as above): GET:SET
+10:1, 32 B values, 1M keys, 200 connections, 3 runs of 30 s, median.
+NameoKV is the 0.1.3 release. Every server has 8 threads; persistence is
+off, PikiwiDB, Kvrocks and SableDB keep RocksDB on `/dev/shm`, Kvrocks and
+SableDB with the WAL off. KeyDB, Kvrocks and Garnet run from their
+official images with `--network host`. Results:
+`bench/compare/results/2026-12-20-alts/`.
+
+| | ops/s, no pipelining | p99 ms | ops/s, `-P 16` | p99 ms |
+|---|---:|---:|---:|---:|
+| **NameoKV 0.1.3** | **1.16M** | **0.27** | 7.24M | **0.61** |
+| Valkey 9.2.1 io8 | 1.06M | 0.28 | 3.77M | 1.37 |
+| Redis 8.12.2 io8 | 1.01M | 0.38 | 3.58M | 1.07 |
+| Garnet 2.2.15 | 861k | 0.76 | **7.41M** | 1.34 |
+| PikiwiDB 4.0.4 | 743k | 0.97 | 1.79M | 2.65 |
+| SableDB `e93b797` | 706k | 0.39 | 1.59M | 3.66 |
+| Kvrocks 2.17.0 | 694k | 0.57 | 2.01M | 2.78 |
+| KeyDB 6.3.4 | 285k | 12.03 | 1.75M | 3.77 |
+| Valkey (one thread) | 167k | 2.29 | 1.62M | 3.87 |
+| Redis (one thread) | 157k | 2.43 | 1.38M | 4.54 |
+
+- NameoKV leads without pipelining (+10% over Valkey io8, 1.6x SableDB)
+  and has the lowest p99 in both columns. With `-P 16` Garnet is 2% ahead
+  (its runs spread ±2.4%), at twice NameoKV's p99; SableDB is 4.5x behind.
+- The RocksDB servers (PikiwiDB, SableDB, Kvrocks) use all 8 cores and
+  land at 0.6-0.75x NameoKV unpipelined and 0.22-0.28x pipelined, even
+  with their data on tmpfs.
+- KeyDB's unpipelined runs varied by ±10% and its p99 was 12 ms.
+- Client CPU stayed at or below 62% in every row.
+- A first try on the M3 Max laptop was useless: every server capped at
+  ~100k requests/s there (see `bench/macos/README.md`).
+
+### Why Garnet is ahead with pipelining (2026-12-20)
+
+GET:SET 10:1 with `-P 16`, 200 connections, 10 s under `perf stat` and
+`perf trace -s` (`fab bench-perfstat`, `bench/compare/perfstat.sh`), then
+a `perf record` of v0.1.3 built with frame pointers (`fab bench-build
+--ref v0.1.3`, `fab bench-profile`):
+
+| per request | NameoKV 0.1.3 | Garnet 2.2.15 | Valkey 9.2.1 io8 |
+|---|---:|---:|---:|
+| ops/s in this window | 6.92M | 7.50M | 3.74M |
+| cores busy (of 8) | 7.97 | 7.05 | 7.98 |
+| CPU time | 1,151 ns | 941 ns | 2,131 ns |
+| instructions | 5,067 | 3,499 | 13,345 |
+| cycles | 4,160 | 3,548 | 8,568 |
+| system calls | 0.125 | 0.232 | 0.136 |
+| context switches | 0.000 | 0.022 | 0.000 |
+
+- Not the network: NameoKV makes one `recvfrom` and one `sendto` per
+  16-command batch (0.125 per request), half of Garnet's calls
+  (`recvfrom` 56%, `sendto` 28%, `epoll_wait` 9%, `sched_yield` 7%).
+- It is the work per command: NameoKV runs 45% more instructions per
+  request than Garnet and is out of CPU, while Garnet still has a core
+  free. Unpipelined, the per-request network cost hides this and NameoKV
+  leads; batching 16 commands per read leaves the per-command cost.
+- Where NameoKV's cycles go (self time, v0.1.3): the actual lookup and
+  store (`Table::find`, `Part::get`, `string::set`) are ~10%; kernel,
+  mostly the loopback TCP send that also delivers to the client, ~34%
+  inclusive. Per-command overhead is ~40%:
+  - dispatch and bookkeeping ~23%: `execute_command` 12% self
+    (uppercasing the name into a new `Vec`, statistics with a clock read,
+    `note_client_state`'s eight atomic stores for CLIENT LIST),
+    `execute_args` 3.7%, `arity` 2.0%, `introspect::{slot, slot_meta,
+    command_index, stripe_mask}` 3.5%, `memcmp` 1.5% (commands matched by
+    name, one string compare after another);
+  - `run_shared` 9.4% self, plus stripe locking ~3.5% (`StripeMask`, a
+    `Vec<MutexGuard>` per command, `StripeView` drop);
+  - parsing into owned arguments ~6% (`parse_command`, `blob`, `memcpy`,
+    `Frame` drop) and allocation ~5% (mimalloc `malloc`/`free`: the
+    argument `Vec`s, the name, the reply `Frame`);
+  - `notify::Scope::flush` 0.7% with notifications off.
+- Garnet's design avoids exactly these (its `RespServerSession` and
+  `website/docs/dev/processing.md`): it parses commands in place from the
+  receive buffer (pointers, no copies), finds the command with a fast
+  parse into an enum, writes replies straight into the send buffer
+  (`dcurr`), enters epoch protection and records metrics once per batch,
+  and Tsavorite's hash index takes no lock per operation.
+- What would close the gap: a fast path for single-key commands that
+  borrows arguments from the input buffer, dispatches on a command id
+  computed once, encodes the reply straight into `output`, locks one
+  stripe without a `Vec`, and moves statistics and CLIENT LIST state to
+  once per batch. Halving the per-command overhead is ~20% of the cycles,
+  ~+25% pipelined (9M requests/s, ahead of Garnet). See `TODO.md`.
+- First step (`13bcb78`, 2026-12-20): looking the command up once per call
+  instead of three times and taking its uppercase name from a table cut
+  instructions per request from 5,267 to ~4,845 and gave +2-4.5%
+  (7.03-7.23M); the rest is in `TODO.md`.
+- Then (`a43d80b`, 2026-12-21): the coarse clock for access stamps and
+  client idle times from the time stamp counter instead of the vDSO
+  (7.7% of cycles): ~4,720 instructions per request, 7.14M on average.
+  A handler table in place of `dispatch`'s name match was tried and
+  reverted: no change in instructions, rustc already compiles the match
+  to a jump.
+- Then (`f37ea82`, 2026-12-21): each connection parses commands into
+  argument buffers it reuses, so a command no longer allocates its
+  arguments: ~4,355 instructions per request, 7.43M on average (3 runs)
+  against 7.52M for Garnet measured right after: about 1% apart, within
+  the run-to-run spread (was ~7% at the start of this work).
+
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
 Made with [bench/compare/](../bench/compare/README.md) (scripts, settings

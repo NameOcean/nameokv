@@ -51,6 +51,7 @@ All: port 6499, bound to `127.0.0.1`, no password, persistence off, no
 | `redis-io8`, `valkey-io8` | `io-threads 8` |
 | `dragonfly` | `--proactor_threads=8` |
 | `nameokv` | Tokio workers = CPUs in the affinity mask = 8 |
+| `sabledb` (opt-in, not in the default list) | `workers = 8`; RocksDB on `/dev/shm`, WAL off (its fastest setting; built from source, `versions.env`) |
 
 During a run the CPU governor is `performance` (restored afterwards); THP is
 `madvise`.

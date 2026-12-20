@@ -75,17 +75,31 @@ pub fn execute(frame: Frame, db: &Db, client: &mut Client) -> Outcome {
 
 /// Runs one command line given as its arguments (name first).
 pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
+    execute_command_in(&mut args, db, client)
+}
+
+/// [`execute_command`] on arguments the caller keeps (and reuses: MULTI
+/// takes them, leaving `args` empty; some commands rewrite them).
+pub fn execute_command_in(args: &mut Vec<Vec<u8>>, db: &Db, client: &mut Client) -> Outcome {
     if args.is_empty() {
         return Outcome::Silent;
     }
-    let name = args[0].to_ascii_uppercase();
+    // The command is looked up once; what follows uses its index and its
+    // precomputed uppercase name (an unknown command's is made here).
+    let index = introspect::command_index(&args[0]);
+    let typed_upper;
+    let name: &[u8] = match index {
+        Some(i) => introspect::upper_name(i),
+        None => {
+            typed_upper = args[0].to_ascii_uppercase();
+            &typed_upper
+        }
+    };
     // Unknown commands and unknown subcommands are refused before they
     // run: no statistics, no slow log (as in the reference server).
-    let slot = introspect::slot(&name, &args)
-        .filter(|&s| introspect::slot_meta(s).subs.is_empty() || args.len() < 2);
+    let slot = index.and_then(|i| introspect::slot_at(i, args));
     let slot_flags = slot.map_or(0, introspect::slot_flags);
-    let queuing =
-        client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice());
+    let queuing = client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name);
     let mut flags = 0;
     if slot_flags & introspect::READONLY != 0 {
         flags |= crate::stats::COUNT_READS;
@@ -94,7 +108,7 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
         flags |= crate::stats::NO_TOUCH;
     }
     crate::stats::set_flags(flags);
-    let outcome = execute_args(&mut args, name, db, client);
+    let outcome = execute_args(args, name, index, db, client);
     crate::stats::set_flags(0);
     // Timed from when the keyspace lock was taken (commands that don't
     // take it are too quick to time).
@@ -120,7 +134,7 @@ pub fn execute_command(mut args: Vec<Vec<u8>>, db: &Db, client: &mut Client) -> 
         stats.record(slot, elapsed, result);
         if stats.is_slow(elapsed) && slot_flags & introspect::SKIP_SLOWLOG == 0 {
             let name = client.info.name().unwrap_or_default();
-            stats.log_slow(&args, elapsed, &client.info.addr, name);
+            stats.log_slow(args, elapsed, &client.info.addr, name);
         }
     }
     note_client_state(client, slot, crate::clients::now_ms());
@@ -192,87 +206,137 @@ pub fn parse_int(raw: &[u8]) -> Option<i64> {
     parse_i64(raw)
 }
 
-fn execute_args(args: &mut Vec<Vec<u8>>, name: Vec<u8>, db: &Db, client: &mut Client) -> Outcome {
-    if name == b"QUIT" {
+/// Runs the command `name` (uppercase) found at `index` (`None`: unknown).
+fn execute_args(
+    args: &mut Vec<Vec<u8>>,
+    name: &[u8],
+    index: Option<usize>,
+    db: &Db,
+    client: &mut Client,
+) -> Outcome {
+    let flags = index.map_or(CONNECTION, command_flags);
+    if flags & CONNECTION != 0 && name == b"QUIT" {
         return Outcome::Close(Frame::ok());
     }
-    if !client.authenticated && !auth::NO_AUTH.contains(&name.as_slice()) {
-        return Outcome::Reply(auth::refuse(&name, args));
+    if !client.authenticated && !auth::NO_AUTH.contains(&name) {
+        return Outcome::Reply(auth::refuse(name, args));
     }
-    if let Some(outcome) = wait_for_script(&name, args, db) {
+    if let Some(outcome) = wait_for_script(name, args, db) {
         return outcome;
     }
-    if let Some(reply) = enforce_maxmemory(&name, db, client) {
+    if let Some(reply) = enforce_maxmemory(name, db, client) {
         return Outcome::Reply(reply);
     }
     // Inside MULTI, everything but the transaction commands is queued (as
     // typed: relative expiries are resolved when EXEC runs them).
-    if client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name.as_slice()) {
-        return Outcome::Reply(multi::queue(client, &name, std::mem::take(args)));
+    if client.tx.queued.is_some() && !multi::RUN_WHILE_QUEUING.contains(&name) {
+        return Outcome::Reply(multi::queue(client, name, std::mem::take(args)));
     }
     // Normalizing may rename the command (SETEX becomes SET).
-    let name = match normalize_relative_expiry(args, &name) {
-        Some(renamed) => renamed.to_vec(),
-        None => name,
+    let (name, index, flags) = match (flags & RELATIVE_EXPIRY != 0)
+        .then(|| normalize_relative_expiry(args, name))
+        .flatten()
+    {
+        Some(renamed) => {
+            let index = introspect::command_index(renamed);
+            (renamed, index, index.map_or(CONNECTION, command_flags))
+        }
+        None => (name, index, flags),
     };
     let a = &args[..];
 
     // Connection-scoped commands: they don't touch the keyspace.
     if client.in_subscriber_mode() && !client.resp3() {
-        if !pubsub::ALLOWED_WHILE_SUBSCRIBED.contains(&name.as_slice()) {
-            return Outcome::Reply(pubsub::not_allowed_while_subscribed(&name));
+        if !pubsub::ALLOWED_WHILE_SUBSCRIBED.contains(&name) {
+            return Outcome::Reply(pubsub::not_allowed_while_subscribed(name));
         }
         if name == b"PING" {
             return Outcome::Reply(arity(a, 1, 2, pubsub::ping_subscribed));
         }
     }
-    match name.as_slice() {
-        b"SUBSCRIBE" => return pubsub::subscribe(client, a, false),
-        b"PSUBSCRIBE" => return pubsub::subscribe(client, a, true),
-        b"UNSUBSCRIBE" => return pubsub::unsubscribe(client, a, false),
-        b"PUNSUBSCRIBE" => return pubsub::unsubscribe(client, a, true),
-        b"PUBLISH" => return Outcome::Reply(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
-        b"PUBSUB" => return Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
+    if flags & CONNECTION != 0 {
+        if let Some(outcome) = run_connection(name, a, db, client) {
+            return outcome;
+        }
+    }
+    execute_keyspace(name, index, a, db, client)
+}
+
+/// The commands of [`CONNECTION`] that act on the connection itself, or
+/// `None` for the rest.
+fn run_connection(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Outcome> {
+    Some(match name {
+        b"SUBSCRIBE" => pubsub::subscribe(client, a, false),
+        b"PSUBSCRIBE" => pubsub::subscribe(client, a, true),
+        b"UNSUBSCRIBE" => pubsub::unsubscribe(client, a, false),
+        b"PUNSUBSCRIBE" => pubsub::unsubscribe(client, a, true),
+        b"PUBLISH" => Outcome::Reply(arity(a, 3, 3, |a| pubsub::publish(db.hub(), a))),
+        b"PUBSUB" => Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
         b"RESET" => {
             multi::clear(db, client);
             client.authenticated = auth::starts_authenticated(&db.persistence().live);
             client.info.set_name(None);
             client.info.no_touch.store(false, Ordering::Relaxed);
             client.info.no_evict.store(false, Ordering::Relaxed);
-            return Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client)));
+            Outcome::Reply(arity(a, 1, 1, |_| pubsub::reset(client)))
         }
-        b"CLIENT" => return clientcmd::client(a, db, client, None),
-        b"MULTI" => return Outcome::Reply(arity(a, 1, 1, |_| multi::multi(client))),
-        b"EXEC" => return Outcome::Reply(arity(a, 1, 1, |_| multi::exec(db, client))),
-        b"DISCARD" => return Outcome::Reply(arity(a, 1, 1, |_| multi::discard(db, client))),
-        b"WATCH" => return Outcome::Reply(arity(a, 2, ANY, |a| multi::watch(db, client, a))),
-        b"UNWATCH" => return Outcome::Reply(arity(a, 1, 1, |_| multi::unwatch(db, client))),
-        _ => {}
-    }
+        b"CLIENT" => clientcmd::client(a, db, client, None),
+        b"MULTI" => Outcome::Reply(arity(a, 1, 1, |_| multi::multi(client))),
+        b"EXEC" => Outcome::Reply(arity(a, 1, 1, |_| multi::exec(db, client))),
+        b"DISCARD" => Outcome::Reply(arity(a, 1, 1, |_| multi::discard(db, client))),
+        b"WATCH" => Outcome::Reply(arity(a, 2, ANY, |a| multi::watch(db, client, a))),
+        b"UNWATCH" => Outcome::Reply(arity(a, 1, 1, |_| multi::unwatch(db, client))),
+        _ => return None,
+    })
+}
 
+/// The names [`run_connection`] (and `QUIT`) handle: [`CONNECTION`].
+const CONNECTION_COMMANDS: &[&[u8]] = &[
+    b"QUIT",
+    b"SUBSCRIBE",
+    b"PSUBSCRIBE",
+    b"UNSUBSCRIBE",
+    b"PUNSUBSCRIBE",
+    b"PUBLISH",
+    b"PUBSUB",
+    b"RESET",
+    b"CLIENT",
+    b"MULTI",
+    b"EXEC",
+    b"DISCARD",
+    b"WATCH",
+    b"UNWATCH",
+];
+
+/// Commands that work on keys: on the shared path if they can, else with
+/// the keyspace locked.
+fn execute_keyspace(
+    name: &[u8],
+    index: Option<usize>,
+    a: &Args,
+    db: &Db,
+    client: &mut Client,
+) -> Outcome {
     let p = db.persistence();
-    if p.aof().is_some_and(|aof| aof.is_write_failing()) && may_write(&name) {
+    if p.aof().is_some_and(|aof| aof.is_write_failing()) && may_write(name) {
         return Outcome::Reply(Frame::error(
             "MISCONF Errors writing to the AOF file; write commands are disabled until it recovers",
         ));
     }
-    if let Some(reply) = run_shared(&name, a, db, client) {
+    if let Some(reply) = index.and_then(|i| run_shared(name, i, a, db, client)) {
         return Outcome::Reply(reply);
     }
-    if matches!(
-        name.as_slice(),
-        b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO"
-    ) {
-        if let Some(reply) = script::eval_shared(&name, a, db, client) {
+    if matches!(name, b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO") {
+        if let Some(reply) = script::eval_shared(name, a, db, client) {
             return Outcome::Reply(reply);
         }
     }
     let mut ks = db.lock();
     let start = crate::clock::mono_ns();
-    let outcome = if blocking::blocks(&name, a) {
-        blocking::start(&name, a, &mut ks, db, client)
+    let outcome = if blocking::blocks(name, a) {
+        blocking::start(name, a, &mut ks, db, client)
     } else {
-        Outcome::Reply(run_locked(&name, a, &mut ks, db, client))
+        Outcome::Reply(run_locked(name, a, &mut ks, db, client))
     };
     blocking::serve_ready(&mut ks, db);
     crate::stats::note_ran(start);
@@ -596,8 +660,8 @@ const KEYSPACE_WIDE: &[&[u8]] = &[
 /// Runs a command with the keyspace held shared, locking only the stripes
 /// of its keys, so commands on other keys run at the same time. `None` if
 /// the command needs the keyspace exclusively ([`run_locked`]).
-fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
-    let index = introspect::command_index(name)?;
+/// `index`: the command's [`introspect::command_index`].
+fn run_shared(name: &[u8], index: usize, a: &Args, db: &Db, client: &mut Client) -> Option<Frame> {
     let flags = command_flags(index);
     if flags & SHARED == 0 || (matches!(name, b"XREAD" | b"XREADGROUP") && stream::read_blocks(a)) {
         return None;
@@ -658,6 +722,10 @@ fn run_shared(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option<Fra
 const SHARED: u8 = 1;
 /// [`command_flags`] bit: a write ([`is_write`]).
 const WRITE: u8 = 2;
+/// [`command_flags`] bit: acts on the connection ([`run_connection`], `QUIT`).
+const CONNECTION: u8 = 4;
+/// [`command_flags`] bit: may be rewritten by [`normalize_relative_expiry`].
+const RELATIVE_EXPIRY: u8 = 8;
 
 /// What the per-command checks would find for the command at `index`
 /// ([`introspect::command_index`]), computed once: they compare names, and
@@ -671,7 +739,10 @@ fn command_flags(index: usize) -> u8 {
                 let name = m.name.to_ascii_uppercase();
                 let name = name.as_bytes();
                 let shared = runs_shared(name) && m.subs.is_empty();
-                (shared as u8 * SHARED) | (is_write(name) as u8 * WRITE)
+                (shared as u8 * SHARED)
+                    | (is_write(name) as u8 * WRITE)
+                    | (CONNECTION_COMMANDS.contains(&name) as u8 * CONNECTION)
+                    | (RELATIVE_EXPIRY_COMMANDS.contains(&name) as u8 * RELATIVE_EXPIRY)
             })
             .collect()
     })[index]
@@ -1118,6 +1189,22 @@ fn aof_entry(name: &[u8], args: &Args, reply: &Frame) -> Option<Vec<Vec<u8>>> {
 /// `name` is `args[0]` in upper case. Returns the new name when the command
 /// was renamed (`SETEX` becomes `SET`). Runs for every command, so it
 /// reads the clock only when it converts something.
+/// The names [`normalize_relative_expiry`] may rewrite: [`RELATIVE_EXPIRY`].
+const RELATIVE_EXPIRY_COMMANDS: &[&[u8]] = &[
+    b"HEXPIRE",
+    b"HPEXPIRE",
+    b"HEXPIREAT",
+    b"HSETEX",
+    b"HGETEX",
+    b"EXPIRE",
+    b"PEXPIRE",
+    b"SETEX",
+    b"PSETEX",
+    b"GETEX",
+    b"SET",
+    b"MSETEX",
+];
+
 fn normalize_relative_expiry(args: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<&'static [u8]> {
     let absolute = |raw: &[u8], unit: i64| -> Option<Vec<u8>> {
         let n = parse_i64(raw)?;

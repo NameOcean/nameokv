@@ -1,0 +1,15 @@
+workload,server,case,run,ops_sec,p50_ms,p99_ms,p999_ms,max_ms,server_cpu_pct,client_cpu_pct,value,unit
+notify,nameokv-dev,set:get=1:10 notify=off P=16,1,9499800,0.327,0.583,0.671,3.999,629,49,,
+notify,nameokv-dev,set:get=1:10 notify=expired P=16,1,8968756,0.351,0.615,1.007,5.695,628,49,,
+notify,nameokv-dev,subscriber connected after notify=expired P=16,1,,,,,,,,1,patterns
+notify,nameokv-dev,messages received notify=expired P=16,1,,,,,,,,0,msgs/s
+notify,nameokv-dev,set:get=1:10 notify=all P=16,1,8453879,0.375,0.623,1.191,93.695,619,48,,
+notify,nameokv-dev,subscriber connected after notify=all P=16,1,,,,,,,,0,patterns
+notify,nameokv-dev,messages received notify=all P=16,1,,,,,,,,294944,msgs/s
+notify,redis,set:get=1:10 notify=off P=16,1,1713696,1.839,3.663,3.759,4.767,80,7,,
+notify,redis,set:get=1:10 notify=expired P=16,1,1649692,1.911,3.807,3.887,4.607,80,6,,
+notify,redis,subscriber connected after notify=expired P=16,1,,,,,,,,1,patterns
+notify,redis,messages received notify=expired P=16,1,,,,,,,,0,msgs/s
+notify,redis,set:get=1:10 notify=all P=16,1,1603950,1.975,2.319,4.015,4.863,80,6,,
+notify,redis,subscriber connected after notify=all P=16,1,,,,,,,,1,patterns
+notify,redis,messages received notify=all P=16,1,,,,,,,,200897,msgs/s

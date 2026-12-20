@@ -1,0 +1,20 @@
+62478:M 20 Dec 2026 03:47:49.877 * oO0OoO0OoO0Oo Valkey is starting oO0OoO0OoO0Oo
+62478:M 20 Dec 2026 03:47:49.877 * Valkey version=9.2.2, bits=64, commit=00000000, modified=1, pid=62478, just started
+62478:M 20 Dec 2026 03:47:49.877 * Configuration loaded
+62478:M 20 Dec 2026 03:47:49.877 * monotonic clock: ARM CNTVCT @ 1000 ticks/us
+62478:M 20 Dec 2026 03:47:49.878 * Running mode=standalone, port=6499.
+62478:M 20 Dec 2026 03:47:49.878 # WARNING: The TCP backlog setting of 511 cannot be enforced because kern.ipc.somaxconn is set to the lower value of 128.
+62478:M 20 Dec 2026 03:47:49.880 * Static Module 'lua' successfully loaded (version 1)
+62478:M 20 Dec 2026 03:47:49.880 * Server initialized
+62478:M 20 Dec 2026 03:47:49.881 * Ready to accept connections tcp
+62478:signal-handler (1797727772) Received SIGTERM scheduling shutdown...
+62478:M 20 Dec 2026 03:49:32.081 * User requested shutdown...
+62478:M 20 Dec 2026 03:49:32.081 * Module lua unloaded
+62478:M 20 Dec 2026 03:49:32.081 * IO thread(tid:6194196480) terminated
+62478:M 20 Dec 2026 03:49:32.081 * IO thread(tid:6198439936) terminated
+62478:M 20 Dec 2026 03:49:32.081 * IO thread(tid:6202683392) terminated
+62478:M 20 Dec 2026 03:49:32.081 * IO thread(tid:6206926848) terminated
+62478:M 20 Dec 2026 03:49:32.082 * IO thread(tid:6211170304) terminated
+62478:M 20 Dec 2026 03:49:32.082 * IO thread(tid:6215413760) terminated
+62478:M 20 Dec 2026 03:49:32.082 * IO thread(tid:6219657216) terminated
+62478:M 20 Dec 2026 03:49:32.082 # Valkey is now ready to exit, bye bye...
