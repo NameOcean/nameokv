@@ -58,6 +58,41 @@ string key: short keys and values inline"; hizir numbers to come).
 The slow single requests it seemed to have while the keyspace grows were
 the client's, not the server's (see "Latency while the keyspace grows").
 
+## Against the other Redis alternatives (2026-12-20)
+
+The servers on topselfhosted's `/alternatives/redis/` page, on hizir with
+the `getset` workload of `bench/compare/` (same pinning as above): GET:SET
+10:1, 32 B values, 1M keys, 200 connections, 3 runs of 30 s, median.
+NameoKV is the 0.1.3 release. Every server has 8 threads; persistence is
+off, PikiwiDB, Kvrocks and SableDB keep RocksDB on `/dev/shm`, Kvrocks and
+SableDB with the WAL off. KeyDB, Kvrocks and Garnet run from their
+official images with `--network host`. Results:
+`bench/compare/results/2026-12-20-alts/`.
+
+| | ops/s, no pipelining | p99 ms | ops/s, `-P 16` | p99 ms |
+|---|---:|---:|---:|---:|
+| **NameoKV 0.1.3** | **1.16M** | **0.27** | 7.24M | **0.61** |
+| Valkey 9.2.1 io8 | 1.06M | 0.28 | 3.77M | 1.37 |
+| Redis 8.12.2 io8 | 1.01M | 0.38 | 3.58M | 1.07 |
+| Garnet 2.2.15 | 861k | 0.76 | **7.41M** | 1.34 |
+| PikiwiDB 4.0.4 | 743k | 0.97 | 1.79M | 2.65 |
+| SableDB `e93b797` | 706k | 0.39 | 1.59M | 3.66 |
+| Kvrocks 2.17.0 | 694k | 0.57 | 2.01M | 2.78 |
+| KeyDB 6.3.4 | 285k | 12.03 | 1.75M | 3.77 |
+| Valkey (one thread) | 167k | 2.29 | 1.62M | 3.87 |
+| Redis (one thread) | 157k | 2.43 | 1.38M | 4.54 |
+
+- NameoKV leads without pipelining (+10% over Valkey io8, 1.6x SableDB)
+  and has the lowest p99 in both columns. With `-P 16` Garnet is 2% ahead
+  (its runs spread ±2.4%), at twice NameoKV's p99; SableDB is 4.5x behind.
+- The RocksDB servers (PikiwiDB, SableDB, Kvrocks) use all 8 cores and
+  land at 0.6-0.75x NameoKV unpipelined and 0.22-0.28x pipelined, even
+  with their data on tmpfs.
+- KeyDB's unpipelined runs varied by ±10% and its p99 was 12 ms.
+- Client CPU stayed at or below 62% in every row.
+- A first try on the M3 Max laptop was useless: every server capped at
+  ~100k requests/s there (see `bench/macos/README.md`).
+
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
 Made with [bench/compare/](../bench/compare/README.md) (scripts, settings
