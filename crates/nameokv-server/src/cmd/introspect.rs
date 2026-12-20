@@ -217,7 +217,12 @@ pub fn slot_meta(slot: usize) -> &'static Meta {
 }
 
 fn statuses(items: &[&str]) -> Frame {
-    Frame::Array(items.iter().map(|s| Frame::Simple((*s).into())).collect())
+    Frame::Array(
+        items
+            .iter()
+            .map(|s| Frame::Simple(s.to_string().into()))
+            .collect(),
+    )
 }
 
 fn info_frame(m: &Meta) -> Frame {
