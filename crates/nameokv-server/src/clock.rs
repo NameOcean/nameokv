@@ -108,11 +108,18 @@ mod tsc {
     }
 }
 
-/// Milliseconds on a cheap monotonic clock with a few milliseconds'
-/// resolution (`CLOCK_MONOTONIC_COARSE` on Linux), since first use: for
-/// LRU/LFU stamps and idle times, which count in 100 ms and more.
+/// Milliseconds on a cheap monotonic clock, since about the first use:
+/// for LRU/LFU stamps and idle times, which count in 100 ms and more.
+/// The time stamp counter where [`mono_ns`] uses it (a key's access stamp
+/// and the client's last-command time read this for every command, and
+/// the vDSO's `CLOCK_MONOTONIC_COARSE` cost ~8% of a pipelined GET/SET);
+/// else `CLOCK_MONOTONIC_COARSE` on Linux (a few ms of resolution). The
+/// source never changes in a process, so differences stay meaningful.
 #[inline]
 pub fn coarse_ms() -> u64 {
+    if let Some(ns) = tsc::now_ns() {
+        return ns / 1_000_000;
+    }
     #[cfg(target_os = "linux")]
     {
         let mut ts = libc::timespec {
