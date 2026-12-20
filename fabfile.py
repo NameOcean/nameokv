@@ -13,6 +13,8 @@ Fabric tasks for NameoKV's comparative benchmark (bench/compare/) on hizir.
     fab bench-soak [--hours 24] [--after-bench]
                                        scripts/soak.py against the installed NameoKV
                                        (--after-bench: start once the running benchmark ends)
+    fab bench-perfstat --variant garnet [--args "--pipeline=16 -t 10 -c 20"]
+                                       cycles, syscalls, context switches per request
     fab bench-fetch                    copy results into bench/compare/results/
     fab dist [--run-id ID]             the release build of HEAD's server code into dist/, for
                                        the projects' `fab setup-redis` (redis_local.py)
@@ -339,6 +341,18 @@ def bench_build(ctx, ref="HEAD"):
     c.run(f"rm -rf {ROOT}/build/src && mkdir -p {ROOT}/build/src {ROOT}/build/target "
           f"&& tar -xf {ROOT}/src.tar -C {ROOT}/build/src && rm {ROOT}/src.tar")
     c.run(f"bash {SCRIPTS}/build.sh {commit}")
+
+
+@task(help={"variant": "nameokv | nameokv-dev | valkey-io8 | garnet",
+            "args": "memtier arguments"})
+def bench_perfstat(ctx, variant="nameokv", seconds=10, args="--ratio=1:10 --pipeline=16 -t 10 -c 20"):
+    """Cycles, instructions, context switches and system calls per request
+    under a memtier load (bench/compare/perfstat.sh); waits for it."""
+    c = _conn()
+    if c.run("pgrep -f [k]vbench-run", warn=True, hide=True).ok:
+        raise SystemExit("a benchmark is running: fab bench-status")
+    _ship_scripts(c)
+    c.run(f"bash {SCRIPTS}/perfstat.sh {variant} {int(seconds)} {args}")
 
 
 @task(help={"variant": "nameokv | nameokv-dev | redis-io8",
