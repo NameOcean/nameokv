@@ -214,10 +214,17 @@ pub(super) fn client(a: &Args, db: &Db, client: &mut Client, ks: Option<&mut Key
             if a.len() > 4 {
                 return Outcome::Reply(syntax());
             }
+            if hub.upgrade.is_active() {
+                return Outcome::Reply(Frame::error(UPGRADING));
+            }
             hub.clients.pause(Duration::from_millis(ms), mode);
             Frame::ok()
         }
         b"unpause" => {
+            // The upgrade's pause keeps the data still while it moves.
+            if hub.upgrade.is_active() {
+                return Outcome::Reply(Frame::error(UPGRADING));
+            }
             hub.clients.unpause();
             Frame::ok()
         }
@@ -226,6 +233,8 @@ pub(super) fn client(a: &Args, db: &Db, client: &mut Client, ks: Option<&mut Key
     };
     Outcome::Reply(reply)
 }
+
+const UPGRADING: &str = "ERR an upgrade in place is under way; try again in a moment";
 
 fn list(a: &Args, hub: &crate::pubsub::Hub) -> Frame {
     let mut want_kind = None;

@@ -50,6 +50,8 @@ pub struct ClientInfo {
     /// Speaks RESP3 (after `HELLO 3`) instead of RESP2.
     pub resp3: AtomicBool,
     killed: AtomicBool,
+    /// Asked to go over to the new process (graceful upgrade).
+    handing_over: AtomicBool,
     pub net_in: AtomicU64,
     pub net_out: AtomicU64,
     pub cmds: AtomicU64,
@@ -82,6 +84,7 @@ impl ClientInfo {
             no_touch: AtomicBool::new(false),
             resp3: AtomicBool::new(false),
             killed: AtomicBool::new(false),
+            handing_over: AtomicBool::new(false),
             net_in: AtomicU64::new(0),
             net_out: AtomicU64::new(0),
             cmds: AtomicU64::new(0),
@@ -130,6 +133,23 @@ impl ClientInfo {
     pub fn kill(&self) {
         self.killed.store(true, Ordering::Release);
         self.kill.notify_one();
+    }
+
+    /// Asks the connection to go over to the new process at its next
+    /// command boundary (graceful upgrade).
+    pub fn hand_over(&self) {
+        if !self.handing_over.swap(true, Ordering::AcqRel) {
+            self.kill.notify_one();
+        }
+    }
+
+    pub fn is_handing_over(&self) -> bool {
+        self.handing_over.load(Ordering::Acquire)
+    }
+
+    /// The `CLIENT SETINFO` library name and version.
+    pub fn lib(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        (lock(&self.lib_name).clone(), lock(&self.lib_ver).clone())
     }
 
     pub fn is_killed(&self) -> bool {

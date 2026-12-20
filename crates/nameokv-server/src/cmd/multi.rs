@@ -306,3 +306,49 @@ fn release(ks: &mut Keyspace, watched: &[Watch]) {
         ks.unwatch(w.db, &w.key);
     }
 }
+
+/// The watched keys of `client`, each with whether it has changed already
+/// (an upgrade hands them over: versions mean nothing to another process).
+pub(super) fn watches_for_handover(db: &Db, client: &Client) -> Vec<(usize, Vec<u8>, bool)> {
+    if client.tx.watched.is_empty() {
+        return Vec::new();
+    }
+    let shared = db.shared();
+    let signals = shared.signals();
+    let now = Instant::now();
+    client
+        .tx
+        .watched
+        .iter()
+        .map(|w| {
+            let changed = signals.watch_version(w.db, &w.key) != Some(w.version)
+                || w.deadline.is_some_and(|t| t <= now);
+            (w.db, w.key.clone(), changed)
+        })
+        .collect()
+}
+
+/// Watches `key` in database `index` for a connection handed over by an
+/// upgrade; one that `changed` already makes `EXEC` fail, as it would have.
+pub(super) fn restore_watch(
+    db: &Db,
+    client: &mut Client,
+    index: usize,
+    key: Vec<u8>,
+    changed: bool,
+) {
+    let shared = db.shared();
+    let Some(store) = shared.store(index) else {
+        return;
+    };
+    let mut view = store.lock_stripes(StripeMask::of(stripe_of(&key)));
+    let version = shared.signals().watch(index, &key);
+    let deadline = view.get(&key).and_then(|e| e.expires_at());
+    drop(view);
+    client.tx.watched.push(Watch {
+        db: index,
+        version: if changed { u64::MAX } else { version },
+        key,
+        deadline,
+    });
+}

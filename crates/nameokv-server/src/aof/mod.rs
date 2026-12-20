@@ -108,6 +108,11 @@ pub fn upgrade_legacy(root: &Path, aof_dir: &Path, basename: &str) -> io::Result
     Ok(true)
 }
 
+/// True if `dir` holds an AOF manifest for `basename`.
+pub fn manifest_exists(dir: &Path, basename: &str) -> bool {
+    manifest_path(dir, basename).exists()
+}
+
 fn manifest_path(dir: &Path, basename: &str) -> PathBuf {
     dir.join(format!("{basename}.manifest"))
 }

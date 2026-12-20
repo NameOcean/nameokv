@@ -84,6 +84,10 @@ sudo install -m 644 packaging/nameokv.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now nameokv
 ```
 
+To upgrade, install the new binary and run `sudo systemctl reload nameokv`:
+it takes over the sockets, the data and the open connections, with no
+downtime ([docs/upgrades.md](docs/upgrades.md)).
+
 **From source** with Cargo (Rust 1.85 or newer):
 
 ```bash

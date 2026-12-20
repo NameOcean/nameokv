@@ -148,6 +148,31 @@ jobs:
           sudo systemctl restart nameokv
           for _ in $(seq 50); do redis-cli ping 2>/dev/null && break; sleep 0.1; done
           test "$(redis-cli get survives)" = restart
+          # Upgrade in place: a new main process, the data and a client
+          # connection that stays open across it.
+          before=$(systemctl show -p MainPID --value nameokv)
+          python3 -c '
+          import socket, time
+          s = socket.create_connection(("127.0.0.1", 6379))
+          s.sendall(b"SET during reload\r\n"); assert s.recv(64) == b"+OK\r\n"
+          time.sleep(3)
+          s.sendall(b"GET during\r\n"); print(s.recv(64))
+          ' > held.txt &
+          sleep 1
+          sudo systemctl reload nameokv
+          for _ in $(seq 100); do
+            after=$(systemctl show -p MainPID --value nameokv)
+            [ "$after" != "$before" ] && [ "$after" != 0 ] && break
+            sleep 0.1
+          done
+          test "$after" != "$before"
+          wait
+          cat held.txt
+          grep -q "reload" held.txt
+          sleep 2
+          systemctl is-active nameokv
+          test "$(systemctl show -p MainPID --value nameokv)" = "$after"
+          test "$(redis-cli get survives)" = restart
           sudo ls -la /var/lib/nameokv/ /var/lib/private/nameokv/ || true
           sudo systemctl stop nameokv
           sudo journalctl -u nameokv --no-pager | tail -20

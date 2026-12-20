@@ -74,6 +74,8 @@ pub struct Hub {
     pub connected: AtomicUsize,
     /// The network clients, for `CLIENT LIST` / `KILL` / `PAUSE`.
     pub clients: crate::clients::Registry,
+    /// Graceful upgrade state (see `upgrade`).
+    pub upgrade: crate::upgrade::State,
 }
 
 fn add(map: &mut Subscribers, key: &[u8], id: u64, sub: &Subscriber) {

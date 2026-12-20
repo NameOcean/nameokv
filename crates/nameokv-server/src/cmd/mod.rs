@@ -380,6 +380,57 @@ pub fn disconnect(db: &Db, client: &mut Client) {
     }
 }
 
+/// What an upgrade hands over of `client` besides its socket: its
+/// state, and `input`, received and not run yet.
+pub fn session_of(db: &Db, client: &Client, input: Vec<u8>) -> crate::upgrade::Session {
+    let info = &client.info;
+    let (lib_name, lib_ver) = info.lib();
+    crate::upgrade::Session {
+        unix: false,
+        db: client.db,
+        authenticated: client.authenticated,
+        resp3: client.resp3(),
+        name: info.name(),
+        lib_name,
+        lib_ver,
+        no_evict: info.no_evict.load(Ordering::Relaxed),
+        no_touch: info.no_touch.load(Ordering::Relaxed),
+        multi: client.tx.queued.clone(),
+        multi_failed: client.tx.failed,
+        watched: multi::watches_for_handover(db, client),
+        channels: client.subscribed_channels(),
+        patterns: client.subscribed_patterns(),
+        input,
+    }
+}
+
+/// Gives a connection handed over by an upgrade the state it had;
+/// returns the input it still has to run.
+pub fn restore_session(db: &Db, client: &mut Client, s: crate::upgrade::Session) -> Vec<u8> {
+    let info = std::sync::Arc::clone(&client.info);
+    client.db =
+        s.db.min(db.persistence().config.databases.saturating_sub(1));
+    client.authenticated = s.authenticated;
+    info.resp3.store(s.resp3, Ordering::Relaxed);
+    info.set_name(s.name);
+    info.set_lib(s.lib_name, s.lib_ver);
+    info.no_evict.store(s.no_evict, Ordering::Relaxed);
+    info.no_touch.store(s.no_touch, Ordering::Relaxed);
+    for (index, key, changed) in s.watched {
+        multi::restore_watch(db, client, index, key, changed);
+    }
+    client.tx.queued = s.multi;
+    client.tx.failed = s.multi_failed;
+    for channel in &s.channels {
+        client.subscribe(channel);
+    }
+    for pattern in &s.patterns {
+        client.psubscribe(pattern);
+    }
+    note_client_state(client, None, crate::clients::now_ms());
+    s.input
+}
+
 pub use auth::starts_authenticated;
 pub use blocking::cancel;
 

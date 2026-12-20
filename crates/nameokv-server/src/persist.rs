@@ -64,7 +64,7 @@ impl Persistence {
         self.dirty.get()
     }
 
-    fn mark_saved(&self, dirty_at_start: u64) {
+    pub(crate) fn mark_saved(&self, dirty_at_start: u64) {
         // Keep writes that arrived while the snapshot was being written.
         self.dirty.sub(dirty_at_start);
         self.last_save
@@ -219,13 +219,35 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
         }
     }
 
+    open_aof(db, loaded_from_aof, &mut report)?;
+    Ok(report)
+}
+
+/// Takes over `ks`, the data of the process this one replaces (see
+/// `upgrade`), and with `appendonly` goes on with the AOF without
+/// replaying it: it holds nothing that `ks` lacks.
+pub fn adopt(db: &Db, ks: Keyspace, report: &mut StartupReport) -> Result<(), String> {
+    *db.lock() = ks;
+    let manifest_exists = db.persistence().config.appendonly
+        && aof::manifest_exists(
+            &db.persistence().config.aof_dir(),
+            &db.persistence().config.appendfilename,
+        );
+    open_aof(db, manifest_exists, report)
+}
+
+/// With `appendonly`, opens the AOF (creating it from the data loaded
+/// unless `existing`) and starts its background work.
+fn open_aof(db: &Db, existing: bool, report: &mut StartupReport) -> Result<(), String> {
+    let p = db.persistence();
+    let cfg = &p.config;
     if cfg.appendonly {
         let dir = cfg.aof_dir();
         let ks = db.lock();
         let aof = Aof::open_or_create(&dir, &cfg.appendfilename, cfg.appendfsync, &ks)
             .map_err(|e| format!("could not open the AOF in {}: {e}", dir.display()))?;
         drop(ks);
-        if !loaded_from_aof {
+        if !existing {
             report.lines.push(format!(
                 "Created append only file in {} from the current data",
                 dir.display()
@@ -234,5 +256,5 @@ pub fn load_on_startup(db: &Db) -> Result<StartupReport, String> {
         aof.start_background();
         let _ = p.aof.set(aof);
     }
-    Ok(report)
+    Ok(())
 }

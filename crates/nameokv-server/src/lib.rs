@@ -28,6 +28,7 @@ pub mod stats;
 pub mod stream;
 pub mod table;
 pub mod tx;
+pub mod upgrade;
 pub mod zset;
 
 pub use config::Config;

@@ -4,6 +4,8 @@
 #   install -m 644 nameokv.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now nameokv
 # Data goes to /var/lib/nameokv; logs to the journal (journalctl -u nameokv).
+# Upgrade without downtime: install the new binary, then
+# `systemctl reload nameokv` (docs/upgrades.md).
 # The service user can't write /etc/nameokv, so CONFIG REWRITE fails unless
 # you give it a writable config file.
 
@@ -14,8 +16,13 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# READY=1 once the data is loaded. NotifyAccess=all: in an upgrade the new
+# process, not the main one yet, says it is the main process now (MAINPID=).
+Type=notify
+NotifyAccess=all
 ExecStart=/usr/local/bin/nameokv-server /etc/nameokv/nameokv.conf
+# Hands the sockets, data and connections to the binary now at the path.
+ExecReload=/bin/kill -USR2 $MAINPID
 DynamicUser=yes
 StateDirectory=nameokv
 StateDirectoryMode=0750

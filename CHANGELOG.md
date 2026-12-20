@@ -9,6 +9,21 @@ All notable changes to NameoKV. The format follows
 
 ### Added
 
+- **Upgrades without downtime** (`systemctl reload nameokv`, or `SIGUSR2`):
+  the server starts the binary now at its path and hands it the listening
+  sockets, the data and every open connection. The connections keep their
+  database, authentication, protocol, name, `MULTI` / `WATCH` state,
+  subscriptions, and commands not yet run. Clients see no refused or closed
+  connection, and writes wait only while the data moves over (a snapshot
+  written and loaded; reads go on). If the new binary can't start, the old
+  one serves on. The unit file is now `Type=notify` (`READY=1` once the data
+  is loaded) with `NotifyAccess=all` and `ExecReload=`: install the new
+  binary before the new unit, and restart once. See docs/upgrades.md.
+  Tested under load (`tests/upgrade.rs`: persistent and new connections,
+  `WATCH`/`MULTI`/`EXEC`, `BLPOP`, three upgrades in a row, with RDB, with
+  AOF, and without persistence; 300 runs in a row on Linux), and with
+  `systemctl reload` in the release workflow.
+
 - **Hash field TTLs** (Redis 7.4): `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
   `HPEXPIREAT` (with `NX`/`XX`/`GT`/`LT`), `HTTL`, `HPTTL`,
   `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, and the deadline options of

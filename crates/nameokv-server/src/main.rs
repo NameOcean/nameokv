@@ -8,7 +8,7 @@ use nameokv_server::alloc::Counting;
 use nameokv_server::conffile::{self, Loaded};
 use nameokv_server::config::{DEFAULT_SAVE, validate_file_name};
 use nameokv_server::server::{connection_threads, remove_at_exit, remove_exit_files};
-use nameokv_server::{Db, Listener, evict, long_version, persist, serve_all};
+use nameokv_server::{Db, Listener, evict, long_version, persist, upgrade};
 use tokio::net::{TcpListener, TcpSocket};
 
 /// Counts heap bytes for `maxmemory` and `INFO memory`.
@@ -107,9 +107,37 @@ fn show_addr(host: &str, port: u16) -> String {
     }
 }
 
+/// The listening sockets an upgrade passed on (none on a normal start).
+#[cfg(unix)]
+type Inherited = Option<upgrade::Inherited>;
+#[cfg(not(unix))]
+type Inherited = Option<std::convert::Infallible>;
+
+/// The inherited listener bound to `host`:`port`, if there is one.
+#[cfg(unix)]
+fn inherited_tcp(inherited: &mut Inherited, host: &str, port: u16) -> Option<TcpListener> {
+    use std::net::ToSocketAddrs;
+    let inherited = inherited.as_mut()?;
+    let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => (host, port).to_socket_addrs().ok()?.collect(),
+    };
+    let l = inherited.take_tcp(&addrs)?;
+    l.set_nonblocking(true).ok()?;
+    TcpListener::from_std(l).ok()
+}
+
+#[cfg(not(unix))]
+fn inherited_tcp(_: &mut Inherited, _: &str, _: u16) -> Option<TcpListener> {
+    None
+}
+
 /// Binds one address. IPv6 sockets are IPv6-only, so `bind * ::*` can
 /// listen on both families on the same port.
-async fn bind_one(host: &str, port: u16) -> io::Result<TcpListener> {
+async fn bind_one(host: &str, port: u16, inherited: &mut Inherited) -> io::Result<TcpListener> {
+    if let Some(l) = inherited_tcp(inherited, host, port) {
+        return Ok(l);
+    }
     let ip: IpAddr = match host.parse() {
         Ok(ip) => ip,
         // A host name: let the resolver pick.
@@ -147,7 +175,11 @@ async fn bind_one(host: &str, port: u16) -> io::Result<TcpListener> {
 /// Listens on every `bind` address. A leading `-` marks one that may be
 /// unavailable (`-::1` on a host without IPv6); `*` and `::*` are every
 /// IPv4 and IPv6 address.
-async fn listen(bind: &str, port: u16) -> Result<Vec<(String, TcpListener)>, String> {
+async fn listen(
+    bind: &str,
+    port: u16,
+    inherited: &mut Inherited,
+) -> Result<Vec<(String, TcpListener)>, String> {
     let mut out = Vec::new();
     for spec in bind.split_whitespace() {
         let (optional, addr) = match spec.strip_prefix('-') {
@@ -159,7 +191,7 @@ async fn listen(bind: &str, port: u16) -> Result<Vec<(String, TcpListener)>, Str
             "::*" => "::",
             a => a,
         };
-        match bind_one(host, port).await {
+        match bind_one(host, port, inherited).await {
             Ok(l) => {
                 let shown = l
                     .local_addr()
@@ -184,16 +216,29 @@ async fn listen(bind: &str, port: u16) -> Result<Vec<(String, TcpListener)>, Str
     Ok(out)
 }
 
-/// Listens on the unix socket.
+/// Listens on the unix socket (the one an upgrade passed on, if it is at
+/// the same path).
 #[cfg(unix)]
-fn listen_unix(path: &Path, perm: u32, group: Option<&str>) -> Result<Listener, String> {
+fn listen_unix(
+    path: &Path,
+    perm: u32,
+    group: Option<&str>,
+    inherited: &mut Inherited,
+) -> Result<Listener, String> {
+    if let Some(l) = inherited.as_mut().and_then(|i| i.take_unix(path)) {
+        return l
+            .set_nonblocking(true)
+            .and_then(|()| tokio::net::UnixListener::from_std(l))
+            .map(Listener::Unix)
+            .map_err(|err| format!("could not use the unix socket {}: {err}", path.display()));
+    }
     nameokv_server::server::bind_unix(path, perm, group)
         .map(Listener::Unix)
         .map_err(|err| format!("could not listen on unix socket {}: {err}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn listen_unix(_: &Path, _: u32, _: Option<&str>) -> Result<Listener, String> {
+fn listen_unix(_: &Path, _: u32, _: Option<&str>, _: &mut Inherited) -> Result<Listener, String> {
     Err("unixsocket is only supported on unix".into())
 }
 
@@ -263,6 +308,43 @@ async fn shutdown_signal() {
     }
 }
 
+/// Starts a graceful upgrade on each `SIGUSR2` (`systemctl reload`).
+#[cfg(unix)]
+fn spawn_upgrade_on_signal(db: Db) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut usr2) = signal(SignalKind::user_defined2()) else {
+        eprintln!("upgrade: can't listen for SIGUSR2; upgrades in place are off");
+        return;
+    };
+    tokio::spawn(async move {
+        while usr2.recv().await.is_some() {
+            let db = db.clone();
+            // Blocking work (spawning, the control socket, the snapshot).
+            let spawned = std::thread::Builder::new()
+                .name("nameokv-upgrade".into())
+                .spawn(move || {
+                    if let Err(why) = upgrade::run(&db) {
+                        eprintln!("upgrade: given up, serving on: {why}");
+                    }
+                });
+            if let Err(err) = spawned {
+                eprintln!("upgrade: could not start: {err}");
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn parent_pid() -> u32 {
+    // SAFETY: getppid can't fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+#[cfg(not(unix))]
+fn parent_pid() -> u32 {
+    0
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let Loaded {
@@ -293,11 +375,19 @@ async fn main() -> ExitCode {
     }
 
     let _exit_files = ExitFiles;
+    // Started by an upgrade: the old process's sockets and data.
+    #[cfg(unix)]
+    let mut inherited: Inherited = upgrade::inherited();
+    #[cfg(not(unix))]
+    let mut inherited: Inherited = None;
+    if inherited.is_some() {
+        eprintln!("upgrade: taking over from process {}", parent_pid());
+    }
     // As in the reference server, port 0 listens on no TCP port.
     let tcp = if cfg.port == 0 {
         Vec::new()
     } else {
-        match listen(&cfg.bind, cfg.port).await {
+        match listen(&cfg.bind, cfg.port, &mut inherited).await {
             Ok(listeners) => listeners,
             Err(msg) => {
                 eprintln!("{msg}");
@@ -311,9 +401,18 @@ async fn main() -> ExitCode {
     let mut shown: Vec<String> = tcp.iter().map(|(shown, _)| shown.clone()).collect();
     let mut listeners: Vec<Listener> = tcp.into_iter().map(|(_, l)| Listener::Tcp(l)).collect();
     if let Some(path) = &cfg.unixsocket {
-        match listen_unix(path, cfg.unixsocketperm, cfg.unixsocketgroup.as_deref()) {
+        match listen_unix(
+            path,
+            cfg.unixsocketperm,
+            cfg.unixsocketgroup.as_deref(),
+            &mut inherited,
+        ) {
             Ok(l) => {
-                remove_at_exit(path);
+                // In an upgrade, the old process serves on it until this
+                // one has the data: not removed if this one fails first.
+                if inherited.is_none() {
+                    remove_at_exit(path);
+                }
                 shown.push(path.display().to_string());
                 listeners.push(l);
             }
@@ -327,6 +426,15 @@ async fn main() -> ExitCode {
         eprintln!("Configured to not listen anywhere (port 0 and no unixsocket), exiting.");
         return ExitCode::FAILURE;
     }
+    #[cfg(unix)]
+    if let Some(i) = &mut inherited {
+        // The config no longer listens there.
+        for fd in i.listeners.drain(..) {
+            eprintln!("upgrade: no longer listening on inherited socket {fd:?}");
+        }
+    }
+    #[cfg(unix)]
+    upgrade::set_launch(listeners.iter().map(Listener::raw_fd).collect());
     let addr = shown.join(", ");
     let save = if cfg.save_points.is_empty() {
         "disabled".to_string()
@@ -339,11 +447,19 @@ async fn main() -> ExitCode {
     evict::set_lfu(cfg.maxmemory_policy.is_lfu());
     nameokv_server::limits::set(cfg.encodings);
     let threads = connection_threads(cfg.connection_threads);
+    let unixsocket = cfg.unixsocket.clone();
     let db = Db::with_config(cfg);
 
     // Refuse to start on data we can't read rather than silently starting
     // empty and overwriting it later.
-    match persist::load_on_startup(&db) {
+    #[cfg(unix)]
+    let loaded = match &mut inherited {
+        Some(i) => i.load(&db),
+        None => persist::load_on_startup(&db),
+    };
+    #[cfg(not(unix))]
+    let loaded = persist::load_on_startup(&db);
+    match loaded {
         Ok(report) => {
             for line in report.lines {
                 eprintln!("{line}");
@@ -353,6 +469,9 @@ async fn main() -> ExitCode {
             eprintln!("could not load data: {err}");
             return ExitCode::FAILURE;
         }
+    }
+    if let (true, Some(path)) = (inherited.is_some(), &unixsocket) {
+        remove_at_exit(path);
     }
 
     eprintln!(
@@ -389,8 +508,25 @@ async fn main() -> ExitCode {
         );
     }
 
+    // Connections an upgrade hands over, and systemd told who serves.
+    let incoming = match inherited {
+        #[cfg(unix)]
+        Some(i) => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            i.receive_connections(tx);
+            Some(rx)
+        }
+        _ => {
+            #[cfg(unix)]
+            upgrade::notify("READY=1");
+            None
+        }
+    };
+    #[cfg(unix)]
+    spawn_upgrade_on_signal(db.clone());
+
     tokio::select! {
-        result = serve_all(listeners, db.clone(), threads) => match result {
+        result = nameokv_server::server::serve_all_with(listeners, db.clone(), threads, incoming) => match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("server error: {err}");
@@ -398,6 +534,11 @@ async fn main() -> ExitCode {
             }
         },
         () = shutdown_signal() => {
+            if db.hub().upgrade.abandon() {
+                // A new process has the data and is the server now.
+                eprintln!("upgrade: stopping while handing over; the new process saves");
+                std::process::exit(0);
+            }
             let p = db.persistence();
             if let Err(err) = p.sync_aof() {
                 eprintln!("could not flush the AOF: {err}");
