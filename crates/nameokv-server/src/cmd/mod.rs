@@ -1294,7 +1294,7 @@ pub(crate) fn into_args(frame: Frame) -> Result<Vec<Vec<u8>>, Frame> {
         .into_iter()
         .map(|item| match item {
             Frame::Bulk(b) => Ok(b),
-            Frame::Simple(s) => Ok(s.into_owned().into_bytes()),
+            Frame::Simple(s) => Ok(s.into_bytes()),
             Frame::Integer(n) => Ok(n.to_string().into_bytes()),
             _ => Err(bad()),
         })
