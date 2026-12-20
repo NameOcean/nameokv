@@ -1083,10 +1083,20 @@ checks of item 4, then the release commit and the tag on the user's word.
    - [x] hizir `memory` workload, 2026-12-19 (strings with `EX` added;
      docs/benchmarks.md "0.2 on hizir"): RSS per key with `EX` 215 -> 128
      (Redis 126, Valkey 113); every other row unchanged.
-   - [ ] `Fuzz and soak` run 50471803374 (new seeds with field TTLs).
-   - [ ] 24-hour soak on hizir of release run 50471806509 (server code of
-     `12b0909`), queued 2026-12-19 ~10:30 UTC after the memory run;
-     `/opt/kvbench/logs/soak-2026-12-19-094335.log`.
+   - [x] 24-hour soak on hizir of `12b0909` (release run 50471806509):
+     **passed** 2026-12-20, 623M operations, RSS +9.9%, `used_memory`
+     -0.3%, AOF and RDB restarts intact. But `main` has since taken the
+     upgrade without downtime and the dispatch work, so it doesn't cover
+     what gets tagged.
+   - [x] `Fuzz and soak` runs 50471803374 and 50607096851: the `rdb`
+     target crashed on field deadlines past 2^48 - 1 ms (loaded, then
+     written as an RDB that didn't read back); fixed in `5ae2c77`. The
+     4-hour CI soak of the first run failed its RSS check (+23.7%,
+     `used_memory` -4.3%); the second run's soak passed.
+   - [ ] On `5ae2c77`: `Fuzz and soak` run 50692830065 and a 24-hour
+     hizir soak of release run 50692825969, started 2026-12-20 23:15 UTC
+     (`/opt/kvbench/logs/soak-2026-12-20-231551.log`). Then the release
+     commit and the tag (the user: "Tag after the soak").
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
