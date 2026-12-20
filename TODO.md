@@ -183,10 +183,19 @@ lookup itself. In order of size:
    the expiry rewrite. Measured with `fab bench-perfstat --variant
    nameokv-dev` (P=16): instructions per request 5,267 -> ~4,845 (-8%),
    6.92M -> 7.03-7.23M requests/s (+2-4.5%); `execute_command` self
-   11.9% -> 4.2%. Still to do in this item: `dispatch` (inside
-   `run_shared`'s closure, now the top symbol at 9.9%) still matches
-   the name against ~200 byte strings; a table of handlers by index would
-   end that.
+   11.9% -> 4.2%.
+   - Tried and reverted (`25f40b2`, `8239d58`): `dispatch`'s name match
+     as a table of handler functions by index. Same instructions per
+     request (~4,845), 6.98M vs 7.03M: rustc already turns the match
+     into a jump, and the indirect call stops the handlers from being
+     inlined. `run_shared`'s closure (9.9% self) is the handlers' own
+     work, not the match.
+   - Done 2026-12-21 (`a43d80b`): `clock::coarse_ms` (read for every
+     command by the key's access stamp and the client's last-command
+     time) comes from the time stamp counter where `mono_ns` uses it,
+     instead of the vDSO's `CLOCK_MONOTONIC_COARSE`, which was 7.7% of
+     the cycles. [vdso] gone from the profile; ~4,720 instructions per
+     request, 7.03-7.24M (avg 7.14M, +1.5%).
 2. Borrowed arguments: parse into slices of the input buffer, copy only
    what is stored (`Vec<Vec<u8>>` and `Frame` now cost ~11% with
    malloc/free).

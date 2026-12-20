@@ -149,6 +149,12 @@ a `perf record` of v0.1.3 built with frame pointers (`fab bench-build
   instead of three times and taking its uppercase name from a table cut
   instructions per request from 5,267 to ~4,845 and gave +2-4.5%
   (7.03-7.23M); the rest is in `TODO.md`.
+- Then (`a43d80b`, 2026-12-21): the coarse clock for access stamps and
+  client idle times from the time stamp counter instead of the vDSO
+  (7.7% of cycles): ~4,720 instructions per request, 7.14M on average.
+  A handler table in place of `dispatch`'s name match was tried and
+  reverted: no change in instructions, rustc already compiles the match
+  to a jump.
 
 ## Comparison with Redis, Valkey and Dragonfly (full run, 2026-12-09)
 
