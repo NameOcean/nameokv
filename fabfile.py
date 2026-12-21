@@ -230,8 +230,9 @@ SOAK = f"{ROOT}/soak"
 
 @task(help={"hours": "how long the soak runs (0.1: a trial)",
             "after-bench": "wait for a running benchmark to finish, then start",
-            "run-id": "release workflow run to take the binary from (default: newest for HEAD)"})
-def bench_soak(ctx, hours=24.0, after_bench=False, run_id=None):
+            "run-id": "release workflow run to take the binary from (default: newest for HEAD)",
+            "upgrade-every": "minutes between upgrades in place under the load (SIGUSR2; 0: none)"})
+def bench_soak(ctx, hours=24.0, after_bench=False, run_id=None, upgrade_every=0):
     """Runs scripts/soak.py (with soak_rq.py and soak_rpc.py, from HEAD) on
     hizir, under the name kvbench-run like a benchmark, so the two never overlap and bench-status / bench-stop
     cover it. The server is its own copy of a release build (default: the
@@ -267,9 +268,11 @@ def bench_soak(ctx, hours=24.0, after_bench=False, run_id=None):
     # would find itself in the wait loop.
     wait = "while pgrep -f [k]vbench-run >/dev/null; do sleep 60; done; " if running else ""
     note = f"soak of {nk_commit[:12]} (release run {run_id}), scripts {commit[:12]}"
+    if float(upgrade_every):
+        note += f", an upgrade in place every {upgrade_every} min"
     soak = (f"echo {shlex.quote(note)}; "
             f"cd {SOAK} && {SOAK}/venv/bin/python -I {SOAK}/soak.py --hours {hours} "
-            f"--bin {SOAK}/nameokv-server")
+            f"--bin {SOAK}/nameokv-server --upgrade-every {upgrade_every}")
     run = f"{wait}n=kvbench; exec -a $n-run bash -c {shlex.quote(soak)}"
     c.run(f"cd {ROOT} && setsid -f bash -c {shlex.quote(run)} "
           f"> {ROOT}/logs/soak-$(date +%F-%H%M%S).log 2>&1 < /dev/null; sleep 2; ls -t {ROOT}/logs | head -1")
