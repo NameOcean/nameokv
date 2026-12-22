@@ -28,6 +28,13 @@ Next to it, scripts/soak_rq.py runs real RQ workers: jobs pile up while the
 workers are held back, then get drained, wave after wave, and every job has
 to run exactly once. A queue left full at the end has to survive both
 restarts and then run. `--rq-jobs 0` leaves this part out.
+
+`--upgrade-every MINUTES` also upgrades the server in place under all of
+this, as `systemctl reload` does (SIGUSR2, docs/upgrades.md): the running
+process hands its sockets, data and connections to a new one started from
+the same binary. Every client keeps its connection, so an upgrade that drops
+one or loses a write fails the soak like any other error; so does one that
+doesn't take over within two minutes.
 scripts/soak_rpc.py does the same for RPC over lists (pyredisrpc): every
 call gets its own answer, also when the servers are killed and replaced.
 
@@ -39,6 +46,7 @@ the expired and evicted events. Needs redis-py, RQ and pyredisrpc
 import argparse
 import os
 import random
+import signal
 import socket
 import statistics
 import subprocess
@@ -68,6 +76,82 @@ def free_port():
                 return port
             except OSError:
                 pass
+
+
+class Server:
+    """The server process: the child started here, then, after an upgrade in
+    place, the process that took over (not a child of this script; it is
+    followed by its pid)."""
+
+    def __init__(self, popen):
+        self.popen = popen
+        self.pid = popen.pid
+        self.returncode = None
+
+    def poll(self):
+        if self.pid == self.popen.pid:
+            self.returncode = self.popen.poll()
+        else:
+            try:
+                os.kill(self.pid, 0)
+            except ProcessLookupError:
+                self.returncode = "gone"
+        return self.returncode
+
+    def terminate(self):
+        self._signal(signal.SIGTERM)
+
+    def kill(self):
+        self._signal(signal.SIGKILL)
+
+    def _signal(self, sig):
+        try:
+            os.kill(self.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def wait(self, timeout):
+        if self.pid == self.popen.pid:
+            return self.popen.wait(timeout=timeout)
+        deadline = time.time() + timeout
+        while self.poll() is None:
+            if time.time() > deadline:
+                raise subprocess.TimeoutExpired(f"pid {self.pid}", timeout)
+            time.sleep(0.05)
+        return self.returncode
+
+    def upgrade(self, port):
+        """SIGUSR2, then waits until a new process answers and the old one is
+        gone; returns (seconds, None) or (None, a failure message)."""
+        old = self.pid
+        c = redis.Redis(host="127.0.0.1", port=port, protocol=2, socket_timeout=10)
+        start = time.time()
+        os.kill(old, signal.SIGUSR2)
+        new = None
+        while time.time() - start < 120:
+            try:
+                new = int(c.info("server")["process_id"])
+            except redis.RedisError:
+                pass
+            if new and new != old:
+                if self.pid == self.popen.pid:
+                    try:
+                        self.popen.wait(timeout=max(1.0, 120 - (time.time() - start)))
+                    except subprocess.TimeoutExpired:
+                        return None, f"process {old} handed over to {new} but didn't exit"
+                    if self.popen.returncode != 0:
+                        return None, f"process {old} exited with {self.popen.returncode} after handing over"
+                else:
+                    while self.poll() is None and time.time() - start < 120:
+                        time.sleep(0.05)
+                    if self.returncode is None:
+                        return None, f"process {old} handed over to {new} but didn't exit"
+                self.pid, self.returncode = new, None
+                return time.time() - start, None
+            if self.poll() is not None:
+                return None, f"process {old} exited ({self.returncode}) and no new one answers"
+            time.sleep(0.05)
+        return None, f"no new process took over from {old} in 2 minutes (see server.log)"
 
 
 def rss_kb(pid):
@@ -327,6 +411,8 @@ def main():
     ap.add_argument("--max-growth", type=float, default=10.0, help="percent")
     ap.add_argument("--rq-jobs", type=int, default=None,
                     help="RQ jobs that pile up per wave (default: by --hours, at most 20000; 0: no RQ)")
+    ap.add_argument("--upgrade-every", type=float, default=0,
+                    help="minutes between upgrades in place (SIGUSR2); 0: none")
     args = ap.parse_args()
     duration = args.hours * 3600
     sample = args.sample or max(5.0, duration / 400)
@@ -343,6 +429,7 @@ def main():
              "--auto-aof-rewrite-min-size", "16mb", "--notify-keyspace-events", "KEA"],
             stdout=open(os.path.join(data, log), "w"), stderr=subprocess.STDOUT,
         )
+        p = Server(p)
         c = redis.Redis(host="127.0.0.1", port=port, protocol=2)
         deadline = time.time() + 120  # loading a large AOF takes a while
         while time.time() < deadline and p.poll() is None:
@@ -377,6 +464,8 @@ def main():
     samples = []  # (elapsed, rss_kb, used_memory, dbsize)
     start = time.time()
     last_save = start
+    last_upgrade = start
+    upgrades = []  # seconds each took
     failed = None
     print(f"soak: {args.hours} h, port {port}, data in {data}", flush=True)
     while time.time() - start < duration:
@@ -398,6 +487,14 @@ def main():
         if time.time() - last_save > 600:
             r.bgsave()
             last_save = time.time()
+        if args.upgrade_every and time.time() - last_upgrade > args.upgrade_every * 60:
+            took, failed = server.upgrade(port)
+            last_upgrade = time.time()
+            if failed:
+                failed = f"upgrade {len(upgrades) + 1}: {failed}"
+                break
+            upgrades.append(took)
+            print(f"upgrade {len(upgrades)}: process {server.pid} took over in {took:.2f}s", flush=True)
 
     stop.set()
     for t in threads:
@@ -427,6 +524,8 @@ def main():
         else:
             failed = growth_check(measured, args.max_growth)
     print(f"{ops} operations in {time.time() - start:.0f}s")
+    if upgrades:
+        print(f"{len(upgrades)} upgrades in place, {min(upgrades):.2f}-{max(upgrades):.2f}s each")
     if failed:
         print(f"soak FAILED: {failed}")
         sys.exit(1)
