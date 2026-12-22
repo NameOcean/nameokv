@@ -28,6 +28,8 @@ Next to it, scripts/soak_rq.py runs real RQ workers: jobs pile up while the
 workers are held back, then get drained, wave after wave, and every job has
 to run exactly once. A queue left full at the end has to survive both
 restarts and then run. `--rq-jobs 0` leaves this part out.
+scripts/soak_rpc.py does the same for RPC over lists (pyredisrpc): every
+call gets its own answer, also when the servers are killed and replaced.
 
 `--upgrade-every MINUTES` also upgrades the server in place under all of
 this, as `systemctl reload` does (SIGUSR2, docs/upgrades.md): the running
@@ -35,8 +37,6 @@ process hands its sockets, data and connections to a new one started from
 the same binary. Every client keeps its connection, so an upgrade that drops
 one or loses a write fails the soak like any other error; so does one that
 doesn't take over within two minutes.
-scripts/soak_rpc.py does the same for RPC over lists (pyredisrpc): every
-call gets its own answer, also when the servers are killed and replaced.
 
 The server publishes keyspace notifications (`KEA`) and a client listens to
 the expired and evicted events. Needs redis-py, RQ and pyredisrpc
