@@ -1098,10 +1098,21 @@ checks of item 4, then the release commit and the tag on the user's word.
      `soak-2026-12-20-231551.log`): 620M operations, RSS +12.0%,
      `used_memory` +2.1%, keys +0.3%, AOF and RDB restarts intact. CI 4 h
      (run 50692830065, all three fuzz targets passed): RSS +11.1%,
-     `used_memory` -0.6%. RSS growth on hizir by build: `fb3d502` -0.1%,
-     `12b0909` +9.9%, `5ae2c77` +12.0%, so it grows with the 0.2 work
-     while `used_memory` stays flat: fragmentation, not a leak, but new.
-     Not tagged (the user: "Tag after the soak").
+     `used_memory` -0.6%. Not tagged (the user: "Tag after the soak",
+     then "Investigate first").
+   - [ ] RSS growth, looked into 2026-12-22. The check compares the single
+     highest sample of the first and last quarter. Shuffling a run's own
+     samples (no trend left) still exceeds 10% in 10-28% of tries, in
+     every run, 0.1.3's included. By median, hizir 24 h: `fb3d502` +0.4%,
+     `12b0909` +0.4%, `5ae2c77` +5.3% (chance alone gives about +-3%).
+     So a small rise in `5ae2c77` is real, but its level (316 -> 332 MB)
+     stays below `fb3d502`'s (~345 MB): perhaps only a slower warm-up,
+     not shown yet. The reused argument buffers (`f37ea82`) are capped at
+     64 KiB a connection and count in `used_memory`: not the cause.
+     A 48-hour hizir soak of the same binary (release run 50692825969)
+     decides. Set before it ran: it has levelled off if the median RSS of
+     the last 12 hours is within 3% of the 12 hours before, and is at most
+     360 MB; otherwise there is a creep to find before the tag.
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
