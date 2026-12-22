@@ -14,9 +14,11 @@ pattern of one short-lived result stream per job (XADD, EXPIRE, XREVRANGE
 COUNT 1), over a fixed range of keys, so the data set has a steady size once
 warm (member and field ranges are kept small so collections reach their
 steady size within the warm-up). After a warm-up (the first 20% of the run) the test fails if the
-process's RSS or its own `used_memory` count grows by more than
---max-growth percent between the first and the last quarter of the
-measured window, if the key count drifts, or if the server stops. At the
+process's median RSS or the peak of its own `used_memory` count grows by
+more than --max-growth percent between the first and the last quarter of
+the measured window, if the peak key count does, or if the server stops.
+(RSS goes by the median: its peaks are short and random, and comparing
+them failed 10-28% of runs that had no trend.) At the
 end it writes control keys (strings, a stream and a group reading it),
 saves, and restarts the
 server twice on the same directory, from the AOF and then from the RDB;
@@ -38,6 +40,7 @@ import argparse
 import os
 import random
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -296,6 +299,25 @@ def subscriber(port, stop):
     print(f"{expired} expired events received", flush=True)
 
 
+def growth_check(measured, max_growth):
+    """Compares the first and last quarter of the samples (elapsed, rss_kb,
+    used_memory, keys); returns what grew too much, or None."""
+    failed = None
+    q = len(measured) // 4
+    first, last = measured[:q], measured[-q:]
+    for i, name, of, checked in ((1, "rss median", statistics.median, True),
+                                 (1, "rss peak", max, False),
+                                 (2, "used_memory", max, True),
+                                 (3, "keys", max, True)):
+        a = of(s[i] for s in first)
+        b = of(s[i] for s in last)
+        growth = (b - a) * 100.0 / max(a, 1)
+        print(f"{name}: {a:.0f} -> {b:.0f} ({growth:+.1f}%){'' if checked else ', not checked'}")
+        if checked and growth > max_growth:
+            failed = f"{name} grew {growth:.1f}% after warm-up"
+    return failed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--hours", type=float, default=0.25)
@@ -403,15 +425,7 @@ def main():
         if len(measured) < 8:
             failed = "too few samples; run longer"
         else:
-            q = len(measured) // 4
-            first, last = measured[:q], measured[-q:]
-            for i, name in ((1, "rss"), (2, "used_memory"), (3, "keys")):
-                a = max(s[i] for s in first)
-                b = max(s[i] for s in last)
-                growth = (b - a) * 100.0 / max(a, 1)
-                print(f"{name}: {a} -> {b} ({growth:+.1f}%)")
-                if growth > args.max_growth:
-                    failed = f"{name} grew {growth:.1f}% after warm-up"
+            failed = growth_check(measured, args.max_growth)
     print(f"{ops} operations in {time.time() - start:.0f}s")
     if failed:
         print(f"soak FAILED: {failed}")

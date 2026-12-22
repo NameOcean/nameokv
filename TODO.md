@@ -1113,6 +1113,9 @@ checks of item 4, then the release commit and the tag on the user's word.
      decides. Set before it ran: it has levelled off if the median RSS of
      the last 12 hours is within 3% of the 12 hours before, and is at most
      360 MB; otherwise there is a creep to find before the tag.
+     `soak.py` now checks RSS by the median (the user: "Use medians").
+     The 48-hour run started with the old script, so its own verdict still
+     goes by the peak; judge it by the criteria above.
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
