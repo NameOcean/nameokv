@@ -1093,10 +1093,15 @@ checks of item 4, then the release commit and the tag on the user's word.
      written as an RDB that didn't read back); fixed in `5ae2c77`. The
      4-hour CI soak of the first run failed its RSS check (+23.7%,
      `used_memory` -4.3%); the second run's soak passed.
-   - [ ] On `5ae2c77`: `Fuzz and soak` run 50692830065 and a 24-hour
-     hizir soak of release run 50692825969, started 2026-12-20 23:15 UTC
-     (`/opt/kvbench/logs/soak-2026-12-20-231551.log`). Then the release
-     commit and the tag (the user: "Tag after the soak").
+   - [ ] On `5ae2c77`: both soaks **failed** the RSS check, nothing
+     else. hizir 24 h (release run 50692825969,
+     `soak-2026-12-20-231551.log`): 620M operations, RSS +12.0%,
+     `used_memory` +2.1%, keys +0.3%, AOF and RDB restarts intact. CI 4 h
+     (run 50692830065, all three fuzz targets passed): RSS +11.1%,
+     `used_memory` -0.6%. RSS growth on hizir by build: `fb3d502` -0.1%,
+     `12b0909` +9.9%, `5ae2c77` +12.0%, so it grows with the 0.2 work
+     while `used_memory` stays flat: fragmentation, not a leak, but new.
+     Not tagged (the user: "Tag after the soak").
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
