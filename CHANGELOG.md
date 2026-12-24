@@ -7,6 +7,18 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+### Upgrading
+
+- From 0.2.0 on, `systemctl reload nameokv` upgrades in place without
+  downtime (docs/upgrades.md). The packaged unit is now `Type=notify`
+  with `ExecReload`, so moving to 0.2.0 takes one last restart: install
+  the 0.2.0 binary, then the new unit, `systemctl daemon-reload`,
+  `systemctl restart nameokv`. Don't `reload` a server older than 0.2.0:
+  `SIGUSR2` stops it. An older binary under the new unit doesn't report
+  ready, so its start times out.
+
 ### Added
 
 - **Upgrades without downtime** (`systemctl reload nameokv`, or `SIGUSR2`):
@@ -328,7 +340,8 @@ The first release. Everything below is new.
   slowest request can take a few milliseconds longer than on Redis (p99
   is the same). See docs/benchmarks.md.
 
-[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/NameOcean/nameokv/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/NameOcean/nameokv/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/NameOcean/nameokv/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/NameOcean/nameokv/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/NameOcean/nameokv/compare/v0.1.0...v0.1.1

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "BSD-3-Clause"
@@ -13,7 +13,7 @@ keywords = ["key-value", "cache", "database", "resp", "nameocean"]
 categories = ["database-implementations"]
 
 [workspace.dependencies]
-nameokv-protocol = { path = "crates/nameokv-protocol", version = "0.1.0" }
+nameokv-protocol = { path = "crates/nameokv-protocol", version = "0.2.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal"] }
 
 [profile.release]

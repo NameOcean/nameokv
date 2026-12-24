@@ -61,9 +61,9 @@ musl and mimalloc, no dependencies) and macOS binaries (Apple Silicon and
 Intel), with `SHA256SUMS`:
 
 ```bash
-curl -LO https://github.com/nameocean/nameokv/releases/download/v0.1.3/nameokv-0.1.3-x86_64-unknown-linux-musl.tar.gz
-tar xzf nameokv-0.1.3-x86_64-unknown-linux-musl.tar.gz
-./nameokv-0.1.3-x86_64-unknown-linux-musl/nameokv-server --version
+curl -LO https://github.com/nameocean/nameokv/releases/download/v0.2.0/nameokv-0.2.0-x86_64-unknown-linux-musl.tar.gz
+tar xzf nameokv-0.2.0-x86_64-unknown-linux-musl.tar.gz
+./nameokv-0.2.0-x86_64-unknown-linux-musl/nameokv-server --version
 ```
 
 **Homebrew** (macOS and Linux; Homebrew 7 asks you to trust a tap's formula
@@ -328,10 +328,10 @@ Every push runs real client libraries against a release build, through their own
 - [x] Multi-core: thread-per-core connections, striped keyspace
 - [x] Unix socket, newer RDB files (Redis 7.4-8.12, Valkey 9), keyspace notifications (0.1.2)
 - [x] `unixsocketgroup`, `LCS`, `DELEX`, `DIGEST`, `MSETEX`, a full 24-hour soak (0.1.3)
+- [x] Hash field TTLs (`HEXPIRE`, ...), less memory per key with a TTL, `SORT`, `GEO*`, upgrades without downtime (0.2.0)
 
 Next, in this order ([details](TODO.md#next-releases-decided-2026-12-15)):
 
-- [ ] 0.2: hash field TTLs (`HEXPIRE`, ...), less memory per key, `SORT` and `GEO*`
 - [ ] 0.3: TLS, ACL users
 - [ ] 0.4: replication, starting as a replica of Redis or Valkey
 - [ ] Later: client-side caching (`CLIENT TRACKING`), cluster mode
