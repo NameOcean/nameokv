@@ -1051,8 +1051,8 @@ within days.
 onto NameoKV (`valkey/valkey:9`, RDB 80), and a week of watching the
 fleet on 0.1.3, with what both turn up fixed here.
 
-**v0.2.0: hash field TTLs.** Scope done 2026-12-19; to release: the
-checks of item 4, then the release commit and the tag on the user's word.
+**v0.2.0: hash field TTLs.** Scope done 2026-12-19, tagged 2026-12-24
+(item 5).
 1. [x] Hash field TTLs (`300fe1a`): `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
    `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`,
    `HPERSIST`, `HSETEX`/`HGETEX` deadlines; lazy and background expiry
@@ -1079,7 +1079,7 @@ checks of item 4, then the release commit and the tag on the user's word.
    random GEO commands identical to Redis 8.6. Decoded latitudes depend
    on FMA contraction, which upstream gets from the compiler on aarch64
    and not on x86-64; NameoKV does the same per architecture.
-4. [ ] Before the tag:
+4. [x] Before the tag:
    - [x] hizir `memory` workload, 2026-12-19 (strings with `EX` added;
      docs/benchmarks.md "0.2 on hizir"): RSS per key with `EX` 215 -> 128
      (Redis 126, Valkey 113); every other row unchanged.
@@ -1093,14 +1093,14 @@ checks of item 4, then the release commit and the tag on the user's word.
      written as an RDB that didn't read back); fixed in `5ae2c77`. The
      4-hour CI soak of the first run failed its RSS check (+23.7%,
      `used_memory` -4.3%); the second run's soak passed.
-   - [ ] On `5ae2c77`: both soaks **failed** the RSS check, nothing
+   - [x] On `5ae2c77`: both soaks **failed** the RSS check, nothing
      else. hizir 24 h (release run 50692825969,
      `soak-2026-12-20-231551.log`): 620M operations, RSS +12.0%,
      `used_memory` +2.1%, keys +0.3%, AOF and RDB restarts intact. CI 4 h
      (run 50692830065, all three fuzz targets passed): RSS +11.1%,
      `used_memory` -0.6%. Not tagged (the user: "Tag after the soak",
      then "Investigate first").
-   - [ ] RSS growth, looked into 2026-12-22. The check compares the single
+   - [x] RSS growth, looked into 2026-12-22. The check compares the single
      highest sample of the first and last quarter. Shuffling a run's own
      samples (no trend left) still exceeds 10% in 10-28% of tries, in
      every run, 0.1.3's included. By median, hizir 24 h: `fb3d502` +0.4%,
@@ -1116,6 +1116,26 @@ checks of item 4, then the release commit and the tag on the user's word.
      `soak.py` now checks RSS by the median (the user: "Use medians").
      The 48-hour run started with the old script, so its own verdict still
      goes by the peak; judge it by the criteria above.
+     **Passed** 2026-12-24 (`soak-2026-12-22-110911.log`): 48 h, 1.24G
+     operations, 162 RQ waves, 14,822 RPC rounds (47.0M calls), 104.6M
+     expired events, AOF and RDB restarts intact. Median RSS by 12 hours:
+     320.2, 322.8, 345.9, 345.1 MB (last against the one before: -0.2%).
+     The old script's own checks passed too.
+5. [x] `v0.2.0` on `abd36fb` (release run 51573238706), 2026-12-24, on the
+   user's word ("soak bitince 0.2.0'ı yayınla"). The server code is that
+   of the soaked `5ae2c77`, with the version changed.
+6. [ ] Every server of ours on 0.2.0. A 0.1.3 process can't hand over
+   (`SIGUSR2` stops it), so this takes one last short restart each;
+   `fab setup-redis` and nameocean-fwd's `fab deploy` write the
+   `Type=notify` unit with it.
+
+**The next version's rollout: without downtime.** With 0.2.0 running
+everywhere, `fab setup-redis` and nameocean-fwd's `fab deploy` upgrade by
+`systemctl reload`. First time in production, so: start with one cache-only
+server, and check that systemd counted no restart (`NRestarts`,
+`ActiveEnterTimestamp` unchanged, a new `MainPID`), that open connections
+stayed (`CLIENT LIST`, RQ workers not reconnecting) and that the cache-only
+server kept its keys; then the rest, neo last.
 
 **v0.3.0: exposed to a network.** TLS, then ACL users.
 
