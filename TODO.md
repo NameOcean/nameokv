@@ -1124,10 +1124,13 @@ fleet on 0.1.3, with what both turn up fixed here.
 5. [x] `v0.2.0` on `abd36fb` (release run 51573238706), 2026-12-24, on the
    user's word ("soak bitince 0.2.0'ı yayınla"). The server code is that
    of the soaked `5ae2c77`, with the version changed.
-6. [ ] Every server of ours on 0.2.0. A 0.1.3 process can't hand over
-   (`SIGUSR2` stops it), so this takes one last short restart each;
-   `fab setup-redis` and nameocean-fwd's `fab deploy` write the
-   `Type=notify` unit with it.
+6. [x] Every server of ours and neo2's rspamd on 0.2.0, 2026-12-24
+   11:26-11:35 UTC (`fab dist --run-id 51573238706`, `fab setup-redis` in
+   each, nameocean-fwd `fab deploy` + `fab smoke`): `nameokv_git_sha1`
+   `abd36fb9` everywhere, keys without a TTL the same before and after in
+   every kept database, RQ workers back, sites 200. A 0.1.3 process can't
+   hand over (`SIGUSR2` stops it), so it took one last short restart each;
+   the units are now `Type=notify` with `ExecReload`.
 
 **The next version's rollout: without downtime.** With 0.2.0 running
 everywhere, `fab setup-redis` and nameocean-fwd's `fab deploy` upgrade by
