@@ -18,8 +18,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Commands NameoKV runs but not in every form the reference server accepts.
 PARTIAL = {
-    "AUTH": "Only the default user (`requirepass`); there are no ACL users.",
-    "HELLO": "`AUTH` accepts only the default user (no ACL users).",
     "XADD": "No `IDMP`/`IDMPAUTO` (idempotent producers, Redis 8.6) and no `KEEPREF`/`DELREF`/`ACKED` (Redis 8.2).",
     "XTRIM": "No `KEEPREF`/`DELREF`/`ACKED` (Redis 8.2).",
     "XREADGROUP": "No `CLAIM` option (Redis 8.4).",
@@ -56,7 +54,6 @@ MISSING = {
     "SPUBLISH": "Sharded pub/sub is for cluster mode; use `PUBLISH`.",
     "SSUBSCRIBE": "Sharded pub/sub is for cluster mode; use `SUBSCRIBE`.",
     "SUNSUBSCRIBE": "Sharded pub/sub is for cluster mode.",
-    "ACL": "No ACL users: one password, `requirepass`.",
     "DEBUG": "Internal debugging command.",
     "MONITOR": "Not implemented yet.",
     "LATENCY": "Not implemented yet; `SLOWLOG` is.",

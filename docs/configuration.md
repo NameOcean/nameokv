@@ -23,7 +23,7 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 | Directive | Default | Runtime | |
 |---|---|---|---|
 | `bind <addr> ...` | `127.0.0.1` | no | Addresses to listen on. A leading `-` makes one optional (`-::1`: listen on IPv6 loopback if there is one). `*` and `::*` mean every IPv4 / IPv6 interface. |
-| `port <n>` | `6379` | no | TCP port. `0` listens on no TCP port, only on `unixsocket` (startup stops if neither is set). |
+| `port <n>` | `6379` | no | TCP port. `0` listens on no plain TCP port, only on `tls-port` and `unixsocket` (startup stops if none is set). |
 | `unixsocket <path>` | none | no | Also listen on this unix socket, served by the same connection threads as TCP clients. A socket file left behind by a server that is gone is replaced; one that still answers, or a file that isn't a socket, stops startup. The file is removed when the server exits (`SHUTDOWN` included). The directory must exist and be writable (under systemd, `RuntimeDirectory=`). Clients on it are local for `protected-mode`, and `CLIENT LIST` shows them as `addr=<path>:0 laddr=<path>:0 flags=U`. |
 | `unixsocketperm <octal>` | `0` | no | Permissions of the socket file, set right after it's made (`770`: owner and group may connect). `0` leaves them to the umask. |
 | `unixsocketgroup <group>` | none | no | Group of the socket file, by name or number, set right after it's made (as in Valkey 8.1). With `unixsocketperm 770`, members of that group may connect, e.g. a web server's group. A group that doesn't exist stops startup. |
@@ -32,6 +32,23 @@ read at startup only (`CONFIG SET` answers `can't set immutable config`).
 | `requirepass <password>` | none | yes | Clients must `AUTH <password>` (or `AUTH default <password>`, `HELLO … AUTH default <password>`). `""` turns it off. |
 | `maxclients <n>` | `10000` | yes | Further connections get an error and are closed. |
 | `timeout <seconds>` | `0` | yes | Close clients idle this long; `0` never. Subscribers and blocked clients are exempt. |
+
+### Users and TLS
+
+How to use these: [security.md](security.md).
+
+| Directive | Default | Runtime | |
+|---|---|---|---|
+| `user <name> <rule> ...` | none | `ACL SETUSER` | An ACL user, one line each. |
+| `aclfile <path>` | none | no | Keep the users in this file instead (`ACL LOAD`, `ACL SAVE`). It must exist. With `user` lines as well, startup stops. |
+| `acl-pubsub-default <d>` | `resetchannels` | yes | Pub/sub channels of new users: none, or all with `allchannels`. |
+| `acllog-max-len <n>` | `128` | yes | Entries `ACL LOG` keeps. |
+| `tls-port <n>` | `0` | no | TCP port for TLS connections; `0` none. |
+| `tls-cert-file <path>`, `tls-key-file <path>` | none | yes | The server's certificate (chain) and its key, PEM, the key not encrypted. Setting any `tls-` directive at run time reads all the files again. |
+| `tls-auth-clients yes\|no\|optional` | `yes` | yes | Whether clients must show a certificate. |
+| `tls-ca-cert-file <path>`, `tls-ca-cert-dir <path>` | none | yes | Authorities that sign the clients' certificates; needed unless `tls-auth-clients no`. |
+| `tls-protocols <list>` | both | yes | `"TLSv1.2 TLSv1.3"`, or one of them. Older versions aren't supported and stop startup. |
+| `tls-ciphersuites <list>` | all | yes | TLS 1.3 suites, `:` between them. |
 
 ### Data and persistence
 
@@ -107,9 +124,8 @@ distributions' (Rocky/Fedora's `/etc/valkey/valkey.conf`, which sets
   at startup so nothing is silently dropped; the full list is `IGNORED` in
   [conffile.rs](../crates/nameokv-server/src/conffile.rs).
 - **Refused** (startup stops with a message): those whose silent omission
-  would change who can connect or what clients see. `user`, `aclfile`,
-  `rename-command`, `tls-port` (other than 0), `replicaof`,
-  `slaveof`, `cluster-enabled yes`, `daemonize yes`, `loadmodule`. What to do instead:
+  would change who can connect or what clients see. `rename-command`,
+  `tls-key-file-pass`, `tls-auth-clients-user` (other than `off`), `replicaof`, `slaveof`, `cluster-enabled yes`, `daemonize yes`, `loadmodule`. What to do instead:
   [migration.md](migration.md#2-check-the-configuration).
 
 ## Changing settings at run time

@@ -51,9 +51,9 @@ startup with a message instead:
 
 | Directive | What to do |
 |---|---|
-| `user`, `aclfile` | Use one password with `requirepass` (clients `AUTH <password>` or `AUTH default <password>`). |
+| `user`, `aclfile` | Work from 0.3.0 on; 0.2.0 and older stop at them. A rule naming a command NameoKV doesn't have (`docs/commands.md`) is accepted if the reference server has it. |
 | `rename-command` | Not supported; remove it. |
-| `tls-port` | No TLS yet; put a TLS proxy in front or keep the server on a private network. |
+| `tls-port` | Works from 0.3.0 on ([security.md](security.md#tls)); 0.2.0 and older stop at it. TLS 1.2 and 1.3 only, and the key must not be encrypted (`tls-key-file-pass`). |
 | `replicaof`, `cluster-enabled yes` | No replication or cluster mode yet. |
 | `notify-keyspace-events` | Works from 0.1.2 on; 0.1.1 and older stop at a non-empty value, so remove it there. |
 | `daemonize yes` | Run it under systemd or another service manager ([nameokv.service](../packaging/nameokv.service)). |
@@ -140,8 +140,8 @@ the clients. Keys with newlines in their names need a script instead of
 Same protocol (RESP2 and RESP3), same port by default. Things that work
 differently:
 
-- **ACL users:** there is one password. Clients that send `AUTH user pass`
-  work if the user is `default`.
+- **ACL users:** work from 0.3.0 on, with the same rules. Before that there
+  is one password, and `AUTH user pass` works only for `default`.
 - **Cluster or Sentinel clients:** connect to NameoKV as a single standalone
   server.
 - **`WAIT`** returns 0 at once (no replicas), so code that requires a replica

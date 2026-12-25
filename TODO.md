@@ -1140,7 +1140,21 @@ server, and check that systemd counted no restart (`NRestarts`,
 stayed (`CLIENT LIST`, RQ workers not reconnecting) and that the cache-only
 server kept its keys; then the rest, neo last.
 
-**v0.3.0: exposed to a network.** TLS, then ACL users.
+**v0.3.0: exposed to a network.** Scope done 2026-12-25 (`41e19e7`), not
+tagged.
+1. [x] ACL users (`acl.rs`, `cmd/acl.rs`), 0 differences to Redis 8.6.2 in
+   `compat/diff/acl.txt` (`DRYRUN` of `SORT ... GET` is stricter here:
+   it says what the command itself would).
+2. [x] TLS (`tls.rs`, rustls with aws-lc-rs: ring has no post-quantum
+   key exchange and rustls deprecates it).
+3. [x] `XREADGROUP` with a group called `streams` (dropped the connection,
+   seen in 0.2.0).
+4. [ ] The 48-hour soak on hizir, as for 0.2.0. `scripts/soak.py` knows
+   neither users nor TLS yet: decide whether it should.
+5. [ ] Tag, then the rollout below by `systemctl reload`.
+
+Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for
+replication (comes with v0.4.0), handing TLS connections over in an upgrade.
 
 **v0.4.0: replication.** `REPLICAOF` from Redis/Valkey first (a migration
 without downtime), then replicas of our own.
@@ -1205,14 +1219,14 @@ reference server, `docs/commands.md` regenerated.
   `FLUSHDB`. node-redis and Lettuce have client caches to test with.
 - **TLS**: rustls; `tls-port`, `tls-cert-file`, `tls-key-file`,
   `tls-ca-cert-file`, `tls-auth-clients`, `tls-protocols`,
-  `tls-ciphersuites`; reload on `CONFIG SET tls-*`. Today `tls-port` other
-  than 0 stops startup.
+  `tls-ciphersuites`; reload on `CONFIG SET tls-*`. **Done 2026-12-25.**
 - ~~**Keyspace notifications**~~: done 2026-12-16 (v0.1.2 above).
 - **ACL users**: users with sha256 passwords, `on`/`off`, command
   permissions by category (`cmd/meta.rs` already carries ACL categories),
   key patterns (`~`, `%R~`, `%W~`), channel patterns (`&`), selectors;
   `ACL SETUSER/GETUSER/DELUSER/LIST/USERS/WHOAMI/CAT/LOG/SAVE/LOAD/
   GENPASS/DRYRUN`, `aclfile`, `user` directives, `AUTH <user> <pass>`.
+  **Done 2026-12-25.**
 - **Replication** (PSYNC2-compatible): `REPLICAOF`, full sync (send an RDB,
   then the command stream), replication backlog with replid/offset for
   partial resync, `REPLCONF ACK`, a real `WAIT`, read-only replicas, `ROLE`,

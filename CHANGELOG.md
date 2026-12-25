@@ -7,6 +7,45 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Upgrading
+
+- From 0.2.0: `systemctl reload nameokv`, without downtime. Nothing in the
+  config has to change.
+- Going back to 0.2.0 after using what is new here: take `user`, `aclfile`
+  and `tls-port` out of the config first, since 0.2.0 stops at them (`CONFIG
+  REWRITE` writes `user` lines once there are users).
+
+### Added
+
+- **ACL users**: `ACL SETUSER`, `GETUSER`, `DELUSER`, `LIST`, `USERS`,
+  `WHOAMI`, `CAT`, `LOG`, `LOAD`, `SAVE`, `GENPASS`, `DRYRUN`, with the
+  reference server's rules: passwords, commands and categories, keys (`~`,
+  `%R~`, `%W~`), channels (`&`) and selectors. Users live in `user` lines
+  (`CONFIG REWRITE` writes them) or in an `aclfile`; `acl-pubsub-default` and
+  `acllog-max-len` work. Permissions are checked for every command, again when
+  `EXEC` runs a queued one, and for what a script calls
+  (`redis.acl_check_cmd` answers truthfully now). `AUTH` and `HELLO` take any
+  user, `CLIENT LIST` shows it, `CLIENT KILL USER` finds it, and `INFO stats`
+  counts refusals (`acl_access_denied_*`). Compared with Redis 8.6
+  (`compat/diff/acl.txt`), key permissions for 230 command forms included.
+- **TLS** (`tls-port`): TLS 1.2 and 1.3 with rustls, client certificates
+  (`tls-auth-clients`, `yes` by default as upstream), and new certificates with
+  `CONFIG SET tls-cert-file ... tls-key-file ...` while running. An upgrade in
+  place closes TLS connections between commands, because a session's keys
+  can't go to another process; the clients reconnect to the new one.
+- docs/security.md: setting up users and TLS.
+
+### Changed
+
+- `requirepass` is the default user's password, as upstream, so `ACL SETUSER
+  default` changes it too. Passwords are compared by their SHA-256.
+
+### Fixed
+
+- `XREADGROUP` with a group or consumer called `streams` (in any case) took
+  that word for the `STREAMS` keyword, locked the wrong keys, and dropped the
+  connection.
+
 ## [0.2.0] - 2026-12-24
 
 ### Upgrading

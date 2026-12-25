@@ -1,7 +1,8 @@
 # Upgrading without downtime
 
 A running NameoKV can hand over to a new binary in place: the listening
-sockets, the data and every open client connection go to the new process.
+sockets, the data and every open client connection go to the new process
+(except TLS connections, [below](#tls-connections)).
 Clients see no refused connection and no closed one, and no acknowledged
 write is lost. Writes wait while the data moves over (milliseconds for a
 small cache, a few seconds for gigabytes); reads go on.
@@ -38,7 +39,7 @@ Once those have changed, the upgrade is finished.
    (the AOF holds nothing the snapshot lacks, and new writes go on in the
    same file), and starts accepting.
 4. The old process hands each connection over at a command boundary: the
-   socket itself, plus the selected database, authentication, `HELLO`
+   socket itself, plus the selected database, the user logged in, `HELLO`
    protocol, `CLIENT SETNAME` / `SETINFO`, `CLIENT NO-EVICT` / `NO-TOUCH`,
    an open `MULTI` with its queued commands, `WATCH`ed keys (a key that had
    already changed still makes `EXEC` fail), pub/sub subscriptions, and
@@ -63,6 +64,25 @@ one exits with an error so that systemd restarts the service from its files.
 `SIGTERM` during an upgrade stops it. Before the new process has the data,
 the new process is killed and the old one shuts down as usual. After that,
 the old one exits and the new one saves as it shuts down.
+
+## TLS connections
+
+The keys of a TLS session can't go to another process, so the old process
+closes these connections, properly and between two commands: every reply to a
+command that ran has been sent, and a command that didn't run gets none.
+Clients connect again at once and wait in the listen queue until the new
+process serves. Client libraries do that by themselves, but a command that was
+on its way fails in those that don't retry, and a subscriber misses the
+messages published before it is back. If that matters, connect it over the
+unix socket or a plain port on a private network.
+
+## ACL users
+
+A connection goes on as the user it logged in as, with the rules the new
+process read from its config or ACL file. Users that are in neither (made with
+`ACL SETUSER` and not saved) don't exist there: their connections are closed.
+Run `ACL SAVE` or `CONFIG REWRITE` first. The same happens on the way
+back to 0.2.0, which has no users but `default`.
 
 ## systemd
 
