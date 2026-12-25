@@ -33,6 +33,9 @@ const HELP: &[&str] = &[
 /// Every parameter `CONFIG GET` knows, in reply order. Aliases share the
 /// value of the parameter they name.
 const NAMES: &[&str] = &[
+    "acl-pubsub-default",
+    "aclfile",
+    "acllog-max-len",
     "appenddirname",
     "appendfilename",
     "appendfsync",
@@ -66,6 +69,14 @@ const NAMES: &[&str] = &[
     "slowlog-log-slower-than",
     "slowlog-max-len",
     "timeout",
+    "tls-auth-clients",
+    "tls-ca-cert-dir",
+    "tls-ca-cert-file",
+    "tls-cert-file",
+    "tls-ciphersuites",
+    "tls-key-file",
+    "tls-port",
+    "tls-protocols",
     "unixsocket",
     "unixsocketgroup",
     "unixsocketperm",
@@ -76,6 +87,7 @@ const NAMES: &[&str] = &[
 ];
 
 const IMMUTABLE: &[&str] = &[
+    "aclfile",
     "appenddirname",
     "appendfilename",
     "appendonly",
@@ -87,6 +99,7 @@ const IMMUTABLE: &[&str] = &[
     "logfile",
     "pidfile",
     "port",
+    "tls-port",
     "unixsocket",
     "unixsocketgroup",
     "unixsocketperm",
@@ -113,6 +126,14 @@ fn path_or_empty(p: &Option<std::path::PathBuf>) -> String {
 /// slow log limits and the encoding limits.
 fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), enc: Limits, name: &str) -> String {
     match canonical(name) {
+        "acl-pubsub-default" => if live.acl().all_channels() {
+            "allchannels"
+        } else {
+            "resetchannels"
+        }
+        .into(),
+        "aclfile" => path_or_empty(&cfg.aclfile),
+        "acllog-max-len" => live.acl().log_max().to_string(),
         "appenddirname" => cfg.appenddirname.clone(),
         "appendfilename" => cfg.appendfilename.clone(),
         "appendfsync" => live.appendfsync().as_str().into(),
@@ -138,6 +159,8 @@ fn render(cfg: &Config, live: &Live, slowlog: (i64, usize), enc: Limits, name: &
         "slowlog-log-slower-than" => slowlog.0.to_string(),
         "slowlog-max-len" => slowlog.1.to_string(),
         "timeout" => live.timeout().to_string(),
+        "tls-port" => cfg.tls_port.to_string(),
+        n if crate::tls::NAMES.contains(&n) => live.tls().settings().get(n),
         "unixsocket" => path_or_empty(&cfg.unixsocket),
         "unixsocketgroup" => cfg.unixsocketgroup.clone().unwrap_or_default(),
         "unixsocketperm" => format!("{:o}", cfg.unixsocketperm),
@@ -164,7 +187,7 @@ fn rewrite(db: &Db) -> Frame {
     let defaults = Config::default();
     let default_live = Live::new(&defaults);
     let default_slowlog = (defaults.slowlog_log_slower_than, defaults.slowlog_max_len);
-    let settings: Vec<Setting> = NAMES
+    let mut settings: Vec<Setting> = NAMES
         .iter()
         .filter(|&&n| canonical(n) == n)
         .map(|&name| {
@@ -203,6 +226,16 @@ fn rewrite(db: &Db) -> Frame {
             }
         })
         .collect();
+    // The users go here unless they have a file of their own.
+    let p = db.persistence();
+    if p.config.aclfile.is_none() {
+        settings.push(Setting {
+            name: "user",
+            aliases: &[],
+            lines: p.live.acl().config_lines(p.live.requirepass().as_deref()),
+            force: true,
+        });
+    }
     match conffile::rewrite(path, &settings) {
         Ok(()) => Frame::ok(),
         Err(err) => Frame::error(format!("ERR Rewriting config file: {err}")),
@@ -247,7 +280,7 @@ fn parse(name: &str, raw: &str) -> Result<Value, String> {
         "timeout" => int_in(raw, 0, i32::MAX as i64),
         "maxclients" => int_in(raw, 1, u32::MAX as i64),
         "hz" => int_in(raw, 0, i32::MAX as i64),
-        "busy-reply-threshold" | "slowlog-max-len" => int_in(raw, 0, i64::MAX),
+        "busy-reply-threshold" | "slowlog-max-len" | "acllog-max-len" => int_in(raw, 0, i64::MAX),
         n if limits::canonical(n).is_some() => int_in(raw, 0, i64::MAX),
         "slowlog-log-slower-than" => int_in(raw, -1, i64::MAX),
         "protected-mode" => match raw.to_ascii_lowercase().as_str() {
@@ -264,6 +297,7 @@ fn parse(name: &str, raw: &str) -> Result<Value, String> {
         "notify-keyspace-events" => crate::notify::parse_flags(raw)
             .map(|f| Value::Int(f.into()))
             .ok_or_else(|| crate::notify::BAD_FLAGS.into()),
+        "acl-pubsub-default" => conffile::pubsub_default(raw).map(Value::Bool),
         "requirepass" => Ok(Value::Text(raw.to_string())),
         _ => Err("can't set immutable config".into()),
     }
@@ -296,6 +330,8 @@ fn apply(db: &Db, name: &str, v: Value) {
             *l.field_mut(n).expect("a limit") = v as usize;
             limits::set(l);
         }
+        ("acl-pubsub-default", Value::Bool(b)) => live.acl().set_all_channels(b),
+        ("acllog-max-len", Value::Int(n)) => live.acl().set_log_max(n as usize),
         ("protected-mode", Value::Bool(b)) => live.set_protected_mode(b),
         ("save", Value::Save(points)) => live.set_save_points(points),
         ("appendfsync", Value::Fsync(f)) => {
@@ -325,6 +361,11 @@ fn set(db: &Db, a: &Args) -> Frame {
         ))
     };
     let mut changes: Vec<(&'static str, Value)> = Vec::new();
+    let live = &db.persistence().live;
+    // The TLS settings change together, or not at all: a new certificate
+    // only works with its key.
+    let mut tls: Option<(String, crate::tls::Settings)> = None;
+    let mut tls_seen: Vec<&str> = Vec::new();
     for pair in pairs.chunks(2) {
         let given = String::from_utf8_lossy(&pair[0]).into_owned();
         let lower = given.to_ascii_lowercase();
@@ -334,16 +375,29 @@ fn set(db: &Db, a: &Args) -> Frame {
             ));
         };
         let name = canonical(known);
-        if changes.iter().any(|(n, _)| *n == name) {
+        if changes.iter().any(|(n, _)| *n == name) || tls_seen.contains(&name) {
             return failed(&given, "duplicate parameter");
         }
         if IMMUTABLE.contains(&name) {
             return failed(&given, "can't set immutable config");
         }
         let raw = String::from_utf8_lossy(&pair[1]);
+        if crate::tls::NAMES.contains(&name) {
+            tls_seen.push(name);
+            let (_, new) = tls.get_or_insert_with(|| (given.clone(), live.tls().settings()));
+            if let Err(why) = new.set(name, &raw) {
+                return failed(&given, &why);
+            }
+            continue;
+        }
         match parse(name, &raw) {
             Ok(v) => changes.push((name, v)),
             Err(why) => return failed(&given, &why),
+        }
+    }
+    if let Some((given, new)) = tls {
+        if let Err(why) = live.tls().change(new) {
+            return failed(&given, &why);
         }
     }
     for (name, v) in changes {
@@ -368,6 +422,7 @@ fn get(db: &Db, a: &Args) -> Frame {
 /// hits/misses and the expired/evicted counts.
 fn resetstat(db: &Db, ks: &mut Keyspace) -> Frame {
     db.stats().reset();
+    db.persistence().live.acl().reset_denied();
     for i in 0..ks.dbs_len() {
         let s = ks.db(i);
         s.reset_stats();

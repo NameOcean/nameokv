@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use nameokv_protocol::Frame;
 
-use super::meta::{META, Meta};
+use super::meta::{ABSENT, META, Meta};
 use super::{Args, bulk_array};
 
 /// The metadata of a top-level command (any case).
@@ -249,6 +249,60 @@ fn docs_frame(m: &Meta) -> Frame {
     Frame::Map(fields)
 }
 
+/// [`slot_at`], with the container's own slot for an unknown subcommand.
+pub(super) fn slot_or_container(index: usize, a: &Args) -> usize {
+    slot_at(index, a).unwrap_or(offsets()[index])
+}
+
+/// The slots an ACL rule about `name` (lowercase) covers: a command with
+/// its subcommands, or one subcommand.
+pub fn slots_of(name: &str) -> Option<std::ops::Range<usize>> {
+    let top = name.split('|').next()?;
+    let i = index(top.as_bytes())?;
+    let (base, m) = (offsets()[i], &META[i]);
+    if top == name {
+        return Some(base..base + 1 + m.subs.len());
+    }
+    let j = m.subs.iter().position(|s| s.name == name)?;
+    Some(base + 1 + j..base + 2 + j)
+}
+
+/// The slots of the commands and subcommands in an ACL category (without
+/// the `@`), if there is such a category.
+pub fn slots_in_category(category: &str) -> Option<Vec<usize>> {
+    if !super::acl::CATEGORIES.contains(&category) {
+        return None;
+    }
+    let tag = format!("@{category}");
+    Some(
+        (0..slots())
+            .filter(|&s| slot_meta(s).acl.contains(&tag.as_str()))
+            .collect(),
+    )
+}
+
+/// Whether `name` (lowercase) is a command only the reference server has.
+pub fn is_absent(name: &str) -> bool {
+    ABSENT.binary_search(&name).is_ok()
+}
+
+/// Where the keys start in a call of `XREAD` / `XREADGROUP`: after the
+/// `STREAMS` that ends the options (a group or consumer may have that
+/// name too).
+fn streams_at(a: &Args) -> Option<usize> {
+    let mut i = 1;
+    while let Some(word) = a.get(i) {
+        i += match word.to_ascii_uppercase().as_slice() {
+            b"STREAMS" => return Some(i + 1),
+            b"COUNT" | b"BLOCK" => 2,
+            b"GROUP" => 3,
+            b"NOACK" => 1,
+            _ => return None,
+        };
+    }
+    None
+}
+
 /// The key arguments of a full command line `a` (name first).
 fn keys_of(m: &Meta, a: &Args) -> Vec<usize> {
     let mut out = Vec::new();
@@ -257,7 +311,7 @@ fn keys_of(m: &Meta, a: &Args) -> Vec<usize> {
 }
 
 /// Calls `f` with the position of each key argument of a call to `m`.
-fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
+pub(super) fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
     let n = a.len() as i64;
     // Commands whose keys are counted by a numkeys argument.
     let numkeys_at = match m.name {
@@ -281,9 +335,8 @@ fn for_each_key(m: &Meta, a: &Args, mut f: impl FnMut(usize)) {
     }
     // XREAD: the keys are the first half of what follows STREAMS.
     if m.name == "xread" || m.name == "xreadgroup" {
-        if let Some(at) = a.iter().position(|w| w.eq_ignore_ascii_case(b"STREAMS")) {
-            let rest = a.len() - at - 1;
-            (at + 1..at + 1 + rest / 2).for_each(f);
+        if let Some(first) = streams_at(a) {
+            (first..first + (a.len() - first) / 2).for_each(f);
         }
         return;
     }
@@ -328,7 +381,7 @@ pub(super) fn stripe_mask(index: usize, a: &Args) -> Option<crate::db::StripeMas
     ok.then_some(mask)
 }
 
-fn arity_ok(m: &Meta, n: usize) -> bool {
+pub(super) fn arity_ok(m: &Meta, n: usize) -> bool {
     let n = n as i64;
     if m.arity >= 0 {
         n == m.arity
@@ -495,6 +548,7 @@ mod tests {
     fn meta_is_sorted_and_covers_the_table() {
         assert!(META.windows(2).all(|w| w[0].name < w[1].name));
         assert_eq!(META.len(), super::super::table::count());
+        assert!(ABSENT.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]
@@ -532,5 +586,22 @@ mod tests {
         );
         assert_eq!(keys(&["ZINTERCARD", "2", "a", "b", "LIMIT", "1"]), [2, 3]);
         assert!(keys(&["PING"]).is_empty());
+        // A group and a consumer may be called "streams".
+        assert_eq!(
+            keys(&[
+                "XREADGROUP",
+                "GROUP",
+                "streams",
+                "STREAMS",
+                "COUNT",
+                "1",
+                "STREAMS",
+                "a",
+                "b",
+                ">",
+                ">"
+            ]),
+            [7, 8]
+        );
     }
 }

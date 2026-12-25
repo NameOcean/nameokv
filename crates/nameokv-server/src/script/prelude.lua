@@ -10,7 +10,7 @@ local rawget, rawset, setmetatable = rawget, rawset, setmetatable
 local loadstring, load, xpcall, ipairs = loadstring, load, xpcall, ipairs
 
 ---------------------------------------------------------------- redis
--- `redis.call` and `redis.pcall` are set from Rust for each script run.
+-- `redis.call`, `redis.pcall` and `redis.acl_check_cmd` are set from Rust for each script run.
 local redis = {}
 function redis.error_reply(e)
   if type(e) ~= 'string' then error('wrong number or type of arguments', 0) end
@@ -40,7 +40,6 @@ function redis.set_repl(_) end
 function redis.replicate_commands() return true end
 function redis.breakpoint() return false end
 function redis.debug() end
-function redis.acl_check_cmd() return true end
 redis.LOG_DEBUG, redis.LOG_VERBOSE, redis.LOG_NOTICE, redis.LOG_WARNING = 0, 1, 2, 3
 redis.REPL_NONE, redis.REPL_AOF, redis.REPL_SLAVE, redis.REPL_REPLICA, redis.REPL_ALL = 0, 1, 2, 2, 3
 redis.REDIS_VERSION, redis.REDIS_VERSION_NUM = native.version, native.version_num

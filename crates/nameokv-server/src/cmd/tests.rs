@@ -3985,3 +3985,17 @@ fn slot_at_matches_slot() {
     let i = introspect::command_index(&a[0]).unwrap();
     assert_eq!(introspect::slot_at(i, &a), None);
 }
+
+#[test]
+fn acl_sees_the_stream_keys_that_are_read() {
+    for line in [
+        "XREAD STREAMS a 0",
+        "XREAD COUNT 1 BLOCK 1 STREAMS a b 0 0",
+        "XREADGROUP GROUP streams c STREAMS a >",
+        "XREADGROUP GROUP g streams NOACK STREAMS a b > >",
+        "XREADGROUP GROUP streams streams COUNT 2 STREAMS streams >",
+    ] {
+        let a: Vec<Vec<u8>> = line.split(' ').map(|w| w.as_bytes().to_vec()).collect();
+        assert!(super::acl::stream_keys_agree(&a), "{line}");
+    }
+}

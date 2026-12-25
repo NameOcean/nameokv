@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use nameokv_protocol::Frame;
 
 use super::{Args, introspect};
+use crate::acl::Reason;
 use crate::alloc::human;
 use crate::db::{Db, Keyspace};
 use crate::{GIT_DIRTY, GIT_SHA, TARGET, VERSION};
@@ -127,7 +128,11 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
             line(format!("process_id:{}", std::process::id()));
             line("process_supervised:no".into());
             line(format!("run_id:{}", run_id()));
-            line(format!("tcp_port:{}", p.config.port));
+            let port = match p.config.port {
+                0 => p.config.tls_port,
+                port => port,
+            };
+            line(format!("tcp_port:{port}"));
             line(format!("server_time_usec:{}", now.as_micros()));
             line(format!("uptime_in_seconds:{uptime}"));
             line(format!("uptime_in_days:{}", uptime / 86400));
@@ -261,6 +266,17 @@ fn section(out: &mut String, db: &Db, ks: &Keyspace, name: &str) {
                 "total_error_replies:{}",
                 stats.total_errors.load(Ordering::Relaxed)
             ));
+            for reason in [Reason::Auth, Reason::Command, Reason::Key, Reason::Channel] {
+                line(format!(
+                    "acl_access_denied_{}:{}",
+                    if reason == Reason::Command {
+                        "cmd"
+                    } else {
+                        reason.as_str()
+                    },
+                    live.acl().denied(reason)
+                ));
+            }
         }
         "replication" => {
             line("# Replication".into());

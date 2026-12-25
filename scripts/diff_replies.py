@@ -76,6 +76,7 @@ class Conn:
 
 def shape(raw):
     """The reply with every number and bulk payload blanked out."""
+    raw = re.sub(rb",[\d.]+\r\n", b",_\r\n", raw)  # RESP3 doubles
     return re.sub(rb"\$\d+\r\n[^\r]*\r\n", b"$_\r\n_\r\n", re.sub(rb":\d+", b":_", raw))
 
 

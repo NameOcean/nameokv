@@ -100,6 +100,9 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
         .into_iter()
         .map(|mut args| {
             let mut name = args[0].to_ascii_uppercase();
+            if let Some(denied) = denied_now(&name, &args, db, client) {
+                return denied;
+            }
             if let Some(renamed) = normalize_relative_expiry(&mut args, &name) {
                 name = renamed.to_vec();
             }
@@ -117,6 +120,15 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     }
     super::blocking::serve_ready(&mut ks, db);
     Frame::Array(replies)
+}
+
+/// The error for a queued command its user may no longer run.
+fn denied_now(name: &[u8], a: &Args, db: &Db, client: &Client) -> Option<Frame> {
+    if client.user.is_unrestricted() {
+        return None;
+    }
+    let index = introspect::command_index(name)?;
+    super::acl::refuse(index, a, db, client, super::acl::Context::Multi).map(Frame::Error)
 }
 
 /// `EXEC` with the keyspace held shared, when every queued command can run
@@ -193,6 +205,9 @@ fn exec_shared(
         .iter_mut()
         .zip(names)
         .map(|(args, mut name)| {
+            if let Some(denied) = denied_now(&name, args, db, client) {
+                return denied;
+            }
             if name == b"UNWATCH" {
                 return Frame::ok(); // the watches already ended with this EXEC
             }

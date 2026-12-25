@@ -1,21 +1,17 @@
 //! Authentication: `AUTH`, `HELLO ... AUTH`, and the check that keeps
-//! unauthenticated clients out when a password is set.
-//!
-//! There is one user, `default`, as with the reference server's
-//! `requirepass`. Full ACL users come later.
+//! unauthenticated clients out when a password is set. What a user may do
+//! once in is checked in `cmd/acl.rs`.
 
 use nameokv_protocol::Frame;
 
 use super::{Args, syntax_error, table, unknown_command, wrong_args};
 use crate::VERSION;
+use crate::acl::{DEFAULT_USER, Reason};
 use crate::config::Live;
 use crate::pubsub::Client;
 
 /// Commands an unauthenticated client may run.
 pub(super) const NO_AUTH: &[&[u8]] = &[b"AUTH", b"HELLO", b"QUIT", b"RESET"];
-
-/// The only user there is.
-const DEFAULT_USER: &[u8] = b"default";
 
 fn wrongpass() -> Frame {
     Frame::error("WRONGPASS invalid username-password pair or user is disabled.")
@@ -32,29 +28,34 @@ pub(super) fn refuse(name: &[u8], a: &Args) -> Frame {
     }
 }
 
-/// Compares in time that depends only on the lengths, so the password
-/// can't be guessed byte by byte from response times.
-fn same_secret(given: &[u8], expected: &[u8]) -> bool {
-    let mut diff = given.len() ^ expected.len();
-    for (i, &b) in expected.iter().enumerate() {
-        diff |= usize::from(b ^ given.get(i).copied().unwrap_or(!b));
+/// Makes `client` act as `user` if `pass` is one of theirs; otherwise the
+/// attempt is logged, with `command` as typed.
+fn log_in(client: &mut Client, live: &Live, command: &[u8], user: &[u8], pass: &[u8]) -> bool {
+    match live.acl().authenticate(user, pass) {
+        Some(user) => {
+            super::acl::become_user(client, user);
+            client.authenticated = true;
+            true
+        }
+        None => {
+            let info = client.info.line();
+            live.acl()
+                .log_denial(Reason::Auth, "toplevel", command, user, info);
+            false
+        }
     }
-    diff == 0
 }
 
-/// Checks `user`/`pass` against the default user. Without a password any
-/// password is accepted for `default`, as with the reference server's
-/// `nopass` default user.
-fn check(live: &Live, user: &[u8], pass: &[u8]) -> bool {
-    user == DEFAULT_USER
-        && live
-            .requirepass()
-            .is_none_or(|expected| same_secret(pass, expected.as_bytes()))
+/// Makes `client` the default user, as a new connection is.
+pub fn become_default(client: &mut Client, live: &Live) {
+    super::acl::become_user(client, live.acl().default_user().clone());
+    client.authenticated = starts_authenticated(live);
 }
 
 /// Whether a new connection starts authenticated.
 pub fn starts_authenticated(live: &Live) -> bool {
-    !live.has_password()
+    let rules = live.acl().default_user().rules();
+    rules.enabled && rules.nopass
 }
 
 /// `AUTH [username] password`.
@@ -72,8 +73,7 @@ pub(super) fn auth(client: &mut Client, live: &Live, a: &Args) -> Frame {
         [_, user, pass] => (user.as_slice(), pass),
         _ => return syntax_error(),
     };
-    if check(live, user, pass) {
-        client.authenticated = true;
+    if log_in(client, live, &a[0], user, pass) {
         Frame::ok()
     } else {
         wrongpass()
@@ -125,10 +125,9 @@ pub(super) fn hello(client: &mut Client, live: &Live, a: &Args) -> Frame {
         }
     }
     if let Some((user, pass)) = creds {
-        if !check(live, user, pass) {
+        if !log_in(client, live, &a[0], user, pass) {
             return wrongpass();
         }
-        client.authenticated = true;
     }
     if !client.authenticated {
         return Frame::error(
@@ -164,19 +163,4 @@ pub(super) fn hello(client: &mut Client, live: &Live, a: &Args) -> Frame {
         .flatten()
         .collect(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn secrets_compare_exactly() {
-        assert!(same_secret(b"s3cret", b"s3cret"));
-        assert!(!same_secret(b"s3cre", b"s3cret"));
-        assert!(!same_secret(b"s3cretX", b"s3cret"));
-        assert!(!same_secret(b"S3cret", b"s3cret"));
-        assert!(!same_secret(b"", b"s3cret"));
-        assert!(same_secret(b"", b""));
-    }
 }

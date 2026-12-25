@@ -1,0 +1,378 @@
+# ACL users: rules, listings, and what a restricted user is refused.
+# `AUTH default x` works because the default user has no password here.
+ACL WHOAMI
+ACL USERS
+ACL LIST
+ACL GETUSER default
+ACL GETUSER nobody
+ACL CAT nosuch
+ACL NOSUCH
+ACL SETUSER
+ACL GENPASS 0
+ACL GENPASS x
+ACL GENPASS 5000
+@shape ACL GENPASS
+@shape ACL GENPASS 5
+
+# ACL LOAD and SAVE without a file differ in the product's name only.
+
+# Rules
+ACL SETUSER u
+ACL GETUSER u
+ACL SETUSER u on >secret ~app:* %R~ro:* %W~wo:* &news:* +@read +set +client|id -@dangerous
+ACL GETUSER u
+ACL LIST
+ACL SETUSER u nonsense
+ACL SETUSER u +nosuchcommand
+ACL SETUSER u +@nosuchcategory
+ACL SETUSER u +get|sub
+ACL SETUSER u <notthere
+ACL SETUSER u #short
+ACL SETUSER u %X~a
+ACL SETUSER u (~a +get
+ACL SETUSER "bad name" on
+ACL GETUSER u
+ACL SETUSER all on nopass ~* &* +@all
+ACL SETUSER all ~more
+ACL SETUSER all &more
+ACL SETUSER all resetkeys ~a ~b resetchannels &c
+ACL GETUSER all
+ACL SETUSER all reset
+ACL GETUSER all
+ACL SETUSER sel on nopass +get ~a* (+set ~b*) (+@hash %R~h*)
+ACL GETUSER sel
+ACL SETUSER sel clearselectors
+ACL GETUSER sel
+ACL DELUSER sel all nobody
+ACL DELUSER default
+
+# What u may do
+@flush
+SET other 1
+SET app:1 one
+SET ro:1 one
+SET wo:1 one
+AUTH u wrong
+AUTH nobody x
+AUTH u secret
+ACL WHOAMI
+GET app:1
+GET ro:1
+GET wo:1
+GET other
+SET app:2 x
+SET ro:1 x
+SET wo:1 x
+SET wo:1 x GET
+MGET app:1 other
+EXISTS other
+KEYS *
+FLUSHALL
+CONFIG GET maxmemory
+@shape CLIENT ID
+CLIENT GETNAME
+CLIENT NOSUCH
+NOSUCHCOMMAND a
+GET
+SORT app:1 BY other_*
+SORT app:1 GET other_*
+PUBLISH news:a x
+XREAD COUNT 1 STREAMS other 0
+XREAD COUNT 1 STREAMS app:none 0
+MULTI
+GET app:1
+GET other
+EXEC
+MULTI
+GET app:1
+EXEC
+AUTH default x
+ACL WHOAMI
+
+# Scripts run with the caller's permissions
+ACL SETUSER u +eval +publish +subscribe +bitfield +copy +ping
+AUTH u secret
+EVAL "return redis.call('GET','app:1')" 0
+EVAL "return redis.call('GET','other')" 0
+EVAL "return redis.pcall('DEL','app:1')" 0
+EVAL "return redis.acl_check_cmd('GET','app:1')" 0
+EVAL "return redis.acl_check_cmd('GET','other')" 0
+EVAL "return redis.acl_check_cmd('nosuch')" 0
+EVAL "return redis.acl_check_cmd()" 0
+EVAL "return redis.call('ACL','WHOAMI')" 0
+PUBLISH news:a x
+PUBLISH private x
+BITFIELD ro:1 GET u8 0
+BITFIELD ro:1 SET u8 0 1
+COPY ro:1 wo:2
+COPY wo:1 app:3
+AUTH default x
+
+# DRYRUN
+ACL DRYRUN u GET app:1
+ACL DRYRUN u GET other
+ACL DRYRUN u DEL app:1
+ACL DRYRUN u GET
+ACL DRYRUN u nosuch
+ACL DRYRUN nobody GET a
+ACL DRYRUN u PUBLISH private x
+ACL DRYRUN u XREADGROUP GROUP streams c STREAMS other >
+
+# Groups named like the keyword
+ACL SETUSER u +xreadgroup +xgroup
+XGROUP CREATE other2 streams $ MKSTREAM
+XREADGROUP GROUP streams c STREAMS other2 >
+AUTH u secret
+XREADGROUP GROUP streams app:1 STREAMS other2 >
+XREADGROUP GROUP streams c STREAMS other2 >
+AUTH default x
+
+# Every way a command names its keys: `no` is never allowed, `r` only for
+# reading, `w` only for writing.
+ACL SETUSER keys on nopass +@all ~ok* %R~r* %W~w* &ok
+ACL DRYRUN keys GET no
+ACL DRYRUN keys GET r
+ACL DRYRUN keys GET w
+ACL DRYRUN keys GETEX r
+ACL DRYRUN keys GETEX ok EX 1
+ACL DRYRUN keys GETDEL r
+ACL DRYRUN keys GETSET w 1
+ACL DRYRUN keys SET w 1
+ACL DRYRUN keys SET w 1 GET
+ACL DRYRUN keys SET r 1
+ACL DRYRUN keys SETEX w 1 1
+ACL DRYRUN keys SETNX w 1
+ACL DRYRUN keys SETRANGE w 0 a
+ACL DRYRUN keys GETRANGE w 0 1
+ACL DRYRUN keys APPEND w a
+ACL DRYRUN keys APPEND r a
+ACL DRYRUN keys INCR w
+ACL DRYRUN keys INCR r
+ACL DRYRUN keys STRLEN w
+ACL DRYRUN keys MGET ok no
+ACL DRYRUN keys MGET r r2
+ACL DRYRUN keys MSET ok 1 no 1
+ACL DRYRUN keys MSET w 1 w2 1
+ACL DRYRUN keys MSETNX ok 1 no 1
+ACL DRYRUN keys DEL ok no
+ACL DRYRUN keys DEL w
+ACL DRYRUN keys DEL r
+ACL DRYRUN keys UNLINK ok no
+ACL DRYRUN keys EXISTS ok no
+ACL DRYRUN keys TOUCH ok no
+ACL DRYRUN keys TYPE no
+ACL DRYRUN keys TYPE w
+ACL DRYRUN keys TTL w
+ACL DRYRUN keys EXPIRE w 1
+ACL DRYRUN keys EXPIRE r 1
+ACL DRYRUN keys PERSIST r
+ACL DRYRUN keys RENAME ok no
+ACL DRYRUN keys RENAME r ok
+ACL DRYRUN keys RENAME ok r
+ACL DRYRUN keys RENAMENX ok no
+ACL DRYRUN keys COPY r w
+ACL DRYRUN keys COPY w r
+ACL DRYRUN keys COPY ok no
+ACL DRYRUN keys MOVE ok 1
+ACL DRYRUN keys MOVE no 1
+ACL DRYRUN keys DUMP w
+ACL DRYRUN keys DUMP r
+ACL DRYRUN keys RESTORE w 0 x
+ACL DRYRUN keys RESTORE r 0 x
+ACL DRYRUN keys OBJECT ENCODING no
+ACL DRYRUN keys OBJECT ENCODING w
+ACL DRYRUN keys OBJECT HELP
+ACL DRYRUN keys MEMORY USAGE no
+ACL DRYRUN keys MEMORY USAGE r
+ACL DRYRUN keys SETBIT w 0 1
+ACL DRYRUN keys GETBIT w 0
+ACL DRYRUN keys BITCOUNT w
+ACL DRYRUN keys BITPOS w 1
+ACL DRYRUN keys BITOP AND w r ok
+ACL DRYRUN keys BITOP AND ok no ok
+ACL DRYRUN keys BITOP AND r ok
+ACL DRYRUN keys BITFIELD r GET u8 0
+ACL DRYRUN keys BITFIELD r SET u8 0 1
+ACL DRYRUN keys BITFIELD_RO w GET u8 0
+ACL DRYRUN keys LPUSH w a
+ACL DRYRUN keys LPUSH r a
+ACL DRYRUN keys LPUSHX no a
+ACL DRYRUN keys LPOP w
+ACL DRYRUN keys LPOP r
+ACL DRYRUN keys LRANGE w 0 1
+ACL DRYRUN keys LINDEX w 0
+ACL DRYRUN keys LLEN w
+ACL DRYRUN keys LSET w 0 a
+ACL DRYRUN keys LINSERT w BEFORE a b
+ACL DRYRUN keys LREM w 0 a
+ACL DRYRUN keys LTRIM w 0 1
+ACL DRYRUN keys LPOS w a
+ACL DRYRUN keys RPOPLPUSH ok no
+ACL DRYRUN keys LMOVE ok no LEFT LEFT
+ACL DRYRUN keys LMOVE r ok LEFT LEFT
+ACL DRYRUN keys LMPOP 2 ok no LEFT
+ACL DRYRUN keys LMPOP 1 ok LEFT
+ACL DRYRUN keys BLPOP ok no 0
+ACL DRYRUN keys BRPOP ok no 0
+ACL DRYRUN keys BLMOVE ok no LEFT LEFT 0
+ACL DRYRUN keys BRPOPLPUSH no ok 0
+ACL DRYRUN keys BLMPOP 0 2 ok no LEFT
+ACL DRYRUN keys SADD w a
+ACL DRYRUN keys SADD r a
+ACL DRYRUN keys SREM w a
+ACL DRYRUN keys SMEMBERS w
+ACL DRYRUN keys SCARD w
+ACL DRYRUN keys SISMEMBER w a
+ACL DRYRUN keys SMISMEMBER w a
+ACL DRYRUN keys SPOP w
+ACL DRYRUN keys SRANDMEMBER w
+ACL DRYRUN keys SMOVE ok no a
+ACL DRYRUN keys SINTER ok no
+ACL DRYRUN keys SINTERCARD 2 ok no
+ACL DRYRUN keys SINTERSTORE w r ok
+ACL DRYRUN keys SINTERSTORE ok no
+ACL DRYRUN keys SUNION ok no
+ACL DRYRUN keys SUNIONSTORE no ok
+ACL DRYRUN keys SDIFF ok no
+ACL DRYRUN keys SDIFFSTORE ok ok no
+ACL DRYRUN keys SSCAN w 0
+ACL DRYRUN keys HSET w a b
+ACL DRYRUN keys HSET r a b
+ACL DRYRUN keys HSETNX w a b
+ACL DRYRUN keys HGET w a
+ACL DRYRUN keys HMGET w a
+ACL DRYRUN keys HGETALL w
+ACL DRYRUN keys HDEL w a
+ACL DRYRUN keys HDEL r a
+ACL DRYRUN keys HLEN w
+ACL DRYRUN keys HKEYS w
+ACL DRYRUN keys HVALS w
+ACL DRYRUN keys HEXISTS w a
+ACL DRYRUN keys HSTRLEN w a
+ACL DRYRUN keys HINCRBY w a 1
+ACL DRYRUN keys HINCRBYFLOAT w a 1
+ACL DRYRUN keys HRANDFIELD w
+ACL DRYRUN keys HSCAN w 0
+ACL DRYRUN keys HEXPIRE w 1 FIELDS 1 a
+ACL DRYRUN keys HTTL w FIELDS 1 a
+ACL DRYRUN keys HPERSIST r FIELDS 1 a
+ACL DRYRUN keys HGETDEL r FIELDS 1 a
+ACL DRYRUN keys HGETEX r FIELDS 1 a
+ACL DRYRUN keys HSETEX r FIELDS 1 a b
+ACL DRYRUN keys ZADD w 1 a
+ACL DRYRUN keys ZADD r 1 a
+ACL DRYRUN keys ZINCRBY w 1 a
+ACL DRYRUN keys ZREM w a
+ACL DRYRUN keys ZSCORE w a
+ACL DRYRUN keys ZMSCORE w a
+ACL DRYRUN keys ZCARD w
+ACL DRYRUN keys ZCOUNT w 0 1
+ACL DRYRUN keys ZRANGE w 0 1
+ACL DRYRUN keys ZRANGESTORE w r 0 1
+ACL DRYRUN keys ZRANGESTORE no r 0 1
+ACL DRYRUN keys ZRANGESTORE ok no 0 1
+ACL DRYRUN keys ZRANGEBYSCORE w 0 1
+ACL DRYRUN keys ZRANK w a
+ACL DRYRUN keys ZPOPMIN w
+ACL DRYRUN keys ZPOPMAX r
+ACL DRYRUN keys BZPOPMIN ok no 0
+ACL DRYRUN keys BZPOPMAX no 0
+ACL DRYRUN keys ZMPOP 2 ok no MIN
+ACL DRYRUN keys BZMPOP 0 2 ok no MIN
+ACL DRYRUN keys ZUNION 2 ok no
+ACL DRYRUN keys ZINTER 2 ok no
+ACL DRYRUN keys ZDIFF 2 ok no
+ACL DRYRUN keys ZINTERCARD 2 ok no
+ACL DRYRUN keys ZUNIONSTORE w 2 r ok
+ACL DRYRUN keys ZUNIONSTORE no 1 ok
+ACL DRYRUN keys ZINTERSTORE ok 2 ok no
+ACL DRYRUN keys ZDIFFSTORE ok 2 ok no
+ACL DRYRUN keys ZREMRANGEBYRANK w 0 1
+ACL DRYRUN keys ZREMRANGEBYSCORE r 0 1
+ACL DRYRUN keys ZRANDMEMBER w
+ACL DRYRUN keys ZSCAN w 0
+ACL DRYRUN keys ZLEXCOUNT w - +
+ACL DRYRUN keys PFADD w a
+ACL DRYRUN keys PFADD r a
+ACL DRYRUN keys PFCOUNT ok no
+ACL DRYRUN keys PFMERGE ok no
+ACL DRYRUN keys PFMERGE w r
+ACL DRYRUN keys GEOADD w 1 1 a
+ACL DRYRUN keys GEOPOS w a
+ACL DRYRUN keys GEODIST w a b
+ACL DRYRUN keys GEOHASH w a
+ACL DRYRUN keys GEOSEARCH w FROMMEMBER a BYRADIUS 1 m
+ACL DRYRUN keys GEOSEARCHSTORE w r FROMMEMBER a BYRADIUS 1 m
+ACL DRYRUN keys GEOSEARCHSTORE no r FROMMEMBER a BYRADIUS 1 m
+ACL DRYRUN keys GEORADIUS r 1 1 1 m
+ACL DRYRUN keys GEORADIUS ok 1 1 1 m STORE no
+ACL DRYRUN keys GEORADIUS ok 1 1 1 m STOREDIST no
+ACL DRYRUN keys GEORADIUS_RO w 1 1 1 m
+ACL DRYRUN keys GEORADIUSBYMEMBER ok a 1 m STORE no
+ACL DRYRUN keys GEORADIUSBYMEMBER_RO w a 1 m
+ACL DRYRUN keys SORT ok
+ACL DRYRUN keys SORT no
+ACL DRYRUN keys SORT ok STORE no
+ACL DRYRUN keys SORT ok STORE w
+ACL DRYRUN keys SORT ok LIMIT 0 1 STORE no
+ACL DRYRUN keys SORT ok BY no
+ACL DRYRUN keys SORT_RO no
+ACL DRYRUN keys SORT_RO ok BY no
+ACL DRYRUN keys XADD w * a b
+ACL DRYRUN keys XADD r * a b
+ACL DRYRUN keys XLEN w
+ACL DRYRUN keys XRANGE w - +
+ACL DRYRUN keys XREVRANGE no - +
+ACL DRYRUN keys XDEL w 1
+ACL DRYRUN keys XTRIM w MAXLEN 1
+ACL DRYRUN keys XREAD STREAMS ok no 0 0
+ACL DRYRUN keys XREAD COUNT 1 BLOCK 1 STREAMS r 0
+ACL DRYRUN keys XREADGROUP GROUP g c STREAMS ok no > >
+ACL DRYRUN keys XREADGROUP GROUP STREAMS c STREAMS no >
+ACL DRYRUN keys XREADGROUP GROUP g STREAMS NOACK STREAMS no >
+ACL DRYRUN keys XGROUP CREATE w g 0
+ACL DRYRUN keys XGROUP CREATE no g 0
+ACL DRYRUN keys XGROUP DESTROY no g
+ACL DRYRUN keys XGROUP HELP
+ACL DRYRUN keys XINFO STREAM no
+ACL DRYRUN keys XINFO GROUPS w
+ACL DRYRUN keys XACK r g 1
+ACL DRYRUN keys XACK no g 1
+ACL DRYRUN keys XPENDING no g
+ACL DRYRUN keys XCLAIM no g c 0 1
+ACL DRYRUN keys XAUTOCLAIM no g c 0 0
+ACL DRYRUN keys XSETID no 1-1
+ACL DRYRUN keys EVAL x 2 ok no
+ACL DRYRUN keys EVAL x 1 r
+ACL DRYRUN keys EVAL x 0 no
+ACL DRYRUN keys EVALSHA x 1 no
+ACL DRYRUN keys EVAL_RO x 1 no
+ACL DRYRUN keys WATCH ok no
+ACL DRYRUN keys WATCH r
+ACL DRYRUN keys PUBLISH ok a
+ACL DRYRUN keys PUBLISH no a
+ACL DRYRUN keys SUBSCRIBE ok no
+ACL DRYRUN keys PSUBSCRIBE ok
+ACL DRYRUN keys PSUBSCRIBE ok*
+ACL DRYRUN keys FLUSHALL
+ACL DRYRUN keys KEYS *
+ACL DRYRUN keys SCAN 0
+ACL DRYRUN keys RANDOMKEY
+ACL DRYRUN keys DBSIZE
+ACL DRYRUN keys SWAPDB 0 1
+ACL DELUSER keys
+
+# Log
+@shape ACL LOG
+@shape ACL LOG 1
+ACL LOG RESET
+ACL LOG
+ACL LOG x
+ACL SETUSER u off
+AUTH u secret
+CLIENT KILL USER nobody
+CLIENT KILL USER u
+ACL DELUSER u
+ACL USERS
+ACL LOG RESET
+@flush

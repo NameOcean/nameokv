@@ -9,6 +9,7 @@ macro_rules! tri {
         }
     };
 }
+mod acl;
 mod auth;
 mod bitmap;
 mod blocking;
@@ -134,7 +135,14 @@ pub fn execute_command_in(args: &mut Vec<Vec<u8>>, db: &Db, client: &mut Client)
         stats.record(slot, elapsed, result);
         if stats.is_slow(elapsed) && slot_flags & introspect::SKIP_SLOWLOG == 0 {
             let name = client.info.name().unwrap_or_default();
-            stats.log_slow(args, elapsed, &client.info.addr, name);
+            // Not with the passwords an ACL SETUSER holds.
+            let mut shown = std::borrow::Cow::Borrowed(&args[..]);
+            if args[0].eq_ignore_ascii_case(b"ACL") {
+                for arg in shown.to_mut().iter_mut().skip(3) {
+                    *arg = b"(redacted)".to_vec();
+                }
+            }
+            stats.log_slow(&shown, elapsed, &client.info.addr, name);
         }
     }
     note_client_state(client, slot, crate::clients::now_ms());
@@ -221,6 +229,11 @@ fn execute_args(
     if !client.authenticated && !auth::NO_AUTH.contains(&name) {
         return Outcome::Reply(auth::refuse(name, args));
     }
+    if !client.user.is_unrestricted() {
+        if let Some(reply) = index.and_then(|i| acl::enforce(name, i, args, db, client)) {
+            return Outcome::Reply(reply);
+        }
+    }
     if let Some(outcome) = wait_for_script(name, args, db) {
         return outcome;
     }
@@ -274,7 +287,7 @@ fn run_connection(name: &[u8], a: &Args, db: &Db, client: &mut Client) -> Option
         b"PUBSUB" => Outcome::Reply(arity(a, 2, ANY, |a| pubsub::pubsub(db.hub(), a))),
         b"RESET" => {
             multi::clear(db, client);
-            client.authenticated = auth::starts_authenticated(&db.persistence().live);
+            auth::become_default(client, &db.persistence().live);
             client.info.set_name(None);
             client.info.no_touch.store(false, Ordering::Relaxed);
             client.info.no_evict.store(false, Ordering::Relaxed);
@@ -453,6 +466,7 @@ pub fn session_of(db: &Db, client: &Client, input: Vec<u8>) -> crate::upgrade::S
         unix: false,
         db: client.db,
         authenticated: client.authenticated,
+        user: client.user.name.clone(),
         resp3: client.resp3(),
         name: info.name(),
         lib_name,
@@ -475,6 +489,19 @@ pub fn restore_session(db: &Db, client: &mut Client, s: crate::upgrade::Session)
     client.db =
         s.db.min(db.persistence().config.databases.saturating_sub(1));
     client.authenticated = s.authenticated;
+    match db.persistence().live.acl().get(&s.user) {
+        Some(user) => acl::become_user(client, user),
+        None => {
+            // Made with ACL SETUSER and never saved.
+            eprintln!(
+                "upgrade: closing a connection of user '{}', who is in neither the config nor \
+                 the ACL file",
+                String::from_utf8_lossy(&s.user)
+            );
+            client.authenticated = false;
+            info.kill();
+        }
+    }
     info.resp3.store(s.resp3, Ordering::Relaxed);
     info.set_name(s.name);
     info.set_lib(s.lib_name, s.lib_ver);
@@ -495,8 +522,9 @@ pub fn restore_session(db: &Db, client: &mut Client, s: crate::upgrade::Session)
     s.input
 }
 
-pub use auth::starts_authenticated;
+pub use auth::{become_default, starts_authenticated};
 pub use blocking::cancel;
+pub use introspect::{is_absent, slots_in_category, slots_of};
 
 /// Commands logged and counted as writes themselves.
 fn is_write(name: &[u8]) -> bool {
@@ -526,6 +554,7 @@ fn run_locked(name: &[u8], a: &Args, ks: &mut Keyspace, db: &Db, client: &mut Cl
             Outcome::Reply(f) | Outcome::Close(f) => f,
             _ => Frame::ok(),
         }),
+        b"ACL" => Some(arity(a, 2, ANY, |a| acl::acl(a, db, client))),
         b"AUTH" => Some(arity(a, 2, ANY, |a| auth::auth(client, &p.live, a))),
         b"HELLO" => Some(arity(a, 1, ANY, |a| auth::hello(client, &p.live, a))),
         b"SELECT" => Some(arity(a, 2, 2, |a| server::select(ks, client, a))),
@@ -623,6 +652,7 @@ fn runs_shared(name: &[u8]) -> bool {
 
 /// Commands [`run_locked`] handles itself, before [`dispatch`].
 const KEYSPACE_WIDE: &[&[u8]] = &[
+    b"ACL",
     b"PUBLISH",
     b"PUBSUB",
     b"CLIENT",

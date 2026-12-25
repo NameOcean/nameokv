@@ -162,6 +162,18 @@ impl Hub {
         self.lock().channels.get(channel).map_or(0, HashMap::len)
     }
 
+    /// The channels and patterns a client is subscribed to.
+    pub fn subscriptions_of(&self, id: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let reg = self.lock();
+        let of = |map: &Subscribers| {
+            map.iter()
+                .filter(|(_, subs)| subs.contains_key(&id))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        (of(&reg.channels), of(&reg.patterns))
+    }
+
     /// Number of distinct patterns with at least one subscriber.
     pub fn pattern_count(&self) -> usize {
         self.lock().patterns.len()
@@ -180,6 +192,8 @@ pub struct Client {
     pub waiter: Option<u64>,
     /// False until a client of a password-protected server sends `AUTH`.
     pub authenticated: bool,
+    /// Whose permissions apply: the default user's until `AUTH`.
+    pub user: Arc<crate::acl::User>,
     /// What other connections can see of this one (name, flags, ...).
     pub info: Arc<crate::clients::ClientInfo>,
     /// While a script runs: whether its `MULTI` was written to the AOF
@@ -240,8 +254,10 @@ impl Client {
         let overflowed = Arc::new(AtomicBool::new(false));
         let kill = Arc::new(Notify::new());
         let id = hub.next_client_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let user = crate::acl::User::internal();
         let client = Client {
             id,
+            user: Arc::clone(&user),
             db: 0,
             tx: crate::tx::Tx::default(),
             waiter: None,
@@ -251,6 +267,7 @@ impl Client {
                 addr,
                 laddr,
                 fd,
+                user,
                 Arc::clone(&kill),
             )),
             script_multi: None,

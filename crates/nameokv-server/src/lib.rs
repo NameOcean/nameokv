@@ -1,5 +1,6 @@
 //! NameoKV server library: keyspace, command dispatch and the TCP accept loop.
 
+pub mod acl;
 pub mod alloc;
 pub mod aof;
 pub mod block;
@@ -27,6 +28,7 @@ pub mod sharded;
 pub mod stats;
 pub mod stream;
 pub mod table;
+pub mod tls;
 pub mod tx;
 pub mod upgrade;
 pub mod zset;

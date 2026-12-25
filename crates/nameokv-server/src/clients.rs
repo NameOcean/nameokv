@@ -30,6 +30,8 @@ pub struct ClientInfo {
     /// Connected through the unix socket (`U` in `CLIENT LIST`); set
     /// before its first command.
     pub unix_socket: AtomicBool,
+    /// The user the connection acts as.
+    user: Mutex<Arc<crate::acl::User>>,
     created_ms: u64,
     last_active_ms: AtomicU64,
     pub db: AtomicUsize,
@@ -60,7 +62,14 @@ pub struct ClientInfo {
 }
 
 impl ClientInfo {
-    pub fn new(id: u64, addr: String, laddr: String, fd: i64, kill: Arc<Notify>) -> ClientInfo {
+    pub fn new(
+        id: u64,
+        addr: String,
+        laddr: String,
+        fd: i64,
+        user: Arc<crate::acl::User>,
+        kill: Arc<Notify>,
+    ) -> ClientInfo {
         let now = now_ms();
         ClientInfo {
             id,
@@ -68,6 +77,7 @@ impl ClientInfo {
             laddr,
             fd,
             unix_socket: AtomicBool::new(false),
+            user: Mutex::new(user),
             created_ms: now,
             last_active_ms: AtomicU64::new(now),
             db: AtomicUsize::new(0),
@@ -90,6 +100,14 @@ impl ClientInfo {
             cmds: AtomicU64::new(0),
             kill,
         }
+    }
+
+    pub fn set_user(&self, user: Arc<crate::acl::User>) {
+        *lock(&self.user) = user;
+    }
+
+    pub fn user(&self) -> Arc<crate::acl::User> {
+        Arc::clone(&lock(&self.user))
     }
 
     pub fn set_name(&self, name: Option<Vec<u8>>) {
@@ -197,7 +215,7 @@ impl ClientInfo {
         format!(
             "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={flags} db={} sub={} \
              psub={} ssub=0 multi={multi} watch={} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 \
-             rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={cmd} user=default \
+             rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={cmd} user={} \
              redir=-1 resp={} lib-name={} lib-ver={} io-thread=0 tot-net-in={} tot-net-out={} \
              tot-cmds={}",
             self.id,
@@ -211,6 +229,7 @@ impl ClientInfo {
             self.sub.load(Ordering::Relaxed),
             self.psub.load(Ordering::Relaxed),
             self.watch.load(Ordering::Relaxed),
+            String::from_utf8_lossy(&self.user().name),
             if self.resp3.load(Ordering::Relaxed) {
                 3
             } else {
@@ -347,6 +366,7 @@ mod tests {
             "1.2.3.4:5".into(),
             "1.2.3.4:6379".into(),
             9,
+            crate::acl::User::internal(),
             Arc::default(),
         );
         info.set_name(Some(b"app".to_vec()));
@@ -369,6 +389,7 @@ mod tests {
             "/run/k.sock:0".into(),
             "/run/k.sock:0".into(),
             9,
+            crate::acl::User::internal(),
             Arc::default(),
         );
         info.unix_socket.store(true, Ordering::Relaxed);

@@ -6,6 +6,8 @@
 //! also after a restart from the files.
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -562,6 +564,107 @@ fn unix_socket_clients_go_over_too() {
     assert_eq!(roundtrip(&mut s, &mut r, "EXISTS k\r\n"), ":1\r\n");
     // The socket file is still there for new clients.
     assert!(UnixStream::connect(&sock).is_ok());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acl_users_last_and_go_over() {
+    let dir = temp_dir("acl");
+    let file = dir.join("users.acl");
+    std::fs::write(&file, "user default on nopass ~* &* +@all\n").unwrap();
+    let extra = ["--aclfile", file.to_str().unwrap()];
+    let server = Server::start(&dir, &extra);
+    let ok = Reply::Simple("OK".into());
+    let whoami = |c: &mut Conn| c.call(&["ACL", "WHOAMI"]);
+    let bulk = |s: &str| Reply::Bulk(Some(s.as_bytes().to_vec()));
+
+    let mut admin = Conn::open(server.port).unwrap();
+    for user in ["bob", "gone"] {
+        let rules = ["on", ">pw", "~bob:*", "+get", "+set", "+acl|whoami"];
+        let call = [&["ACL", "SETUSER", user][..], &rules].concat();
+        assert_eq!(admin.call(&call).unwrap(), ok);
+        if user == "bob" {
+            assert_eq!(admin.call(&["ACL", "SAVE"]).unwrap(), ok);
+        }
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("user bob on") && !saved.contains(">pw"));
+
+    let mut bob = Conn::open(server.port).unwrap();
+    assert_eq!(bob.call(&["AUTH", "bob", "pw"]).unwrap(), ok);
+    let mut gone = Conn::open(server.port).unwrap();
+    assert_eq!(gone.call(&["AUTH", "gone", "pw"]).unwrap(), ok);
+
+    server.upgrade();
+
+    // The saved user's connection goes on, with the same permissions; the
+    // one whose user the new process doesn't know is closed.
+    assert_eq!(whoami(&mut bob).unwrap(), bulk("bob"));
+    assert_eq!(bob.call(&["SET", "bob:1", "x"]).unwrap(), ok);
+    let denied = Reply::Error("NOPERM No permissions to access a key".into());
+    assert_eq!(bob.call(&["SET", "other", "x"]).unwrap(), denied);
+    assert_eq!(whoami(&mut admin).unwrap(), bulk("default"));
+    assert!(whoami(&mut gone).is_err());
+
+    // Deleting a user closes their connections.
+    let reply = admin.call(&["ACL", "DELUSER", "bob"]).unwrap();
+    assert_eq!(reply, Reply::Int(1));
+    assert!(whoami(&mut bob).is_err());
+    // The file still has them.
+    assert_eq!(admin.call(&["ACL", "LOAD"]).unwrap(), ok);
+    let mut bob = Conn::open(server.port).unwrap();
+    assert_eq!(bob.call(&["AUTH", "bob", "pw"]).unwrap(), ok);
+
+    // A broken file changes nothing.
+    std::fs::write(&file, "user bob on +nosuch\n").unwrap();
+    assert!(matches!(
+        admin.call(&["ACL", "LOAD"]).unwrap(),
+        Reply::Error(_)
+    ));
+    assert_eq!(whoami(&mut bob).unwrap(), bulk("bob"));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A TLS session can't go to another process: its clients are closed
+/// properly between commands and find the new process when they connect
+/// again. Plain connections go over as ever.
+#[test]
+fn tls_clients_reconnect() {
+    use common::{Ca, TlsClient};
+    let dir = temp_dir("tls");
+    Ca::new(&dir, "ca").issue("server");
+    let file = |name: &str| dir.join(name).display().to_string();
+    let (cert, key) = (file("server.crt"), file("server.key"));
+    let tls_port = free_port();
+    let extra = [
+        "--tls-port",
+        &tls_port.to_string(),
+        "--tls-cert-file",
+        &cert,
+        "--tls-key-file",
+        &key,
+        "--tls-auth-clients",
+        "no",
+    ];
+    let server = Server::start(&dir, &extra);
+    let open = || TlsClient::open(tls_port, &dir, "ca", None, rustls::ALL_VERSIONS).unwrap();
+    let mut tls = open();
+    let mut blocked = open();
+    blocked.send(b"BLPOP list 0\r\n").unwrap();
+    let mut plain = Conn::open(server.port).unwrap();
+    assert_eq!(tls.call("SET k v").unwrap(), "+OK");
+    server.upgrade();
+    assert!(tls.closed_cleanly());
+    assert!(blocked.closed_cleanly());
+    assert_eq!(
+        plain.call(&["GET", "k"]).unwrap(),
+        Reply::Bulk(Some(b"v".to_vec()))
+    );
+    // Nobody waits for the element any more, so it stays.
+    assert_eq!(plain.call(&["RPUSH", "list", "a"]).unwrap(), Reply::Int(1));
+    assert_eq!(open().call("LLEN list").unwrap(), ":1");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }

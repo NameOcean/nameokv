@@ -19,6 +19,7 @@ use crate::script::{Control, Engine, Script, State};
 
 /// Commands scripts may not call (flagged `noscript` upstream).
 const NOSCRIPT: &[&[u8]] = &[
+    b"ACL",
     b"AUTH",
     b"BGREWRITEAOF",
     b"BGSAVE",
@@ -512,6 +513,12 @@ fn call_args(
     if info.noscript {
         return fail("ERR This Redis command is not allowed from script");
     }
+    if !ctx.client.user.is_unrestricted() {
+        let context = super::acl::Context::Script;
+        if let Some(e) = super::acl::refuse(index, argv, ctx.db, ctx.client, context) {
+            return Ok(Err(e));
+        }
+    }
     if ctx.limits.read_only && info.read_only_refused {
         return fail("ERR Write commands are not allowed from read-only scripts.");
     }
@@ -632,6 +639,37 @@ fn with_ctx(lua: &Lua, args: MultiValue) -> mlua::Result<Result<Value, String>> 
     call(lua, args, ctx)
 }
 
+/// `redis.acl_check_cmd(command, arg, ...)`: whether the script's user may
+/// run it.
+fn acl_check_cmd(args: MultiValue) -> mlua::Result<bool> {
+    let plain = |msg: &str| raise(Raise::Plain(msg.into()));
+    if args.is_empty() {
+        return Err(plain(
+            "Please specify at least one argument for this redis lib call",
+        ));
+    }
+    let mut argv = Vec::with_capacity(args.len());
+    for v in args {
+        argv.push(match v {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Integer(i) => i.to_string().into_bytes(),
+            Value::Number(n) => number_arg(n).into_bytes(),
+            _ => {
+                return Err(plain(
+                    "redis.acl_check_cmd() command arguments must be strings or integers",
+                ));
+            }
+        });
+    }
+    let ptr = ACTIVE.with(|a| a.get());
+    if ptr.is_null() {
+        return Err(plain("redis.acl_check_cmd used outside of a script"));
+    }
+    // SAFETY: as in `with_ctx`.
+    let ctx = unsafe { &*ptr };
+    super::acl::allowed(&ctx.client.user, &argv).map_err(|e| raise(Raise::Reply(e)))
+}
+
 /// `redis.call` and `redis.pcall`, created once per Lua state.
 fn install_calls(lua: &Lua, redis: &Table) -> mlua::Result<()> {
     let raising = lua.create_function(|lua, args: MultiValue| match with_ctx(lua, args)? {
@@ -642,6 +680,8 @@ fn install_calls(lua: &Lua, redis: &Table) -> mlua::Result<()> {
         Ok(v) => Ok(v),
         Err(e) => err_table(lua, &e),
     })?;
+    let check = lua.create_function(|_, args: MultiValue| acl_check_cmd(args))?;
+    redis.raw_set("acl_check_cmd", check)?;
     redis.raw_set("call", raising)?;
     redis.raw_set("pcall", protected)?;
     Ok(())

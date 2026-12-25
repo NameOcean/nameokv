@@ -72,9 +72,13 @@ jobs:
           file "$bin"
           file "$bin" | grep -q "statically linked"
           ${{ matrix.run }} "$bin" --version
-          ${{ matrix.run }} "$bin" --port 6390 --save "" &
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+            -keyout "$RUNNER_TEMP/tls.key" -out "$RUNNER_TEMP/tls.crt"
+          ${{ matrix.run }} "$bin" --port 6390 --save "" --tls-port 6391 --tls-auth-clients no \
+            --tls-cert-file "$RUNNER_TEMP/tls.crt" --tls-key-file "$RUNNER_TEMP/tls.key" &
           for _ in $(seq 100); do redis-cli -p 6390 ping 2>/dev/null && break; sleep 0.1; done
           redis-cli -p 6390 set k v && test "$(redis-cli -p 6390 get k)" = v
+          test "$(redis-cli -p 6391 --tls --cacert "$RUNNER_TEMP/tls.crt" get k)" = v
           redis-cli -p 6390 info memory | grep -q "mem_allocator:mimalloc"
           redis-cli -p 6390 shutdown nosave || true
       - name: Package

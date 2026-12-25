@@ -716,3 +716,44 @@ async fn expired_events_over_tcp() {
         .await
         .expect("the expired event arrives");
 }
+
+#[tokio::test]
+async fn acl_changes_reach_open_connections() {
+    let (mut admin, mut c) = pair().await;
+    roundtrip(
+        &mut admin,
+        b"ACL SETUSER u on nopass ~* &a &b +get +set +multi +exec +subscribe\r\n",
+        b"+OK\r\n",
+    )
+    .await;
+    roundtrip(&mut c, b"AUTH u x\r\n", b"+OK\r\n").await;
+    // Checked when queued and again when run.
+    roundtrip(&mut c, b"MULTI\r\nSET k v\r\n", b"+OK\r\n+QUEUED\r\n").await;
+    roundtrip(&mut admin, b"ACL SETUSER u -set\r\n", b"+OK\r\n").await;
+    c.write_all(b"EXEC\r\n").await.unwrap();
+    assert_eq!(line(&mut c).await, "*1\r\n");
+    assert!(line(&mut c).await.starts_with("-NOPERM"));
+    roundtrip(&mut c, b"GET k\r\n", b"$-1\r\n").await;
+
+    // A subscriber who may no longer listen is closed; one who may, isn't.
+    let subscribed = b"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n";
+    roundtrip(&mut c, b"SUBSCRIBE a\r\n", subscribed).await;
+    roundtrip(
+        &mut admin,
+        b"ACL SETUSER u resetchannels &a\r\n",
+        b"+OK\r\n",
+    )
+    .await;
+    roundtrip(&mut admin, b"PUBLISH a hi\r\n", b":1\r\n").await;
+    let message = b"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$2\r\nhi\r\n";
+    roundtrip(&mut c, b"", message).await;
+    roundtrip(
+        &mut admin,
+        b"ACL SETUSER u resetchannels &b\r\n",
+        b"+OK\r\n",
+    )
+    .await;
+    let mut rest = Vec::new();
+    c.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty());
+}

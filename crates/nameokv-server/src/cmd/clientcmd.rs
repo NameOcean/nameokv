@@ -146,7 +146,7 @@ pub(super) fn client(a: &Args, db: &Db, client: &mut Client, ks: Option<&mut Key
             list(a, hub)
         }
         b"kill" => {
-            let (reply, killed_self) = kill(a, client, hub);
+            let (reply, killed_self) = kill(a, client, hub, db.persistence().live.acl());
             if killed_self {
                 return Outcome::Close(reply);
             }
@@ -279,7 +279,7 @@ fn list(a: &Args, hub: &crate::pubsub::Hub) -> Frame {
 }
 
 /// `CLIENT KILL`; also says whether the caller killed itself.
-fn kill(a: &Args, me: &Client, hub: &crate::pubsub::Hub) -> (Frame, bool) {
+fn kill(a: &Args, me: &Client, hub: &crate::pubsub::Hub, acl: &crate::acl::Acl) -> (Frame, bool) {
     // Old form: CLIENT KILL ip:port.
     if a.len() == 3 {
         let target = String::from_utf8_lossy(&a[2]);
@@ -296,7 +296,7 @@ fn kill(a: &Args, me: &Client, hub: &crate::pubsub::Hub) -> (Frame, bool) {
     }
     let mut id = None;
     let mut want_kind = None;
-    let mut user_ok = true;
+    let mut user = None;
     let mut addr = None;
     let mut laddr = None;
     let mut skip_me = true;
@@ -317,7 +317,18 @@ fn kill(a: &Args, me: &Client, hub: &crate::pubsub::Hub) -> (Frame, bool) {
                 Ok(k) => want_kind = Some(k),
                 Err(e) => return (e, false),
             },
-            b"USER" => user_ok = value.as_slice() == b"default",
+            b"USER" => match acl.get(value) {
+                Some(u) => user = Some(u),
+                None => {
+                    return (
+                        Frame::error(format!(
+                            "ERR No such user '{}'",
+                            String::from_utf8_lossy(value)
+                        )),
+                        false,
+                    );
+                }
+            },
             b"ADDR" => addr = Some(String::from_utf8_lossy(value).into_owned()),
             b"LADDR" => laddr = Some(String::from_utf8_lossy(value).into_owned()),
             b"SKIPME" => match value.to_ascii_lowercase().as_slice() {
@@ -341,7 +352,9 @@ fn kill(a: &Args, me: &Client, hub: &crate::pubsub::Hub) -> (Frame, bool) {
     let mut killed = 0;
     let mut killed_self = false;
     for c in hub.clients.all() {
-        let matches = user_ok
+        let matches = user
+            .as_ref()
+            .is_none_or(|u| std::sync::Arc::ptr_eq(&c.user(), u))
             && id.is_none_or(|id| c.id == id)
             && want_kind.is_none_or(|k| is_kind(&c, k))
             && addr.as_ref().is_none_or(|a| c.addr == *a)

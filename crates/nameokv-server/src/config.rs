@@ -43,6 +43,17 @@ pub struct Config {
     pub appendfilename: String,
     /// Password of the default user; `None` lets every client in.
     pub requirepass: Option<String>,
+    /// TCP port for TLS connections (0: none).
+    pub tls_port: u16,
+    pub tls: crate::tls::Settings,
+    /// Users from the config file or the ACL file, with their rules.
+    pub acl_users: Vec<(Vec<u8>, crate::acl::Rules)>,
+    /// Where `ACL LOAD` and `ACL SAVE` keep the users.
+    pub aclfile: Option<PathBuf>,
+    /// New users may use every channel (`acl-pubsub-default allchannels`).
+    pub acl_all_channels: bool,
+    /// Entries kept by `ACL LOG`.
+    pub acllog_max_len: usize,
     /// Without a password, accept connections only from loopback.
     pub protected_mode: bool,
     /// Most clients connected at once.
@@ -149,6 +160,12 @@ impl Default for Config {
             appenddirname: "appendonlydir".into(),
             appendfilename: "appendonly.aof".into(),
             requirepass: None,
+            tls_port: 0,
+            tls: crate::tls::Settings::default(),
+            acl_users: Vec::new(),
+            aclfile: None,
+            acl_all_channels: false,
+            acllog_max_len: 128,
             protected_mode: true,
             maxclients: 10_000,
             timeout: 0,
@@ -223,6 +240,8 @@ pub struct Live {
     maxclients: AtomicUsize,
     protected_mode: AtomicBool,
     requirepass: RwLock<Option<String>>,
+    acl: crate::acl::Acl,
+    tls: crate::tls::Tls,
     busy_reply_threshold: AtomicU64,
     save_points: RwLock<Vec<SavePoint>>,
     appendfsync: std::sync::atomic::AtomicU8,
@@ -248,6 +267,13 @@ impl Live {
             maxclients: AtomicUsize::new(cfg.maxclients),
             protected_mode: AtomicBool::new(cfg.protected_mode),
             requirepass: RwLock::new(cfg.requirepass.clone()),
+            tls: crate::tls::Tls::new(cfg.tls.clone()),
+            acl: crate::acl::Acl::new(
+                cfg.requirepass.as_deref(),
+                cfg.acl_users.clone(),
+                cfg.acl_all_channels,
+                cfg.acllog_max_len,
+            ),
             busy_reply_threshold: AtomicU64::new(cfg.busy_reply_threshold),
             save_points: RwLock::new(cfg.save_points.clone()),
             appendfsync: std::sync::atomic::AtomicU8::new(cfg.appendfsync as u8),
@@ -298,13 +324,19 @@ impl Live {
         read(&self.requirepass)
     }
     pub fn set_requirepass(&self, v: Option<String>) {
+        self.acl.set_default_password(v.as_deref());
         write(&self.requirepass, v);
     }
+    /// The users and what they may do.
+    pub fn acl(&self) -> &crate::acl::Acl {
+        &self.acl
+    }
+    pub fn tls(&self) -> &crate::tls::Tls {
+        &self.tls
+    }
+    /// Whether the default user needs a password.
     pub fn has_password(&self) -> bool {
-        self.requirepass
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+        !self.acl.default_user().rules().nopass
     }
     /// Milliseconds a script runs before other clients get `BUSY`.
     pub fn busy_reply_threshold(&self) -> u64 {

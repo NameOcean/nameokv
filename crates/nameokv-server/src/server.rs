@@ -35,9 +35,11 @@ fn release_room(buf: &mut Vec<u8>) {
     }
 }
 
-/// Where clients connect: a TCP address, or the unix socket.
+/// Where clients connect: a TCP address, for plain connections or for
+/// TLS, or the unix socket.
 pub enum Listener {
     Tcp(TcpListener),
+    Tls(TcpListener),
     #[cfg(unix)]
     Unix(UnixListener),
 }
@@ -48,7 +50,7 @@ impl Listener {
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         match self {
-            Listener::Tcp(l) => l.as_raw_fd(),
+            Listener::Tcp(l) | Listener::Tls(l) => l.as_raw_fd(),
             Listener::Unix(l) => l.as_raw_fd(),
         }
     }
@@ -83,7 +85,8 @@ pub async fn serve_all_with(
     for listener in listeners {
         let (db, workers) = (db.clone(), Arc::clone(&workers));
         match listener {
-            Listener::Tcp(l) => loops.spawn(accept_loop(l, db, workers)),
+            Listener::Tcp(l) => loops.spawn(accept_loop(l, db, workers, false)),
+            Listener::Tls(l) => loops.spawn(accept_loop(l, db, workers, true)),
             #[cfg(unix)]
             Listener::Unix(l) => loops.spawn(accept_unix_loop(l, db, workers)),
         };
@@ -319,6 +322,8 @@ impl Workers {
 /// An accepted connection.
 enum Conn {
     Tcp(TcpStream, std::net::SocketAddr),
+    /// The handshake is still to come.
+    Tls(TcpStream, std::net::SocketAddr),
     /// With the socket's path as `CLIENT LIST` shows it.
     #[cfg(unix)]
     Unix(UnixStream, Arc<str>),
@@ -327,6 +332,7 @@ enum Conn {
 /// A [`Conn`] between runtimes.
 enum StdConn {
     Tcp(std::net::TcpStream, std::net::SocketAddr),
+    Tls(std::net::TcpStream, std::net::SocketAddr),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream, Arc<str>),
 }
@@ -335,6 +341,7 @@ impl Conn {
     fn into_std(self) -> io::Result<StdConn> {
         Ok(match self {
             Conn::Tcp(s, peer) => StdConn::Tcp(s.into_std()?, peer),
+            Conn::Tls(s, peer) => StdConn::Tls(s.into_std()?, peer),
             #[cfg(unix)]
             Conn::Unix(s, path) => StdConn::Unix(s.into_std()?, path),
         })
@@ -346,6 +353,7 @@ impl StdConn {
     fn into_tokio(self) -> io::Result<Conn> {
         Ok(match self {
             StdConn::Tcp(s, peer) => Conn::Tcp(TcpStream::from_std(s)?, peer),
+            StdConn::Tls(s, peer) => Conn::Tls(TcpStream::from_std(s)?, peer),
             #[cfg(unix)]
             StdConn::Unix(s, path) => Conn::Unix(UnixStream::from_std(s)?, path),
         })
@@ -399,7 +407,7 @@ async fn may_accept(accepting: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-async fn accept_loop(listener: TcpListener, db: Db, workers: Arc<Workers>) {
+async fn accept_loop(listener: TcpListener, db: Db, workers: Arc<Workers>, tls: bool) {
     let mut accepting = db.hub().upgrade.accepting();
     loop {
         may_accept(&mut accepting).await;
@@ -418,7 +426,12 @@ async fn accept_loop(listener: TcpListener, db: Db, workers: Arc<Workers>) {
             }
         };
         let _ = socket.set_nodelay(true);
-        workers.serve(Conn::Tcp(socket, peer), db.clone());
+        let conn = if tls {
+            Conn::Tls(socket, peer)
+        } else {
+            Conn::Tcp(socket, peer)
+        };
+        workers.serve(conn, db.clone());
     }
 }
 
@@ -533,6 +546,70 @@ enum Event {
     Killed,
 }
 
+/// How long a client may take for the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a TLS connection's last bytes may take to go out.
+const TLS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+type TlsStream = tokio_rustls::server::TlsStream<TcpStream>;
+
+/// The server's side of the TLS handshake. `None`: it failed, took too
+/// long, or an upgrade began (the client connects again, to the new
+/// process).
+async fn handshake(socket: TcpStream, peer: std::net::SocketAddr, db: &Db) -> Option<TlsStream> {
+    let config = db.persistence().live.tls().config()?;
+    let mut accepting = db.hub().upgrade.accepting();
+    let upgrading = async {
+        while *accepting.borrow_and_update() {
+            if accepting.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let accept = tokio_rustls::TlsAcceptor::from(config).accept(socket);
+    let why = tokio::select! {
+        done = tokio::time::timeout(HANDSHAKE_TIMEOUT, accept) => match done {
+            Ok(Ok(stream)) => return Some(stream),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the handshake took too long".into(),
+        },
+        () = upgrading => return None,
+    };
+    log_failed_handshake(peer, &why);
+    None
+}
+
+/// One line a second at most: anyone who reaches the port can cause them.
+fn log_failed_handshake(peer: std::net::SocketAddr, why: &str) {
+    static LAST: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let left_out = match last.as_mut() {
+        Some((at, left_out)) if at.elapsed() < Duration::from_secs(1) => {
+            *left_out += 1;
+            return;
+        }
+        Some((_, left_out)) => *left_out,
+        None => 0,
+    };
+    *last = Some((Instant::now(), 0));
+    drop(last);
+    let more = match left_out {
+        0 => String::new(),
+        n => format!(" ({n} more like it not logged)"),
+    };
+    eprintln!(
+        "TLS connection from {} failed: {why}{more}",
+        show_addr(&peer)
+    );
+}
+
+/// Tells the client the connection ends here (without it, TLS clients
+/// report a truncated stream), after what is still to be sent.
+async fn close_tls(mut stream: TlsStream) {
+    let _ = tokio::time::timeout(TLS_CLOSE_TIMEOUT, stream.shutdown()).await;
+}
+
 /// Writes `buf`, giving up if the connection is killed meanwhile (a peer
 /// that stops reading would otherwise block the write forever). A call to
 /// hand the connection over (upgrade) lets the write finish.
@@ -556,6 +633,17 @@ async fn write_unless_killed<W: AsyncWrite + Unpin>(
                 writer.write_all(&buf[written..]).await?;
                 written = buf.len();
             }
+        }
+    }
+    // TLS may still hold encrypted bytes; the other sockets hold none.
+    tokio::select! {
+        biased;
+        flushed = writer.flush() => flushed?,
+        () = kill.notified() => {
+            if info.is_killed() || !info.is_handing_over() {
+                return Ok(false);
+            }
+            writer.flush().await?;
         }
     }
     Ok(true)
@@ -600,7 +688,7 @@ impl Drop for Connected {
 }
 
 async fn handle_connection(
-    mut conn: Conn,
+    conn: Conn,
     db: Db,
     session: Option<crate::upgrade::Session>,
 ) -> io::Result<()> {
@@ -611,7 +699,7 @@ async fn handle_connection(
     let stats = db.stats();
     stats.connections_received.fetch_add(1, Ordering::Relaxed);
     let peer_ip = match &conn {
-        Conn::Tcp(_, peer) => Some(peer.ip()),
+        Conn::Tcp(_, peer) | Conn::Tls(_, peer) => Some(peer.ip()),
         #[cfg(unix)]
         Conn::Unix(..) => None,
     };
@@ -619,32 +707,55 @@ async fn handle_connection(
     let refused = session.is_none().then(|| refusal(live, peer_ip, connected));
     if let Some(Some(reply)) = refused {
         stats.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        let _ = match &mut conn {
-            Conn::Tcp(s, _) => s.write_all(reply.as_bytes()).await,
+        let _ = match conn {
+            Conn::Tcp(mut s, _) => s.write_all(reply.as_bytes()).await,
+            // No handshake for a client there is no room for.
+            Conn::Tls(..) if reply != DENIED => Ok(()),
+            Conn::Tls(s, peer) => {
+                if let Some(mut s) = handshake(s, peer, &db).await {
+                    let _ = s.write_all(reply.as_bytes()).await;
+                    close_tls(s).await;
+                }
+                Ok(())
+            }
             #[cfg(unix)]
-            Conn::Unix(s, _) => s.write_all(reply.as_bytes()).await,
+            Conn::Unix(mut s, _) => s.write_all(reply.as_bytes()).await,
         };
         return Ok(());
     }
-    let (addr, laddr) = match &conn {
-        Conn::Tcp(s, peer) => (
+    let conn = match conn {
+        Conn::Tls(s, peer) => match handshake(s, peer, &db).await {
+            Some(s) => Ready::Tls(Box::new(s), peer),
+            None => return Ok(()),
+        },
+        Conn::Tcp(s, peer) => Ready::Tcp(s, peer),
+        #[cfg(unix)]
+        Conn::Unix(s, path) => Ready::Unix(s, path),
+    };
+    let tcp_addrs = |s: &TcpStream, peer| {
+        (
             show_addr(peer),
             s.local_addr().map(|a| show_addr(&a)).unwrap_or_default(),
-        ),
+        )
+    };
+    let (addr, laddr) = match &conn {
+        Ready::Tcp(s, peer) => tcp_addrs(s, peer),
+        Ready::Tls(s, peer) => tcp_addrs(s.get_ref().0, peer),
         #[cfg(unix)]
-        Conn::Unix(_, path) => (path.to_string(), path.to_string()),
+        Ready::Unix(_, path) => (path.to_string(), path.to_string()),
     };
     #[cfg(unix)]
     let fd = match &conn {
-        Conn::Tcp(s, _) => std::os::fd::AsRawFd::as_raw_fd(s),
-        Conn::Unix(s, _) => std::os::fd::AsRawFd::as_raw_fd(s),
+        Ready::Tcp(s, _) => std::os::fd::AsRawFd::as_raw_fd(s),
+        Ready::Tls(s, _) => std::os::fd::AsRawFd::as_raw_fd(s.get_ref().0),
+        Ready::Unix(s, _) => std::os::fd::AsRawFd::as_raw_fd(s),
     } as i64;
     #[cfg(not(unix))]
     let fd = -1;
     let (mut client, inbox) = Client::connection(hub, addr, laddr, fd);
-    client.authenticated = cmd::starts_authenticated(live);
+    cmd::become_default(&mut client, live);
     #[cfg(unix)]
-    if matches!(conn, Conn::Unix(..)) {
+    if matches!(conn, Ready::Unix(..)) {
         client.info.unix_socket.store(true, Ordering::Relaxed);
     }
     let input = match session {
@@ -652,7 +763,18 @@ async fn handle_connection(
         None => Vec::new(),
     };
     let (result, stream) = match conn {
-        Conn::Tcp(s, _) => {
+        Ready::Tls(s, _) => {
+            let (mut reader, mut writer) = tokio::io::split(*s);
+            let result =
+                serve_client(&mut reader, &mut writer, &db, &mut client, inbox, input).await;
+            if result.is_ok() {
+                close_tls(reader.unsplit(writer)).await;
+            }
+            // The session's keys can't go to the new process in an
+            // upgrade: the client connects again.
+            (result, None)
+        }
+        Ready::Tcp(s, _) => {
             let (mut reader, mut writer) = s.into_split();
             let result =
                 serve_client(&mut reader, &mut writer, &db, &mut client, inbox, input).await;
@@ -668,7 +790,7 @@ async fn handle_connection(
             (result, stream)
         }
         #[cfg(unix)]
-        Conn::Unix(s, _) => {
+        Ready::Unix(s, _) => {
             let (mut reader, mut writer) = s.into_split();
             let result =
                 serve_client(&mut reader, &mut writer, &db, &mut client, inbox, input).await;
@@ -706,6 +828,14 @@ async fn handle_connection(
     // Drop the client's watches and any open transaction.
     cmd::disconnect(&db, &mut client);
     result.map(|_| ())
+}
+
+/// A connection ready for commands.
+enum Ready {
+    Tcp(TcpStream, std::net::SocketAddr),
+    Tls(Box<TlsStream>, std::net::SocketAddr),
+    #[cfg(unix)]
+    Unix(UnixStream, Arc<str>),
 }
 
 /// A connection's socket on its way to the new process.
@@ -753,6 +883,10 @@ where
     // A handed-over connection may arrive with commands to run.
     let mut pending = !input.is_empty();
     loop {
+        if client.info.is_killed() {
+            // Before running what a handed-over connection brought along.
+            return Ok(Ended::Closed);
+        }
         if client.info.is_handing_over() {
             // Messages queued before writes were paused go out first.
             while let Some(msg) = inbox.try_recv() {

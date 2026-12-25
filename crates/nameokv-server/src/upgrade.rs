@@ -113,6 +113,8 @@ pub struct Session {
     pub unix: bool,
     pub db: usize,
     pub authenticated: bool,
+    /// The ACL user's name.
+    pub user: Vec<u8>,
     pub resp3: bool,
     pub name: Option<Vec<u8>>,
     pub lib_name: Option<Vec<u8>>,
@@ -130,11 +132,20 @@ pub struct Session {
     pub input: Vec<u8>,
 }
 
+/// Version 1 has no user (0.2.0): the default one. It is still what is
+/// sent for that user, so 0.2.0 can take the connection.
 const SESSION_VERSION: u8 = 1;
+/// Version 2 ends with the user's name.
+const SESSION_WITH_USER: u8 = 2;
 
 impl Session {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![SESSION_VERSION];
+        let with_user = !self.user.is_empty() && self.user != crate::acl::DEFAULT_USER;
+        let mut out = vec![if with_user {
+            SESSION_WITH_USER
+        } else {
+            SESSION_VERSION
+        }];
         let flags = u8::from(self.unix)
             | u8::from(self.authenticated) << 1
             | u8::from(self.resp3) << 2
@@ -165,12 +176,16 @@ impl Session {
         put_list(&mut out, &self.channels);
         put_list(&mut out, &self.patterns);
         put_bytes(&mut out, &self.input);
+        if with_user {
+            put_bytes(&mut out, &self.user);
+        }
         out
     }
 
     pub fn decode(buf: &[u8]) -> Option<Session> {
         let mut r = Reader { buf };
-        if r.u8()? != SESSION_VERSION {
+        let version = r.u8()?;
+        if !matches!(version, SESSION_VERSION | SESSION_WITH_USER) {
             return None;
         }
         let flags = r.u8()?;
@@ -204,6 +219,11 @@ impl Session {
         s.channels = r.list()?;
         s.patterns = r.list()?;
         s.input = r.bytes()?;
+        s.user = if version == SESSION_WITH_USER {
+            r.bytes()?
+        } else {
+            crate::acl::DEFAULT_USER.to_vec()
+        };
         r.buf.is_empty().then_some(s)
     }
 }
@@ -887,6 +907,7 @@ mod tests {
             unix: true,
             db: 7,
             authenticated: true,
+            user: b"bob".to_vec(),
             resp3: true,
             name: Some(b"worker".to_vec()),
             lib_name: None,
@@ -903,8 +924,13 @@ mod tests {
         assert_eq!(Session::decode(&s.encode()), Some(s.clone()));
         assert_eq!(
             Session::decode(&Session::default().encode()),
-            Some(Session::default())
+            Some(Session {
+                user: b"default".to_vec(),
+                ..Session::default()
+            })
         );
+        // The default user's connections can go to a 0.2.0 server.
+        assert_eq!(Session::default().encode()[0], SESSION_VERSION);
         let bytes = s.encode();
         assert_eq!(Session::decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(Session::decode(&[9]), None);

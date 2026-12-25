@@ -58,13 +58,28 @@ after the file. Supported directives:
   hz <n>                   background task frequency (default 10)
   slowlog-log-slower-than <us>, slowlog-max-len <n>  (default 10000, 128)
   notify-keyspace-events <flags>  publish key changes, e.g. Ex (default off)
+  tls-port <port>          TCP port for TLS connections (default 0 = none);
+                           with port 0, only TLS
+  tls-cert-file <path>, tls-key-file <path>
+                           the server's certificate (chain) and key, PEM
+  tls-auth-clients <how>   whether clients need a certificate: yes (default),
+                           no, or optional
+  tls-ca-cert-file <path>, tls-ca-cert-dir <path>
+                           authorities that sign the clients' certificates
+  tls-protocols <list>     \"TLSv1.2 TLSv1.3\" (default both)
+  tls-ciphersuites <list>  TLS 1.3 cipher suites, : between them (default all)
+  user <name> <rule> ...   an ACL user, e.g. user app on >secret ~app:* +@all
+  aclfile <path>           keep the ACL users in this file instead
+  acl-pubsub-default <d>   channels of new users: resetchannels (default) or
+                           allchannels
+  acllog-max-len <n>       entries kept by ACL LOG (default 128)
   pidfile <path>           write the process id here (default none)
   logfile <path>           log here instead of standard error
   include <path>           read another config file (a * matches several)
 
 Other directives of the reference server are accepted and ignored; those
-NameoKV can't honour (rename-command, user, aclfile, tls-port,
-replicaof, cluster-enabled yes, daemonize yes) stop startup with an error.
+NameoKV can't honour (rename-command, replicaof, cluster-enabled yes,
+daemonize yes, tls-key-file-pass) stop startup with an error.
 
   --version                print version
   --help                   print this help";
@@ -395,11 +410,36 @@ async fn main() -> ExitCode {
             }
         }
     };
+    // Read before anything else starts: a wrong certificate path stops it.
+    let mut tls_config = None;
+    let tls = if cfg.tls_port == 0 {
+        Vec::new()
+    } else {
+        match cfg.tls.build() {
+            Ok(config) => tls_config = Some(config),
+            Err(msg) => {
+                eprintln!("could not set up TLS: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+        match listen(&cfg.bind, cfg.tls_port, &mut inherited).await {
+            Ok(listeners) => listeners,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     let loopback_only = tcp
         .iter()
+        .chain(&tls)
         .all(|(_, l)| l.local_addr().is_ok_and(|a| a.ip().is_loopback()));
     let mut shown: Vec<String> = tcp.iter().map(|(shown, _)| shown.clone()).collect();
     let mut listeners: Vec<Listener> = tcp.into_iter().map(|(_, l)| Listener::Tcp(l)).collect();
+    for (at, l) in tls {
+        shown.push(format!("{at} (TLS)"));
+        listeners.push(Listener::Tls(l));
+    }
     if let Some(path) = &cfg.unixsocket {
         match listen_unix(
             path,
@@ -423,7 +463,9 @@ async fn main() -> ExitCode {
         }
     }
     if listeners.is_empty() {
-        eprintln!("Configured to not listen anywhere (port 0 and no unixsocket), exiting.");
+        eprintln!(
+            "Configured to not listen anywhere (port 0, no tls-port and no unixsocket), exiting."
+        );
         return ExitCode::FAILURE;
     }
     #[cfg(unix)]
@@ -449,6 +491,9 @@ async fn main() -> ExitCode {
     let threads = connection_threads(cfg.connection_threads);
     let unixsocket = cfg.unixsocket.clone();
     let db = Db::with_config(cfg);
+    if let Some(config) = tls_config {
+        db.persistence().live.tls().install(config);
+    }
 
     // Refuse to start on data we can't read rather than silently starting
     // empty and overwriting it later.
@@ -485,7 +530,16 @@ async fn main() -> ExitCode {
     if let Some(path) = &cfg.pidfile {
         write_pidfile(path);
     }
-    if cfg.requirepass.is_none() {
+    let live = &db.persistence().live;
+    for user in live.acl().all() {
+        if !user.rules().enabled {
+            eprintln!(
+                "ACL: user '{}' is off and can't log in",
+                String::from_utf8_lossy(&user.name)
+            );
+        }
+    }
+    if !live.has_password() {
         if cfg.protected_mode {
             if !loopback_only {
                 eprintln!(
