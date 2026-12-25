@@ -1149,8 +1149,11 @@ tagged.
    key exchange and rustls deprecates it).
 3. [x] `XREADGROUP` with a group called `streams` (dropped the connection,
    seen in 0.2.0).
-4. [ ] The 48-hour soak on hizir, as for 0.2.0. `scripts/soak.py` knows
-   neither users nor TLS yet: decide whether it should.
+4. [ ] The 48-hour soak on hizir, as for 0.2.0, started 2026-12-25 on the
+   server code of `41e19e7` (release run 51804710840), with an upgrade in
+   place every 12 hours: rare enough that each process runs long enough to
+   show a leak. `scripts/soak.py` now has two workers over TLS as an ACL
+   user, too.
 5. [ ] Tag, then the rollout below by `systemctl reload`.
 
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for

@@ -38,9 +38,17 @@ the same binary. Every client keeps its connection, so an upgrade that drops
 one or loses a write fails the soak like any other error; so does one that
 doesn't take over within two minutes.
 
+Two more workers run the same mix over TLS, as an ACL user who may use only
+the workload's own keys, channels and harmless commands, and check that a
+key outside them is refused. The certificate is read again at every sample
+(`CONFIG SET tls-cert-file`), as after a renewal. An upgrade closes TLS
+connections by design, so these workers may lose theirs then and reconnect;
+at any other time a lost connection fails the soak. `--tls-workers 0` leaves
+them out.
+
 The server publishes keyspace notifications (`KEA`) and a client listens to
 the expired and evicted events. Needs redis-py, RQ and pyredisrpc
-(compat/python/requirements.txt).
+(compat/python/requirements.txt), and openssl to make the certificate.
 """
 
 import argparse
@@ -60,6 +68,24 @@ import redis
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # for `python -I`
 
 KEYS = 20000
+
+# The TLS workers' user: what the workload uses, nothing else.
+ACL_USER, ACL_PASSWORD = "soak", "soak-password"
+ACL_FILE = "\n".join((
+    "user default on nopass ~* &* +@all",
+    f"user {ACL_USER} on >{ACL_PASSWORD} " + " ".join(f"~{k}:*" for k in (
+        "str", "hash", "list", "set", "zset", "lua", "ctr", "hll", "bits", "bq",
+        "stream", "bstream", "gstream", "rq:results"))
+    + " &chan:* +@all -@admin -@dangerous",
+)) + "\n"
+
+
+class Handover:
+    """When TLS connections may be lost: during an upgrade and shortly after."""
+
+    def __init__(self):
+        self.until = 0.0
+        self.lost = 0  # connections lost to upgrades, over all TLS workers
 
 
 def free_port():
@@ -159,15 +185,41 @@ def rss_kb(pid):
     return int(out.stdout.strip() or 0)
 
 
-def worker(port, stop, errors, seed):
+def make_certificate(data):
+    cert, key = os.path.join(data, "tls.crt"), os.path.join(data, "tls.key")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
+                    "-subj", "/CN=nameokv-soak", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-addext", "keyUsage=critical,digitalSignature,keyCertSign",
+                    "-keyout", key, "-out", cert], check=True, capture_output=True)
+    return cert, key
+
+
+def tls_options(port, cert):
+    # No retries: a lost connection has to show.
+    return {"port": port, "ssl": True, "ssl_ca_certs": cert, "username": ACL_USER,
+            "password": ACL_PASSWORD, "retry": redis.retry.Retry(redis.backoff.NoBackoff(), 0)}
+
+
+def worker(options, stop, errors, seed, handover=None):
+    """`options`: how to connect. `handover`: set for a TLS worker."""
     rnd = random.Random(seed)
-    r = redis.Redis(host="127.0.0.1", port=port, protocol=2)
+    r = redis.Redis(host="127.0.0.1", protocol=2, **options)
     script = r.register_script(
         "local v = redis.call('incr', KEYS[1]) redis.call('expire', KEYS[1], 30) return v"
     )
     ops = 0
     while not stop.is_set():
         try:
+            if handover and rnd.random() < 0.01:
+                try:
+                    r.get("forbidden:key")
+                    errors.append("the ACL user could read a key outside its patterns")
+                    return
+                except redis.exceptions.NoPermissionError:
+                    pass
+                if r.acl_whoami() not in (ACL_USER, ACL_USER.encode()):
+                    errors.append("a TLS connection isn't the ACL user it logged in as")
+                    return
             k = rnd.randrange(KEYS)
             op = rnd.randrange(21)
             if op == 0:
@@ -219,7 +271,7 @@ def worker(port, stop, errors, seed):
                 r.setbit(f"bits:{k % 100}", rnd.randrange(8000), 1)
                 r.expire(f"bits:{k % 100}", 600)
             elif op == 14:
-                c = redis.Redis(host="127.0.0.1", port=port, protocol=2)
+                c = redis.Redis(host="127.0.0.1", protocol=2, **options)
                 c.client_setname(f"short-{k}")
                 c.ping()
                 c.close()
@@ -296,7 +348,11 @@ def worker(port, stop, errors, seed):
                 r.xrevrange(key, "+", "-", count=1)
             ops += 1
         except redis.ConnectionError as e:
-            errors.append(f"connection error: {e}")
+            if handover and time.time() < handover.until:
+                handover.lost += 1
+                time.sleep(0.05)
+                continue
+            errors.append(f"{'TLS ' if handover else ''}connection error: {e}")
             return
         except redis.ResponseError as e:
             errors.append(f"unexpected error reply: {e}")
@@ -407,6 +463,8 @@ def main():
     ap.add_argument("--hours", type=float, default=0.25)
     ap.add_argument("--bin", default="target/release/nameokv-server")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--tls-workers", type=int, default=2,
+                    help="more workers, over TLS as an ACL user (0: none)")
     ap.add_argument("--sample", type=float, default=0, help="seconds between samples")
     ap.add_argument("--max-growth", type=float, default=10.0, help="percent")
     ap.add_argument("--rq-jobs", type=int, default=None,
@@ -422,11 +480,23 @@ def main():
     port = free_port()
     data = tempfile.mkdtemp(prefix="nameokv-soak-")
 
+    extra = []
+    if args.tls_workers:
+        tls_port = free_port()
+        while tls_port == port:
+            tls_port = free_port()
+        cert, key = make_certificate(data)
+        acl = os.path.join(data, "users.acl")
+        with open(acl, "w") as f:
+            f.write(ACL_FILE)
+        extra = ["--tls-port", str(tls_port), "--tls-cert-file", cert, "--tls-key-file", key,
+                 "--tls-auth-clients", "no", "--aclfile", acl]
+
     def start_server(appendonly, log):
         p = subprocess.Popen(
             [args.bin, "--port", str(port), "--dir", data, "--save", "",
              "--appendonly", appendonly, "--auto-aof-rewrite-percentage", "100",
-             "--auto-aof-rewrite-min-size", "16mb", "--notify-keyspace-events", "KEA"],
+             "--auto-aof-rewrite-min-size", "16mb", "--notify-keyspace-events", "KEA", *extra],
             stdout=open(os.path.join(data, log), "w"), stderr=subprocess.STDOUT,
         )
         p = Server(p)
@@ -444,7 +514,12 @@ def main():
 
     stop = threading.Event()
     errors = []
-    threads = [threading.Thread(target=worker, args=(port, stop, errors, i)) for i in range(args.workers)]
+    handover = Handover()
+    threads = [threading.Thread(target=worker, args=({"port": port}, stop, errors, i))
+               for i in range(args.workers)]
+    threads += [threading.Thread(target=worker, args=(tls_options(tls_port, cert), stop, errors,
+                                                      args.workers + i, handover))
+                for i in range(args.tls_workers)]
     threads.append(threading.Thread(target=subscriber, args=(port, stop)))
     for t in threads:
         t.start()
@@ -484,11 +559,15 @@ def main():
         s = (time.time() - start, rss_kb(server.pid), info["used_memory"], r.dbsize())
         samples.append(s)
         print(f"{s[0]:8.0f}s rss={s[1] / 1024:7.1f}MB used={s[2] / 2**20:7.1f}MB keys={s[3]}", flush=True)
+        if args.tls_workers:
+            r.config_set("tls-cert-file", cert)
         if time.time() - last_save > 600:
             r.bgsave()
             last_save = time.time()
         if args.upgrade_every and time.time() - last_upgrade > args.upgrade_every * 60:
+            handover.until = float("inf")
             took, failed = server.upgrade(port)
+            handover.until = time.time() + 15
             last_upgrade = time.time()
             if failed:
                 failed = f"upgrade {len(upgrades) + 1}: {failed}"
@@ -526,6 +605,8 @@ def main():
     print(f"{ops} operations in {time.time() - start:.0f}s")
     if upgrades:
         print(f"{len(upgrades)} upgrades in place, {min(upgrades):.2f}-{max(upgrades):.2f}s each")
+        if args.tls_workers:
+            print(f"{handover.lost} TLS connection errors, all during upgrades")
     if failed:
         print(f"soak FAILED: {failed}")
         sys.exit(1)
