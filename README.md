@@ -61,9 +61,9 @@ musl and mimalloc, no dependencies) and macOS binaries (Apple Silicon and
 Intel), with `SHA256SUMS`:
 
 ```bash
-curl -LO https://github.com/nameocean/nameokv/releases/download/v0.2.0/nameokv-0.2.0-x86_64-unknown-linux-musl.tar.gz
-tar xzf nameokv-0.2.0-x86_64-unknown-linux-musl.tar.gz
-./nameokv-0.2.0-x86_64-unknown-linux-musl/nameokv-server --version
+curl -LO https://github.com/nameocean/nameokv/releases/download/v0.3.0/nameokv-0.3.0-x86_64-unknown-linux-musl.tar.gz
+tar xzf nameokv-0.3.0-x86_64-unknown-linux-musl.tar.gz
+./nameokv-0.3.0-x86_64-unknown-linux-musl/nameokv-server --version
 ```
 
 **Homebrew** (macOS and Linux; Homebrew 7 asks you to trust a tap's formula
@@ -279,7 +279,7 @@ Not yet: sharded pub/sub (`SSUBSCRIBE`/`SPUBLISH`).
 - Command statistics count execution time with the command's locks held, and calls refused before running (wrong arity, `NOAUTH`, `OOM`, ...) as rejected, like the reference server. `SLOWLOG GET|LEN|RESET` records slow commands (`slowlog-log-slower-than`, `slowlog-max-len`).
 - `CONFIG SET` changes `maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `timeout`, `maxclients`, `protected-mode`, `requirepass`, `tls-*` (except the port), `acl-pubsub-default`, `acllog-max-len`, `busy-reply-threshold` (`lua-time-limit`), `save`, `appendfsync`, `slowlog-*` and `hz` at runtime; every pair is validated before any is applied. Listen address, data paths and `databases` are immutable. `CONFIG RESETSTAT` resets the counters; `CONFIG REWRITE` updates the config file (an error when the server started without one).
 
-## Supported commands (v0.2)
+## Supported commands (v0.3)
 
 Every command of the reference server, with what NameoKV does with it: [docs/commands.md](docs/commands.md).
 
@@ -332,10 +332,10 @@ Every push runs real client libraries against a release build, through their own
 - [x] Unix socket, newer RDB files (Redis 7.4-8.12, Valkey 9), keyspace notifications (0.1.2)
 - [x] `unixsocketgroup`, `LCS`, `DELEX`, `DIGEST`, `MSETEX`, a full 24-hour soak (0.1.3)
 - [x] Hash field TTLs (`HEXPIRE`, ...), less memory per key with a TTL, `SORT`, `GEO*`, upgrades without downtime (0.2.0)
+- [x] ACL users, TLS (0.3.0)
 
 Next, in this order ([details](TODO.md#next-releases-decided-2026-12-15)):
 
-- [x] 0.3: TLS, ACL users (on `main`, not released yet)
 - [ ] 0.4: replication, starting as a replica of Redis or Valkey
 - [ ] Later: client-side caching (`CLIENT TRACKING`), cluster mode
 

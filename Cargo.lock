@@ -350,11 +350,11 @@ dependencies = [
 
 [[package]]
 name = "nameokv-protocol"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "nameokv-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "foldhash",
