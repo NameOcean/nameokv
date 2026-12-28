@@ -8,10 +8,12 @@
 //! one end of a control socket:
 //!
 //! 1. The new process reads its config, takes the listening sockets it
-//!    still needs and says `Ready`. Until then nothing has changed; if it
+//!    still needs and says `Ready`, with the optional messages it knows
+//!    (`Script`; none from 0.3.0 and older). Until then nothing has changed; if it
 //!    fails or exits, the old one carries on as before.
 //! 2. The old one stops accepting, pauses writes (reads go on), waits for
-//!    the commands running to finish, writes a snapshot and sends its path
+//!    the commands running to finish, sends the cached Lua scripts
+//!    (`Script`, one each), writes a snapshot and sends its path
 //!    (`Data`): `dbfilename` when snapshots are on (the save counts), a
 //!    temporary file otherwise.
 //! 3. The new one loads it, opens the AOF without replaying it (it holds
@@ -254,6 +256,35 @@ fn put_list(out: &mut Vec<u8>, items: &[Vec<u8>]) {
     }
 }
 
+/// A cached script as the `Script` message carries it.
+#[cfg(unix)]
+fn encode_script(s: &crate::script::Exported) -> Vec<u8> {
+    let flags = u8::from(s.from_eval)
+        | u8::from(s.flags.shebang) << 1
+        | u8::from(s.flags.no_writes) << 2
+        | u8::from(s.flags.allow_oom) << 3;
+    let mut out = vec![flags];
+    put_bytes(&mut out, s.sha.as_bytes());
+    put_bytes(&mut out, &s.source);
+    out
+}
+
+#[cfg(unix)]
+fn decode_script(buf: &[u8]) -> Option<crate::script::Exported> {
+    let mut r = Reader { buf };
+    let flags = r.u8()?;
+    Some(crate::script::Exported {
+        sha: String::from_utf8(r.bytes()?).ok()?,
+        source: r.bytes()?,
+        flags: crate::script::Flags {
+            shebang: flags & 2 != 0,
+            no_writes: flags & 4 != 0,
+            allow_oom: flags & 8 != 0,
+        },
+        from_eval: flags & 1 != 0,
+    })
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
 }
@@ -367,6 +398,7 @@ mod unix {
 
     // Control messages.
     const READY: u8 = b'R';
+    const SCRIPT: u8 = b'S';
     const DATA: u8 = b'D';
     const LOADED: u8 = b'L';
     const CONN: u8 = b'C';
@@ -460,15 +492,15 @@ mod unix {
         };
 
         let _ = ctl.set_read_timeout(Some(READY_TIMEOUT));
-        match recv(&mut ctl) {
-            Ok(Some((READY, _, _))) => {}
+        let takes_scripts = match recv(&mut ctl) {
+            Ok(Some((READY, knows, _))) => knows.contains(&SCRIPT),
             Ok(_) | Err(_) => {
                 return give_up(
                     &mut child,
                     "the new process did not get ready (its log says why)".into(),
                 );
             }
-        }
+        };
         let _ = ctl.set_read_timeout(None);
 
         // From here clients wait (writes and new connections) rather than
@@ -477,15 +509,23 @@ mod unix {
         state.accepting.send_replace(false);
         hub.clients.pause(
             Duration::from_secs(10 * 365 * 86400),
-            crate::clients::PauseMode::Write,
+            crate::clients::PauseMode::Upgrade,
         );
         let resume = || {
-            hub.clients.unpause();
+            hub.clients.end_upgrade();
             state.accepting.send_replace(true);
         };
         // Batches that passed the pause check before it was set finish.
         drop(state.gate.write());
         let start = Instant::now();
+        if takes_scripts {
+            for s in db.scripting().export() {
+                if let Err(err) = send(&mut ctl, SCRIPT, &super::encode_script(&s), None) {
+                    resume();
+                    return give_up(&mut child, format!("could not send the scripts: {err}"));
+                }
+            }
+        }
         while p.bgsave_in_progress.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -678,10 +718,20 @@ mod unix {
         /// Says it is ready, then loads the data the old process saves.
         pub fn load(&mut self, db: &Db) -> Result<StartupReport, String> {
             let gone = |e: io::Error| format!("upgrade: lost the old process: {e}");
-            send(&mut self.ctl, READY, &[], None).map_err(gone)?;
-            let msg = match recv(&mut self.ctl).map_err(gone)? {
-                Some((DATA, msg, _)) if !msg.is_empty() => msg,
-                _ => return Err("upgrade: the old process gave up".into()),
+            send(&mut self.ctl, READY, &[SCRIPT], None).map_err(gone)?;
+            let mut scripts = 0usize;
+            let msg = loop {
+                match recv(&mut self.ctl).map_err(gone)? {
+                    Some((SCRIPT, msg, _)) => {
+                        // One it can't read is only missing from the cache.
+                        if let Some(s) = super::decode_script(&msg) {
+                            db.scripting().import(s);
+                            scripts += 1;
+                        }
+                    }
+                    Some((DATA, msg, _)) if !msg.is_empty() => break msg,
+                    _ => return Err("upgrade: the old process gave up".into()),
+                }
             };
             let temporary = msg[0] == 1;
             // SAFETY: the bytes came from `as_encoded_bytes` of the same
@@ -702,6 +752,11 @@ mod unix {
                 stats.keys,
                 start.elapsed().as_millis()
             ));
+            if scripts > 0 {
+                report
+                    .lines
+                    .push(format!("upgrade: {scripts} cached scripts came along"));
+            }
             persist::adopt(db, ks, &mut report)?;
             send(&mut self.ctl, LOADED, &[], None).map_err(gone)?;
             Ok(report)
@@ -934,5 +989,25 @@ mod tests {
         let bytes = s.encode();
         assert_eq!(Session::decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(Session::decode(&[9]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_round_trip() {
+        for from_eval in [false, true] {
+            let s = crate::script::Exported {
+                sha: "e0e1f9fabfc9d4800c877a703b823ac0578ff8db".into(),
+                source: b"\nreturn '\xff'".to_vec(),
+                flags: crate::script::Flags {
+                    shebang: true,
+                    no_writes: !from_eval,
+                    allow_oom: from_eval,
+                },
+                from_eval,
+            };
+            let bytes = encode_script(&s);
+            assert_eq!(decode_script(&bytes), Some(s));
+            assert_eq!(decode_script(&bytes[..bytes.len() - 1]), None);
+        }
     }
 }

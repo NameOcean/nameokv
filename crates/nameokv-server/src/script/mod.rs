@@ -296,6 +296,16 @@ struct Cached {
     from_eval: bool,
 }
 
+/// A cached script on its way to another process (an upgrade).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exported {
+    pub sha: String,
+    /// As [`Script::source`].
+    pub source: Vec<u8>,
+    pub flags: Flags,
+    pub from_eval: bool,
+}
+
 #[derive(Default)]
 struct Cache {
     scripts: HashMap<String, Cached>,
@@ -410,6 +420,37 @@ impl Engine {
                 st.prune();
             }
         }
+    }
+
+    /// Every cached script; those from `EVAL` oldest first.
+    pub fn export(&self) -> Vec<Exported> {
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        let loaded = cache.scripts.iter().filter(|(_, c)| !c.from_eval);
+        let evaled = cache
+            .eval_order
+            .iter()
+            .filter_map(|sha| cache.scripts.get_key_value(sha));
+        loaded
+            .chain(evaled)
+            .map(|(sha, c)| Exported {
+                sha: sha.clone(),
+                source: c.script.source.clone(),
+                flags: c.script.flags,
+                from_eval: c.from_eval,
+            })
+            .collect()
+    }
+
+    /// Caches a script another process exported. States compile it when
+    /// it first runs.
+    pub fn import(&self, s: Exported) {
+        let script = Arc::new(Script {
+            source: s.source,
+            flags: s.flags,
+            alive: AtomicBool::new(true),
+            exclusive: AtomicBool::new(false),
+        });
+        self.insert(&s.sha, script, s.from_eval);
     }
 
     /// The cached script `sha` (lowercase).
@@ -710,6 +751,37 @@ mod tests {
         script.set_needs_exclusive();
         a.load(&engine, b"return 1", true).unwrap();
         assert_eq!(engine.needs_exclusive(&sha), Some(false));
+    }
+
+    #[test]
+    fn exported_scripts_run_in_another_engine() {
+        let old = Engine::new(Arc::new(Controls::new(2)));
+        let body = b"#!lua flags=no-writes\nreturn 7";
+        let loaded = old.load(body).unwrap();
+        let evaled: Vec<String> = {
+            let mut st = old.acquire();
+            (0..EVAL_CACHE)
+                .map(|i| {
+                    let body = format!("return {i}");
+                    st.load(&old, body.as_bytes(), true).unwrap().0
+                })
+                .collect()
+        };
+        let new = Engine::new(Arc::new(Controls::new(2)));
+        for s in old.export() {
+            new.import(s);
+        }
+        assert!(evaled.iter().all(|sha| new.exists(sha.as_bytes())));
+        let mut st = new.acquire();
+        let (script, f) = st.get(&new, &loaded).unwrap();
+        assert!(script.flags.shebang && script.flags.no_writes);
+        assert_eq!(f.call::<i64>(()).unwrap(), 7);
+        // The same SHA1 as if loaded here, and the oldest EVAL one goes
+        // first.
+        assert_eq!(st.load(&new, body, false).unwrap().0, loaded);
+        st.load(&new, b"return 'more'", true).unwrap();
+        assert!(!new.exists(evaled[0].as_bytes()));
+        assert!(new.exists(evaled[1].as_bytes()) && new.exists(loaded.as_bytes()));
     }
 
     #[test]

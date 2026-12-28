@@ -250,6 +250,9 @@ pub enum PauseMode {
     /// Commands that may change data (and `EVAL`, `PUBLISH`, ...).
     Write,
     All,
+    /// An upgrade in place: what `Write` holds, and changes to the script
+    /// cache. Clients can't lift it.
+    Upgrade,
 }
 
 struct Pause {
@@ -290,7 +293,8 @@ impl Registry {
         lock(&self.clients).values().filter(|c| pred(c)).count()
     }
 
-    /// `CLIENT PAUSE`: a later end wins; the mode is the new one.
+    /// `CLIENT PAUSE`: a later end wins; the mode is the new one, except
+    /// that an upgrade's stays.
     pub fn pause(&self, d: Duration, mode: PauseMode) {
         let until = crate::clock::deadline_in(d);
         let mut p = lock(&self.pause);
@@ -298,12 +302,33 @@ impl Registry {
             Some(old) if old.until > until => old.until,
             _ => until,
         };
+        let mode = match &*p {
+            Some(p) if p.mode == PauseMode::Upgrade => PauseMode::Upgrade,
+            _ => mode,
+        };
         *p = Some(Pause { until, mode });
         self.paused.store(true, Ordering::Release);
     }
 
+    /// `CLIENT UNPAUSE`. An upgrade's pause stays: a write let through now
+    /// would be missing in the new process.
     pub fn unpause(&self) {
+        let mut p = lock(&self.pause);
+        if p.as_ref().is_some_and(|p| p.mode == PauseMode::Upgrade) {
+            return;
+        }
+        *p = None;
+        drop(p);
+        self.lifted();
+    }
+
+    /// Lifts the pause of an upgrade that was given up.
+    pub fn end_upgrade(&self) {
         *lock(&self.pause) = None;
+        self.lifted();
+    }
+
+    fn lifted(&self) {
         self.paused.store(false, Ordering::Release);
         self.unpaused.notify_waiters();
     }
@@ -356,6 +381,13 @@ mod tests {
         assert_eq!(r.paused(), None);
         r.pause(Duration::from_secs(10), PauseMode::All);
         r.unpause();
+        assert_eq!(r.paused(), None);
+        // Clients can't lift or loosen an upgrade's.
+        r.pause(Duration::from_secs(10), PauseMode::Upgrade);
+        r.pause(Duration::from_millis(1), PauseMode::Write);
+        r.unpause();
+        assert_eq!(r.paused(), Some(PauseMode::Upgrade));
+        r.end_upgrade();
         assert_eq!(r.paused(), None);
     }
 

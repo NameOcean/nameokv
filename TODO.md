@@ -1169,6 +1169,13 @@ server kept its keys; then the rest, neo last.
    connections carried over, no failed probe. New connections waited up to
    3.1 s on tto (1.1 GB), 0.9 s at 879,000 keys, 0.22 s or less elsewhere.
 
+**After v0.3.0, for the next version** (unreleased):
+- [x] Upgrades carry the Lua script cache over (the rollout showed one
+  `NOSCRIPT`, rspamd on neo2). The new process says in `Ready` that it takes
+  scripts, so upgrades from and to 0.3.0 work as before, without them
+  (tried with the real binaries both ways, 2026-12-28).
+- [x] `CLIENT UNPAUSE` can't lift an upgrade's write pause any more.
+
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for
 replication (comes with v0.4.0), handing TLS connections over in an upgrade.
 

@@ -627,6 +627,96 @@ fn acl_users_last_and_go_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Lua script cache goes over: `EVALSHA` works on open and on new
+/// connections, in `MULTI` too, and no `SCRIPT LOAD` or `SCRIPT FLUSH`
+/// answered around the upgrade is undone by it.
+#[test]
+fn cached_scripts_go_over() {
+    let dir = temp_dir("scripts");
+    let server = Server::start(&dir, &["--save", ""]);
+    let bulk = |s: &str| Reply::Bulk(Some(s.as_bytes().to_vec()));
+    let load = |c: &mut Conn, body: &str| match c.call(&["SCRIPT", "LOAD", body]) {
+        Ok(Reply::Bulk(Some(sha))) => String::from_utf8(sha).unwrap(),
+        other => panic!("SCRIPT LOAD: {other:?}"),
+    };
+    let mut c = Conn::open(server.port).unwrap();
+    let flushed = load(&mut c, "return 'flushed'");
+    assert_eq!(
+        c.call(&["SCRIPT", "FLUSH"]).unwrap(),
+        Reply::Simple("OK".into())
+    );
+    let get = load(&mut c, "return redis.call('GET', KEYS[1])");
+    let reads = "#!lua flags=no-writes\nreturn redis.call('SET', KEYS[1], 'x')";
+    let reads = load(&mut c, reads);
+    // Only seen by EVAL: its SHA1 comes from the script itself.
+    let evaled = "return redis.sha1hex(ARGV[1])";
+    let Reply::Bulk(Some(sha)) = c.call(&["EVAL", evaled, "0", evaled]).unwrap() else {
+        panic!("EVAL");
+    };
+    let evaled = String::from_utf8(sha).unwrap();
+    c.call(&["SET", "k", "v"]).unwrap();
+
+    // Another client loads scripts all along.
+    let stop = Arc::new(AtomicBool::new(false));
+    let loader = {
+        let (stop, port) = (Arc::clone(&stop), server.port);
+        thread::spawn(move || {
+            let mut c = Conn::open(port).unwrap();
+            let mut shas = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let body = format!("return {}", shas.len());
+                shas.push(load(&mut c, &body));
+                let last = shas.last().unwrap();
+                let n = shas.len() as i64 - 1;
+                assert_eq!(c.call(&["EVALSHA", last, "0"]).unwrap(), Reply::Int(n));
+                thread::sleep(Duration::from_micros(200));
+            }
+            shas
+        })
+    };
+    // Twice: the second time from a process that never compiled some.
+    for _ in 0..2 {
+        server.upgrade();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let shas = loader.join().unwrap();
+
+    let mut new = Conn::open(server.port).unwrap();
+    for c in [&mut c, &mut new] {
+        assert_eq!(c.call(&["EVALSHA", &get, "1", "k"]).unwrap(), bulk("v"));
+        assert_eq!(
+            c.call(&["EVALSHA", &evaled, "0", ""]).unwrap(),
+            bulk("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
+        // The script's flags came along.
+        let Reply::Error(e) = c.call(&["EVALSHA", &reads, "1", "k"]).unwrap() else {
+            panic!("a no-writes script wrote");
+        };
+        assert!(e.contains("read-only"), "{e}");
+        assert_eq!(
+            c.call(&["SCRIPT", "EXISTS", &flushed]).unwrap(),
+            Reply::Array(Some(vec![Reply::Int(0)]))
+        );
+        c.call(&["MULTI"]).unwrap();
+        c.call(&["EVALSHA", &get, "1", "k"]).unwrap();
+        assert_eq!(
+            c.call(&["EXEC"]).unwrap(),
+            Reply::Array(Some(vec![bulk("v")]))
+        );
+    }
+    assert!(shas.len() > 100, "{}", shas.len());
+    for (n, sha) in shas.iter().enumerate() {
+        assert_eq!(
+            new.call(&["EVALSHA", sha, "0"]).unwrap(),
+            Reply::Int(n as i64),
+            "script {n} of {}",
+            shas.len()
+        );
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A TLS session can't go to another process: its clients are closed
 /// properly between commands and find the new process when they connect
 /// again. Plain connections go over as ever.

@@ -186,13 +186,25 @@ pub fn held_by_pause(mode: crate::clients::PauseMode, args: &[Vec<u8>], client: 
     // Queued commands wait for EXEC, which is held if any of them writes.
     if client.tx.queued.is_some() {
         return name == b"EXEC"
-            && client
-                .tx
-                .queued
-                .as_ref()
-                .is_some_and(|q| q.iter().any(|c| pause_writes(&c[0].to_ascii_uppercase())));
+            && client.tx.queued.as_ref().is_some_and(|q| {
+                q.iter()
+                    .any(|c| pause_holds(mode, &c[0].to_ascii_uppercase(), c))
+            });
     }
-    pause_writes(&name)
+    pause_holds(mode, &name, args)
+}
+
+/// Whether a pause in `mode` holds the command `name` (uppercase).
+fn pause_holds(mode: crate::clients::PauseMode, name: &[u8], args: &[Vec<u8>]) -> bool {
+    // An upgrade has sent the scripts already: these run in the new
+    // process. What `EVAL_RO` adds meanwhile is lost, which the cache may
+    // do to it at any time.
+    let scripts = mode == crate::clients::PauseMode::Upgrade
+        && name == b"SCRIPT"
+        && args.get(1).is_some_and(|sub| {
+            sub.eq_ignore_ascii_case(b"LOAD") || sub.eq_ignore_ascii_case(b"FLUSH")
+        });
+    scripts || pause_writes(name)
 }
 
 fn pause_writes(name: &[u8]) -> bool {

@@ -7,6 +7,18 @@ All notable changes to NameoKV. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- An upgrade in place carries the Lua script cache over, so `EVALSHA` doesn't
+  answer `NOSCRIPT` afterwards. Both versions must have this: the upgrade from
+  0.3.0 still starts with an empty cache.
+
+### Fixed
+
+- `CLIENT UNPAUSE` (or a `CLIENT PAUSE` in another mode) during an upgrade in
+  place lifted the pause that holds writes while the data goes over: a write
+  let through then was acknowledged and missing in the new process.
+
 ## [0.3.0] - 2026-12-28
 
 ### Upgrading
