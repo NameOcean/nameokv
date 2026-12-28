@@ -1163,7 +1163,11 @@ server kept its keys; then the rest, neo last.
      the soak: the released code is the soaked one plus this check.
 5. [x] `v0.3.0` on `aaca6af` (release run 52286611427), 2026-12-28, on the
    user's word ("Yayımla"). Homebrew formula updated.
-6. [ ] The rollout above, by `systemctl reload`, one cache-only server first.
+6. [x] The rollout above, by `systemctl reload`, 2026-12-28 17:18-17:30 UTC:
+   techsciverse first, then the rest. All 18 servers have a new `MainPID`
+   with `NRestarts` 0 and `ActiveEnterTimestamp` unchanged, keys and open
+   connections carried over, no failed probe. New connections waited up to
+   3.1 s on tto (1.1 GB), 0.9 s at 879,000 keys, 0.22 s or less elsewhere.
 
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for
 replication (comes with v0.4.0), handing TLS connections over in an upgrade.
