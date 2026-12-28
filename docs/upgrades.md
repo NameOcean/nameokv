@@ -56,7 +56,9 @@ so none is lost in between.
 
 What changes for a client: `CLIENT ID` (ids start again in the new
 process), and the statistics of `INFO` and `CLIENT LIST` (connection age,
-command counts). A connection that doesn't reach a command boundary within
+command counts). The Lua script cache starts empty, as after a restart:
+`EVALSHA` answers `NOSCRIPT` until the script is sent again, which client
+libraries do by themselves outside pipelines and transactions. A connection that doesn't reach a command boundary within
 30 seconds is closed: a script that runs on, or a client that doesn't read
 its replies. If the new process dies after it has taken the data, the old
 one exits with an error so that systemd restarts the service from its files.
