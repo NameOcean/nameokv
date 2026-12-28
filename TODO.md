@@ -1140,8 +1140,8 @@ server, and check that systemd counted no restart (`NRestarts`,
 stayed (`CLIENT LIST`, RQ workers not reconnecting) and that the cache-only
 server kept its keys; then the rest, neo last.
 
-**v0.3.0: exposed to a network.** Scope done 2026-12-25 (`41e19e7`), not
-tagged.
+**v0.3.0: exposed to a network.** Scope done 2026-12-25 (`41e19e7`), tagged
+2026-12-28 (item 5).
 1. [x] ACL users (`acl.rs`, `cmd/acl.rs`), 0 differences to Redis 8.6.2 in
    `compat/diff/acl.txt` (`DRYRUN` of `SORT ... GET` is stricter here:
    it says what the command itself would).
@@ -1161,7 +1161,9 @@ tagged.
      `CLIENT KILL`) while a command came in could run that command first,
      after the kill was answered. In 0.2.0 too (`CLIENT KILL`). Fixed after
      the soak: the released code is the soaked one plus this check.
-5. [ ] Tag, then the rollout below by `systemctl reload`.
+5. [x] `v0.3.0` on `aaca6af` (release run 52286611427), 2026-12-28, on the
+   user's word ("Yayımla"). Homebrew formula updated.
+6. [ ] The rollout above, by `systemctl reload`, one cache-only server first.
 
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for
 replication (comes with v0.4.0), handing TLS connections over in an upgrade.
