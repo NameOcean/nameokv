@@ -45,6 +45,8 @@ All notable changes to NameoKV. The format follows
 - `XREADGROUP` with a group or consumer called `streams` (in any case) took
   that word for the `STREAMS` keyword, locked the wrong keys, and dropped the
   connection.
+- A connection closed by `CLIENT KILL` could still run commands that arrived
+  at the same moment. Nothing runs once the kill has been answered.
 
 ## [0.2.0] - 2026-12-24
 

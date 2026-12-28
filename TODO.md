@@ -1149,11 +1149,18 @@ tagged.
    key exchange and rustls deprecates it).
 3. [x] `XREADGROUP` with a group called `streams` (dropped the connection,
    seen in 0.2.0).
-4. [ ] The 48-hour soak on hizir, as for 0.2.0, started 2026-12-25 on the
-   server code of `41e19e7` (release run 51804710840), with an upgrade in
-   place every 12 hours: rare enough that each process runs long enough to
-   show a leak. `scripts/soak.py` now has two workers over TLS as an ACL
-   user, too.
+4. [x] The 48-hour soak on hizir of `41e19e7` (release run 51804710840),
+   with two workers over TLS as an ACL user and an upgrade in place every
+   12 hours. **Passed** 2026-12-27 (`soak-2026-12-25-155430.log`): 1.38G
+   operations, 162 RQ waves, 14,821 RPC rounds, 4 upgrades (0.33-0.46 s), 8
+   TLS connections lost, all in upgrades, AOF and RDB restarts intact.
+   `used_memory` +0.1%. RSS differs by process, without a creep:
+   2-hour medians level off near 440 MB in the second one, 385 and 365 in
+   the next two (0.2.0's soak, two workers fewer: 320-350).
+   - [x] Found by CI, not by the soak: a connection killed (`ACL DELUSER`,
+     `CLIENT KILL`) while a command came in could run that command first,
+     after the kill was answered. In 0.2.0 too (`CLIENT KILL`). Fixed after
+     the soak: the released code is the soaked one plus this check.
 5. [ ] Tag, then the rollout below by `systemctl reload`.
 
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for

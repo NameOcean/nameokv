@@ -1203,6 +1203,12 @@ fn run_commands(
     // An upgrade waits for batches that passed the pause check.
     let _batch = db.hub().upgrade.batch();
     while consumed < input.len() {
+        // Killed (CLIENT KILL, or its user deleted) as these came in: once
+        // that is answered, nothing more runs here.
+        if client.info.is_killed() {
+            after = After::Close;
+            break;
+        }
         let args = &mut buffers.0;
         match parse_command_into(&input[consumed..], args) {
             Ok(Some((other, used))) => {
@@ -1268,6 +1274,26 @@ fn run_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_killed_client_runs_nothing_more() {
+        let db = Db::new();
+        let (mut client, _inbox) =
+            Client::connection(Arc::clone(db.hub()), String::new(), String::new(), -1);
+        client.authenticated = true;
+        let run = |line: &[u8], client: &mut Client| {
+            let (mut input, mut output) = (line.to_vec(), Vec::new());
+            let mut args = ArgBuffers::default();
+            let after = run_commands(&mut input, &mut output, &mut args, &db, client);
+            (output, matches!(after, After::Close))
+        };
+        assert_eq!(
+            run(b"SET k v\r\n", &mut client),
+            (b"+OK\r\n".to_vec(), false)
+        );
+        client.info.kill();
+        assert_eq!(run(b"GET k\r\n", &mut client), (Vec::new(), true));
+    }
 
     #[test]
     fn protected_mode_and_client_limit() {
