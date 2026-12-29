@@ -36,7 +36,10 @@ this, as `systemctl reload` does (SIGUSR2, docs/upgrades.md): the running
 process hands its sockets, data and connections to a new one started from
 the same binary. Every client keeps its connection, so an upgrade that drops
 one or loses a write fails the soak like any other error; so does one that
-doesn't take over within two minutes.
+doesn't take over within two minutes. The Lua script cache has to come along
+too: one connection keeps loading new scripts during each upgrade, and every
+script loaded so far must then run by its SHA1. (The workers wouldn't notice:
+redis-py loads a missing script again by itself.)
 
 Two more workers run the same mix over TLS, as an ACL user who may use only
 the workload's own keys, channels and harmless commands, and check that a
@@ -52,6 +55,7 @@ the expired and evicted events. Needs redis-py, RQ and pyredisrpc
 """
 
 import argparse
+import hashlib
 import os
 import random
 import signal
@@ -178,6 +182,61 @@ class Server:
                 return None, f"process {old} exited ({self.returncode}) and no new one answers"
             time.sleep(0.05)
         return None, f"no new process took over from {old} in 2 minutes (see server.log)"
+
+
+class Scripts:
+    """Scripts that every upgrade has to carry over, checked with EVALSHA."""
+
+    def __init__(self, port):
+        # One connection and no retries: it has to survive the upgrades.
+        self.r = redis.Redis(host="127.0.0.1", port=port, protocol=2, socket_timeout=120,
+                             single_connection_client=True,
+                             retry=redis.retry.Retry(redis.backoff.NoBackoff(), 0))
+        self.loaded = {}  # sha -> what the script returns
+        self.add(self.r.eval)
+
+    def add(self, how):
+        n = len(self.loaded)
+        source = f"return {n}"
+        how(source, *([0] if how == self.r.eval else []))
+        self.loaded[hashlib.sha1(source.encode()).hexdigest()] = n
+
+    def during(self, upgrade):
+        """Runs `upgrade()` while loading a script every few milliseconds;
+        returns its result, or (None, a failure message)."""
+        done, failed = threading.Event(), []
+
+        def load():
+            try:
+                while not done.is_set():
+                    self.add(self.r.script_load)
+                    # Paced, as loaded scripts stay in the cache for good.
+                    done.wait(0.005)
+            except redis.RedisError as e:
+                failed.append(f"loading scripts: {type(e).__name__}: {e}")
+
+        t = threading.Thread(target=load)
+        t.start()
+        time.sleep(0.1)
+        took, why = upgrade()
+        done.set()
+        t.join()
+        why = why or next(iter(failed), None) or self.check()
+        return (None, why) if why else (took, None)
+
+    def check(self):
+        missing = 0
+        for sha, n in self.loaded.items():
+            try:
+                got = self.r.evalsha(sha, 0)
+            except redis.exceptions.NoScriptError:
+                missing += 1
+                continue
+            except redis.RedisError as e:
+                return f"EVALSHA: {type(e).__name__}: {e}"
+            if got != n:
+                return f"script {sha} returned {got!r}, not {n}"
+        return f"{missing} of {len(self.loaded)} cached scripts are gone" if missing else None
 
 
 def rss_kb(pid):
@@ -541,6 +600,7 @@ def main():
     last_save = start
     last_upgrade = start
     upgrades = []  # seconds each took
+    scripts = Scripts(port) if args.upgrade_every else None
     failed = None
     print(f"soak: {args.hours} h, port {port}, data in {data}", flush=True)
     while time.time() - start < duration:
@@ -566,7 +626,7 @@ def main():
             last_save = time.time()
         if args.upgrade_every and time.time() - last_upgrade > args.upgrade_every * 60:
             handover.until = float("inf")
-            took, failed = server.upgrade(port)
+            took, failed = scripts.during(lambda: server.upgrade(port))
             handover.until = time.time() + 15
             last_upgrade = time.time()
             if failed:
@@ -604,7 +664,8 @@ def main():
             failed = growth_check(measured, args.max_growth)
     print(f"{ops} operations in {time.time() - start:.0f}s")
     if upgrades:
-        print(f"{len(upgrades)} upgrades in place, {min(upgrades):.2f}-{max(upgrades):.2f}s each")
+        print(f"{len(upgrades)} upgrades in place, {min(upgrades):.2f}-{max(upgrades):.2f}s each; "
+              f"{len(scripts.loaded)} cached scripts came along")
         if args.tls_workers:
             print(f"{handover.lost} TLS connection errors, all during upgrades")
     if failed:
