@@ -1175,6 +1175,10 @@ server kept its keys; then the rest, neo last.
   scripts, so upgrades from and to 0.3.0 work as before, without them
   (tried with the real binaries both ways, 2026-12-28).
 - [x] `CLIENT UNPAUSE` can't lift an upgrade's write pause any more.
+- [ ] 48-hour soak on hizir of `afd4d16` (release run 52521669430), an
+  upgrade in place every 6 hours, each checked for the script cache too
+  (new in `scripts/soak.py`; 0.3.0 fails that check). Started 2026-12-29
+  12:39 UTC (`soak-2026-12-29-123915.log`).
 
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for
 replication (comes with v0.4.0), handing TLS connections over in an upgrade.
