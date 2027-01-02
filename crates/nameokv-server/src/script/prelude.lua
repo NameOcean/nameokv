@@ -14,10 +14,9 @@ local loadstring, load, xpcall, ipairs = loadstring, load, xpcall, ipairs
 local redis = {}
 function redis.error_reply(e)
   if type(e) ~= 'string' then error('wrong number or type of arguments', 0) end
-  if e:sub(1, 1) == '-' then
-    if e:find(' ', 1, true) then return {err = e:sub(2)} end
-    return {err = 'ERR ' .. e:sub(2)}
-  end
+  -- Its first word is the error code; a single word gets ERR.
+  if e:sub(1, 1) == '-' then e = e:sub(2) end
+  if e:find(' ', 1, true) then return {err = e} end
   return {err = 'ERR ' .. e}
 end
 function redis.status_reply(s)
@@ -115,6 +114,8 @@ local function handler(e)
   local kind, msg = unwrap(e)
   if kind == 'table' then
     e = {err = msg}
+  elseif kind == 'counted' then
+    e = {err = msg, ignore_error_stats_update = true}
   elseif kind == 'pos' then
     local at = where and (where.short_src .. ':' .. where.currentline .. ': ') or ''
     e = {err = 'ERR ' .. at .. msg}

@@ -289,6 +289,8 @@ pub struct State {
     pub argv: Vec<Vec<u8>>,
     pub name: Vec<u8>,
     pub undo: Vec<(Vec<u8>, Option<crate::db::Entry>)>,
+    /// What a shared-path run counts when it ends (reused too).
+    pub stats: Vec<crate::stats::Inner>,
 }
 
 struct Cached {
@@ -569,6 +571,7 @@ impl State {
             argv: Vec::new(),
             name: Vec::new(),
             undo: Vec::new(),
+            stats: Vec::new(),
         })
     }
 

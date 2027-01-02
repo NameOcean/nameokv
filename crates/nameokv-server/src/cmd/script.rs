@@ -7,9 +7,9 @@ use nameokv_protocol::Frame;
 use std::sync::Arc;
 
 use super::{
-    Args, SHARED, WRITE, aof_entries, bulk_array, command_flags, dispatch, introspect, may_write,
-    normalize_relative_expiry, note_locked_write, parse_i64, run_locked, table, touched_keys,
-    written_keys, wrote,
+    Args, SHARED, WRITE, aof_entries, bulk_array, command_flags, dispatch, inner_stats, introspect,
+    may_write, normalize_relative_expiry, note_locked_write, parse_i64, record_inner, run_locked,
+    table, touched_keys, written_keys, wrote,
 };
 use crate::db::{Db, Entry, Keys, Keyspace, Signals, StripeView, Value as DbValue};
 use crate::evict;
@@ -156,6 +156,7 @@ fn to_frame(v: &Value) -> Frame {
         Value::String(s) => Frame::Bulk(s.as_bytes().to_vec()),
         Value::Table(t) => {
             if let Ok(Value::String(e)) = t.raw_get::<Value>("err") {
+                note_if_counted(t);
                 return Frame::Error(single_line(&e.to_string_lossy()));
             }
             if let Ok(Value::String(s)) = t.raw_get::<Value>("ok") {
@@ -200,6 +201,17 @@ fn to_frame(v: &Value) -> Frame {
             Frame::Array(items)
         }
         _ => Frame::Null,
+    }
+}
+
+/// The field (the reference server's name) that marks the error table of a
+/// command the script called: the statistics have that error already, so
+/// they don't count it again if the script replies with it.
+const COUNTED: &str = "ignore_error_stats_update";
+
+fn note_if_counted(t: &Table) {
+    if matches!(t.raw_get::<Value>(COUNTED), Ok(Value::Boolean(true))) {
+        crate::stats::note_error_counted();
     }
 }
 
@@ -304,6 +316,9 @@ struct SharedRun<'a> {
     /// The writes' AOF entries, logged as one transaction when it ends.
     aof: Vec<Vec<Vec<u8>>>,
     writes: u64,
+    /// Its commands for the statistics, counted when it ends: if it moves
+    /// they run again.
+    stats: Vec<crate::stats::Inner>,
     /// The run must start over on the exclusive path: its writes have
     /// been undone and every further `redis.call` fails.
     moved: bool,
@@ -327,6 +342,7 @@ impl SharedRun<'_> {
     /// Gives up on the shared path; the caller reruns the script.
     fn moved(&mut self) {
         self.undo();
+        self.stats.clear();
         self.moved = true;
     }
 
@@ -487,7 +503,19 @@ fn call(lua: &Lua, args: MultiValue, ctx: &mut CallCtx) -> mlua::Result<Result<V
     let mut name = std::mem::take(&mut ctx.name);
     name.clear();
     name.extend(argv[0].iter().map(u8::to_ascii_uppercase));
-    let result = call_args(lua, &mut argv, &mut name, ctx);
+    let slot = introspect::command_index(&name).and_then(|i| introspect::slot_at(i, &argv));
+    let start = crate::clock::mono_ns();
+    let mut ran = false;
+    let result = call_args(lua, &mut argv, &mut name, ctx, &mut ran);
+    if let Ok(reply) = &result {
+        let error = reply.as_ref().err().map(String::as_str);
+        let nanos = crate::clock::mono_ns().saturating_sub(start);
+        let inner = inner_stats(slot, &argv, nanos, error, !ran, ctx.db);
+        match &mut ctx.target {
+            Target::Shared(run) => run.stats.push(inner),
+            Target::Locked(_) => record_inner(inner, ctx.db, ctx.client),
+        }
+    }
     ctx.argv = argv;
     ctx.name = name;
     result
@@ -498,6 +526,7 @@ fn call_args(
     argv: &mut Vec<Vec<u8>>,
     name: &mut Vec<u8>,
     ctx: &mut CallCtx,
+    ran: &mut bool,
 ) -> mlua::Result<Result<Value, String>> {
     let fail = |msg: &str| Ok(Err(msg.to_string()));
     let Some(mut index) = introspect::command_index(name) else {
@@ -535,6 +564,7 @@ fn call_args(
         }
     }
     crate::stats::count_reads(info.read_only);
+    *ran = true;
     let reply = match &mut ctx.target {
         Target::Locked(ks) => {
             if info.may_write {
@@ -574,6 +604,7 @@ fn script_error(t: &Table, sha: &str, killed: bool) -> Frame {
     let msg = if killed {
         "ERR Script killed by user with SCRIPT KILL...".to_string()
     } else {
+        note_if_counted(t);
         match t.raw_get::<Value>("err") {
             Ok(Value::String(e)) => e.to_string_lossy(),
             _ => "ERR unknown error".to_string(),
@@ -589,8 +620,8 @@ fn script_error(t: &Table, sha: &str, killed: bool) -> Frame {
 }
 
 /// What `redis.call` needs while a script runs.
-struct CallCtx<'a> {
-    target: Target<'a>,
+struct CallCtx<'a, 't> {
+    target: Target<'t>,
     db: &'a Db,
     client: &'a mut Client,
     limits: Limits,
@@ -604,7 +635,7 @@ thread_local! {
     /// The running script's context. Scripts run synchronously on the
     /// thread that called `eval`, and can't start another script, so this
     /// is set for exactly the duration of one run.
-    static ACTIVE: std::cell::Cell<*mut CallCtx<'static>> =
+    static ACTIVE: std::cell::Cell<*mut CallCtx<'static, 'static>> =
         const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
@@ -612,9 +643,9 @@ thread_local! {
 struct Active;
 
 impl Active {
-    fn set(ctx: &mut CallCtx<'_>) -> Active {
+    fn set(ctx: &mut CallCtx<'_, '_>) -> Active {
         // Raw pointers carry no lifetime; `Drop` clears it before `ctx` dies.
-        let ptr: *mut CallCtx<'static> = (ctx as *mut CallCtx<'_>).cast();
+        let ptr: *mut CallCtx<'static, 'static> = (ctx as *mut CallCtx<'_, '_>).cast();
         ACTIVE.with(|a| a.set(ptr));
         Active
     }
@@ -674,11 +705,16 @@ fn acl_check_cmd(args: MultiValue) -> mlua::Result<bool> {
 fn install_calls(lua: &Lua, redis: &Table) -> mlua::Result<()> {
     let raising = lua.create_function(|lua, args: MultiValue| match with_ctx(lua, args)? {
         Ok(v) => Ok(v),
-        Err(e) => Err(raise(Raise::Reply(e))),
+        Err(e) => Err(raise(Raise::Counted(e))),
     })?;
     let protected = lua.create_function(|lua, args: MultiValue| match with_ctx(lua, args)? {
         Ok(v) => Ok(v),
-        Err(e) => err_table(lua, &e),
+        Err(e) => {
+            let t = lua.create_table()?;
+            t.raw_set("err", e)?;
+            t.raw_set(COUNTED, true)?;
+            Ok(Value::Table(t))
+        }
     })?;
     let check = lua.create_function(|_, args: MultiValue| acl_check_cmd(args))?;
     redis.raw_set("acl_check_cmd", check)?;
@@ -742,14 +778,14 @@ struct Ran<'a> {
 
 /// Runs a script with `ctx` as `redis.call`'s context, taking the reused
 /// buffers from `st` and putting them back after.
-fn run_script<'a>(
+fn run_script<'t>(
     st: &mut State,
     func: &mlua::Function,
-    target: Target<'a>,
-    db: &'a Db,
-    client: &'a mut Client,
+    target: Target<'t>,
+    db: &Db,
+    client: &mut Client,
     limits: Limits,
-) -> Ran<'a> {
+) -> Ran<'t> {
     let mut ctx = CallCtx {
         target,
         db,
@@ -869,6 +905,7 @@ fn eval_holding(
         undo: std::mem::take(&mut st.undo),
         aof: Vec::new(),
         writes: 0,
+        stats: std::mem::take(&mut st.stats),
         moved: false,
     });
     // The script sees one time throughout, as in Redis.
@@ -877,7 +914,7 @@ fn eval_holding(
         target,
         result: ran,
         killed,
-    } = run_script(&mut st, &func, target, db, client, limits);
+    } = run_script(&mut st, &func, target, db, &mut *client, limits);
     crate::clock::set_now(None);
     let mut run = match target {
         Target::Shared(run) => run,
@@ -891,9 +928,14 @@ fn eval_holding(
     }
     drop(events); // published while the stripes are still held
     let mut undo = std::mem::take(&mut run.undo);
+    let mut stats = std::mem::take(&mut run.stats);
     drop(run);
     undo.clear();
     st.undo = undo;
+    for inner in stats.drain(..) {
+        record_inner(inner, db, client);
+    }
+    st.stats = stats;
     if moved {
         return None;
     }

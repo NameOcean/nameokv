@@ -991,7 +991,8 @@ machines that can't move yet need, so it doesn't wait for field TTLs.
   (`db66d79`, release run 50054683641; checked on the running processes).
 - [x] `v0.1.2` released 2026-12-17 13:18 UTC (third attempt: GitHub had no
   macOS runner for the first two), image on ghcr.io, Homebrew tap updated.
-- [ ] After it: glitchtip and immich off Valkey 9 (RDB 80). (ownCloud on
+- [ ] After it: glitchtip off Valkey 9 (RDB 80; immich was deleted
+  2026-12-30). (ownCloud on
   hizir: dropped 2026-12-18, the user's call.)
 
 **v0.1.3** (scope set 2026-12-18; from `main`): what 0.1.2 left open and
@@ -1002,7 +1003,8 @@ within days.
 1. [x] `unixsocketgroup` (Valkey 8.1+), 2026-12-18: the socket file goes
    to the group (name, or a number) right after binding; an unknown group
    stops startup before the file is made. `CONFIG GET`/`REWRITE` know it.
-2. [ ] → 0.1.4. The last third-party servers onto NameoKV, each a separate move
+2. [ ] → later. immich is gone (deleted 2026-12-30); only glitchtip is left.
+   The last third-party servers onto NameoKV, each a separate move
    with a way back: glitchtip and immich (`valkey/valkey:9`, RDB 80).
    Whatever they need that we lack is fixed in this release. (hizir's
    ownCloud redis: dropped 2026-12-18, the user's call.)
@@ -1032,7 +1034,7 @@ within days.
    flat at 335-375 MB after warm-up, `used_memory` 60-83 MB; no errors in
    the log. Restarts from the AOF and from the RDB: control keys and the
    waiting RQ jobs intact.
-6. [ ] → 0.1.4 (on 0.1.3). A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
+6. [x] Done on 0.3.0, 2027-01-02 (see there). A week of watching the fleet on 0.1.2 (`INFO`, `SLOWLOG`, memory,
    application errors), RELEASE_TODO.md item 4; findings fixed here.
 7. [x] The README's "Status: v0.1, young software" note removed,
    2026-12-18, the user's call.
@@ -1175,10 +1177,28 @@ server kept its keys; then the rest, neo last.
   scripts, so upgrades from and to 0.3.0 work as before, without them
   (tried with the real binaries both ways, 2026-12-28).
 - [x] `CLIENT UNPAUSE` can't lift an upgrade's write pause any more.
-- [ ] 48-hour soak on hizir of `afd4d16` (release run 52521669430), an
+- [x] 48-hour soak on hizir of `afd4d16` (release run 52521669430), an
   upgrade in place every 6 hours, each checked for the script cache too
-  (new in `scripts/soak.py`; 0.3.0 fails that check). Started 2026-12-29
-  12:39 UTC (`soak-2026-12-29-123915.log`).
+  (new in `scripts/soak.py`; 0.3.0 fails that check). **Passed** 2026-12-31
+  (`soak-2026-12-29-123915.log`): 1.33G operations, 162 RQ waves, 14,810 RPC
+  rounds, 8 upgrades (0.30-0.46 s), 179 cached scripts came along, 18 TLS
+  connections lost, all in upgrades, AOF and RDB restarts intact. RSS medians
+  by 6 hours 328-365 MB, no climb.
+- [x] The fleet on 0.3.0, looked at 2027-01-02 (4.8 days): 18 servers, no
+  restart, no error in the journals, no failed snapshot. Three things looked
+  wrong: two were not the server (smallvoyage-b's 2.7M evictions are its
+  app's 7,270 picture keys per cache generation; one `ERR` per connection is
+  redis-py trying `CLIENT MAINT_NOTIFICATIONS`, which Redis refuses too).
+  The third was: commands inside `EXEC` and scripts weren't in
+  `INFO commandstats`. Fixed 2027-01-02, compared with Redis 8.6.2, with
+  what turned up on the way: `redis.error_reply`'s `ERR`, and a dropped
+  connection with `slowlog-log-slower-than 0`.
+- [ ] What counting costs, on hizir: on the laptop one connection's `SET`s in
+  `EXEC` are ~8% slower and a script with 4 calls ~6% (`GET` the same).
+- [ ] A soak of that code before the tag; `afd4d16`'s doesn't cover it.
+- [ ] Not explained: one 292 ms `GET` of a small key on tto-b, 2026-12-31
+  21:25:57 UTC, during a background save (1.35 GB, 1,039 ms); and `GET`s of
+  ipaddress.world's 7 MB value that took up to 259 ms (29 ms when tried).
 
 Not done, on purpose: `tls-auth-clients-user`, encrypted keys, TLS for
 replication (comes with v0.4.0), handing TLS connections over in an upgrade.

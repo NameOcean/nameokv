@@ -151,7 +151,7 @@ Steps: KB `runbooks/nameokv-launch.md`.
   every Redis/Valkey of our own projects is NameoKV. Third-party containers (glitchtip, immich: Valkey 9;
   owncloud on hizir: unix socket) wait for v0.1.2. KB:
   `runbooks/nameokv-in-projects.md`.
-- [ ] Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
+- [x] (2027-01-02, on 0.3.0: TODO.md) Watch it for a week: `INFO`, `SLOWLOG`, memory, the application's
   errors. Write what we learn to the KB.
 
 ## 5. Public launch (the user decides when)

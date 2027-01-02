@@ -8,8 +8,10 @@ use mlua::{LightUserData, Lua, MultiValue, Result, Table, Value, Variadic};
 /// handler should report it.
 #[derive(Debug)]
 pub enum Raise {
-    /// A `redis.call` failure: the reply's error, as is.
+    /// An error reply, as is.
     Reply(String),
+    /// The same of a command `redis.call` ran: the statistics have it.
+    Counted(String),
     /// A library error: `ERR user_script:<line>: <msg>`.
     Positioned(String),
     /// `ERR <msg>`.
@@ -19,7 +21,9 @@ pub enum Raise {
 impl std::fmt::Display for Raise {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Raise::Reply(m) | Raise::Positioned(m) | Raise::Plain(m) => f.write_str(m),
+            Raise::Reply(m) | Raise::Counted(m) | Raise::Positioned(m) | Raise::Plain(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -47,6 +51,7 @@ fn unwrap(_: &Lua, v: Value) -> Result<(Option<&'static str>, Option<String>)> {
             mlua::Error::ExternalError(ext) => {
                 return Ok(match ext.downcast_ref::<Raise>() {
                     Some(Raise::Reply(m)) => (Some("table"), Some(m.clone())),
+                    Some(Raise::Counted(m)) => (Some("counted"), Some(m.clone())),
                     Some(Raise::Positioned(m)) => (Some("pos"), Some(m.clone())),
                     Some(Raise::Plain(m)) => (Some("plain"), Some(m.clone())),
                     None => (Some("plain"), Some(ext.to_string())),

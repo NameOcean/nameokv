@@ -122,7 +122,8 @@ pub fn execute_command_in(args: &mut Vec<Vec<u8>>, db: &Db, client: &mut Client)
         Outcome::Reply(Frame::Error(e)) | Outcome::Close(Frame::Error(e)) => Some(e.as_str()),
         _ => None,
     };
-    if let Some(e) = error {
+    let counted = crate::stats::take_error_counted();
+    if let Some(e) = error.filter(|_| !counted) {
         stats.record_error(e);
     }
     let result = match error {
@@ -133,29 +134,91 @@ pub fn execute_command_in(args: &mut Vec<Vec<u8>>, db: &Db, client: &mut Client)
     // A queued command counts when EXEC runs it.
     if slot.is_some() && !(queuing && error.is_none()) {
         stats.record(slot, elapsed, result);
-        if stats.is_slow(elapsed) && slot_flags & introspect::SKIP_SLOWLOG == 0 {
+        // Refused ones never ran (and queuing took the arguments of those
+        // refused inside MULTI).
+        if result != crate::stats::Result::Rejected
+            && stats.is_slow(elapsed)
+            && slot_flags & introspect::SKIP_SLOWLOG == 0
+        {
             let name = client.info.name().unwrap_or_default();
-            // Not with the passwords an ACL SETUSER holds.
-            let mut shown = std::borrow::Cow::Borrowed(&args[..]);
-            if args[0].eq_ignore_ascii_case(b"ACL") {
-                for arg in shown.to_mut().iter_mut().skip(3) {
-                    *arg = b"(redacted)".to_vec();
-                }
-            }
-            stats.log_slow(&shown, elapsed, &client.info.addr, name);
+            stats.log_slow(&redacted(args), elapsed, &client.info.addr, name);
         }
     }
     note_client_state(client, slot, crate::clients::now_ms());
     outcome
 }
 
+/// What to count of a command that ran for `nanos` inside `EXEC` or a
+/// script. `slot` is that of the command as it was given, `a` its
+/// arguments; `refused`: it didn't run.
+fn inner_stats(
+    slot: Option<usize>,
+    a: &Args,
+    nanos: u64,
+    error: Option<&str>,
+    refused: bool,
+    db: &Db,
+) -> crate::stats::Inner {
+    use crate::stats::{InnerMore, Result};
+    let elapsed = std::time::Duration::from_nanos(nanos);
+    let slow = !refused
+        && db.stats().is_slow(elapsed)
+        && slot.is_some_and(|s| introspect::slot_flags(s) & introspect::SKIP_SLOWLOG == 0);
+    let result = match error {
+        _ if refused => Result::Rejected,
+        Some(_) => Result::Failed,
+        None => Result::Ok,
+    };
+    // A script's error may be counted already.
+    let counted = crate::stats::take_error_counted();
+    let error = error.filter(|_| !counted);
+    crate::stats::Inner {
+        slot,
+        elapsed,
+        result,
+        more: (slow || error.is_some()).then(|| {
+            Box::new(InnerMore {
+                error: error.map(str::to_string),
+                slow: slow.then(|| redacted(a).into_owned()),
+            })
+        }),
+    }
+}
+
+/// Counts a command that ran inside `EXEC` or a script.
+fn record_inner(inner: crate::stats::Inner, db: &Db, client: &Client) {
+    let stats = db.stats();
+    stats.record(inner.slot, inner.elapsed, inner.result);
+    let Some(more) = inner.more else { return };
+    if let Some(e) = &more.error {
+        stats.record_error(e);
+    }
+    if let Some(args) = &more.slow {
+        let name = client.info.name().unwrap_or_default();
+        stats.log_slow(args, inner.elapsed, &client.info.addr, name);
+    }
+}
+
+/// `a` as the slow log shows it: without the passwords an `ACL SETUSER`
+/// holds.
+fn redacted(a: &Args) -> std::borrow::Cow<'_, Args> {
+    let mut shown = std::borrow::Cow::Borrowed(a);
+    if a.first().is_some_and(|n| n.eq_ignore_ascii_case(b"ACL")) {
+        for arg in shown.to_mut().iter_mut().skip(3) {
+            *arg = b"(redacted)".to_vec();
+        }
+    }
+    shown
+}
+
 /// Errors given before a command runs (it counts as rejected, not failed).
 fn is_rejection(e: &str) -> bool {
-    ["NOAUTH", "OOM", "MISCONF", "BUSY", "NOPERM", "EXECABORT"]
+    ["NOAUTH", "OOM", "MISCONF", "BUSY", "NOPERM"]
         .iter()
         .any(|code| e.split(' ').next() == Some(code))
         || e.starts_with("ERR wrong number of arguments")
         || e.starts_with("ERR Can't execute")
+        || e.starts_with("EXECABORT Transaction discarded because of:")
 }
 
 /// Publishes what `CLIENT LIST` shows of this connection.

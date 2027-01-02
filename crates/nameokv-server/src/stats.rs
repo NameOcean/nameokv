@@ -422,6 +422,37 @@ thread_local! {
     static RAN: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+/// A command that ran inside `EXEC` or a script, for the counters.
+pub struct Inner {
+    pub slot: Option<usize>,
+    pub elapsed: Duration,
+    pub result: Result,
+    /// What few have; most are only a few words to keep.
+    pub more: Option<Box<InnerMore>>,
+}
+
+pub struct InnerMore {
+    /// Its error, unless that is counted already.
+    pub error: Option<String>,
+    /// Its arguments, if it belongs in the slow log.
+    pub slow: Option<Vec<Vec<u8>>>,
+}
+
+thread_local! {
+    static ERROR_COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Notes that the error a script is about to reply with is the one of a
+/// command it called, which was counted then.
+pub fn note_error_counted() {
+    ERROR_COUNTED.with(|c| c.set(true));
+}
+
+/// Whether [`note_error_counted`] was called since the last time.
+pub fn take_error_counted() -> bool {
+    ERROR_COUNTED.with(Cell::take)
+}
+
 /// Notes when the command running on this thread started executing with
 /// the keyspace lock held (waiting for the lock doesn't count, as in the
 /// reference server).

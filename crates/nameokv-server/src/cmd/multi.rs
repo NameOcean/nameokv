@@ -5,9 +5,9 @@ use std::time::Instant;
 use nameokv_protocol::Frame;
 
 use super::{
-    Args, SHARED, aof_entries, command_flags, dispatch, introspect, is_write, may_write,
-    normalize_relative_expiry, run_locked, stream, table, touched_keys, unknown_command,
-    wrong_args, wrote,
+    Args, SHARED, aof_entries, command_flags, dispatch, inner_stats, introspect, is_write,
+    may_write, normalize_relative_expiry, record_inner, run_locked, stream, table, touched_keys,
+    unknown_command, wrong_args, wrote,
 };
 use crate::db::{Db, Keys, Keyspace, StripeMask, stripe_of};
 use crate::pubsub::Client;
@@ -70,6 +70,7 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
     }
 
     let mut ks = db.lock();
+    let start = crate::clock::mono_ns();
     let now = Instant::now();
     let changed = watched.iter().any(|w| {
         ks.watch_version(w.db, &w.key) != Some(w.version) || w.deadline.is_some_and(|t| t <= now)
@@ -96,6 +97,10 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
         // Scripts inside must not open a transaction of their own.
         client.script_multi = Some(true);
     }
+    let mut counter = Counter {
+        db,
+        last: crate::clock::mono_ns(),
+    };
     let replies = queued
         .into_iter()
         .map(|mut args| {
@@ -103,15 +108,18 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
             if let Some(denied) = denied_now(&name, &args, db, client) {
                 return denied;
             }
+            let slot = introspect::slot(&name, &args);
             if let Some(renamed) = normalize_relative_expiry(&mut args, &name) {
                 name = renamed.to_vec();
             }
-            if name == b"UNWATCH" {
+            let reply = if name == b"UNWATCH" {
                 Frame::ok() // the watches already ended with this EXEC
             } else {
                 introspect::count_reads(&name);
                 run_locked(&name, &args, &mut ks, db, client)
-            }
+            };
+            counter.count(slot, &args, &reply, client);
+            reply
         })
         .collect();
     if let Some(aof) = aof {
@@ -119,7 +127,28 @@ pub(super) fn exec(db: &Db, client: &mut Client) -> Frame {
         client.script_multi = None;
     }
     super::blocking::serve_ready(&mut ks, db);
+    crate::stats::note_ran(start);
     Frame::Array(replies)
+}
+
+/// Counts the commands `EXEC` runs (`INFO commandstats`, the slow log).
+struct Counter<'a> {
+    db: &'a Db,
+    /// When the last one ended: each is timed from there.
+    last: u64,
+}
+
+impl Counter<'_> {
+    fn count(&mut self, slot: Option<usize>, a: &Args, reply: &Frame, client: &Client) {
+        let now = crate::clock::mono_ns();
+        let nanos = now.saturating_sub(std::mem::replace(&mut self.last, now));
+        let error = match reply {
+            Frame::Error(e) => Some(e.as_str()),
+            _ => None,
+        };
+        let inner = inner_stats(slot, a, nanos, error, false, self.db);
+        record_inner(inner, self.db, client);
+    }
 }
 
 /// The error for a queued command its user may no longer run.
@@ -128,7 +157,10 @@ fn denied_now(name: &[u8], a: &Args, db: &Db, client: &Client) -> Option<Frame> 
         return None;
     }
     let index = introspect::command_index(name)?;
-    super::acl::refuse(index, a, db, client, super::acl::Context::Multi).map(Frame::Error)
+    let error = super::acl::refuse(index, a, db, client, super::acl::Context::Multi)?;
+    // It never ran, so only the error counts.
+    db.stats().record_error(&error);
+    Some(Frame::Error(error))
 }
 
 /// `EXEC` with the keyspace held shared, when every queued command can run
@@ -201,6 +233,10 @@ fn exec_shared(
     crate::clock::begin_command();
     let mut writes = 0;
     let mut log = Vec::new();
+    let mut counter = Counter {
+        db,
+        last: crate::clock::mono_ns(),
+    };
     let replies = queued
         .iter_mut()
         .zip(names)
@@ -208,8 +244,11 @@ fn exec_shared(
             if let Some(denied) = denied_now(&name, args, db, client) {
                 return denied;
             }
+            let slot = introspect::slot(&name, args);
             if name == b"UNWATCH" {
-                return Frame::ok(); // the watches already ended with this EXEC
+                let reply = Frame::ok(); // the watches already ended with this EXEC
+                counter.count(slot, args, &reply, client);
+                return reply;
             }
             if let Some(renamed) = normalize_relative_expiry(args, &name) {
                 name = renamed.to_vec();
@@ -223,6 +262,7 @@ fn exec_shared(
                     log.extend(aof_entries(&name, args, &reply));
                 }
             }
+            counter.count(slot, args, &reply, client);
             reply
         })
         .collect();

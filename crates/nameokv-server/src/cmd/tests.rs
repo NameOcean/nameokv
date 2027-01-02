@@ -2099,7 +2099,7 @@ fn eval_converts_replies_both_ways() {
     );
     assert_eq!(
         run(&db, &["EVAL", "return redis.error_reply('My Error')", "0"]),
-        Frame::error("ERR My Error")
+        Frame::error("My Error")
     );
     assert_eq!(
         run(&db, &["EVAL", "return redis.status_reply('OKAY')", "0"]),
@@ -2839,6 +2839,134 @@ fn info_sections_and_resetstat() {
         after.contains("keyspace_hits:0\r\n") && !after.contains("cmdstat_get"),
         "{after}"
     );
+}
+
+/// `cmdstat_<name>`'s calls, rejected and failed calls; zeros if absent.
+fn calls_of(db: &Db, name: &str) -> (u64, u64, u64) {
+    let all = text(run(db, &["INFO", "commandstats"]));
+    let prefix = format!("cmdstat_{name}:");
+    let Some(line) = all.lines().find_map(|l| l.strip_prefix(&prefix)) else {
+        return (0, 0, 0);
+    };
+    let field = |f: &str| {
+        line.split(',')
+            .find_map(|kv| kv.strip_prefix(f)?.strip_prefix('='))
+            .expect("the field is there")
+            .parse()
+            .unwrap()
+    };
+    (
+        field("calls"),
+        field("rejected_calls"),
+        field("failed_calls"),
+    )
+}
+
+fn error_counts(db: &Db) -> String {
+    text(run(db, &["INFO", "errorstats"]))
+        .lines()
+        .filter_map(|l| l.strip_prefix("errorstat_"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// As Redis 8.6 counts them, on the shared path and on the exclusive one
+/// (`DBSIZE`).
+#[test]
+fn commands_inside_exec_are_counted() {
+    for exclusive in [false, true] {
+        let db = Db::new();
+        let (mut c, _inbox) = Client::new(db.hub().clone());
+        run(&db, &["SET", "str", "x"]);
+        run(&db, &["CONFIG", "RESETSTAT"]);
+        run_as(&db, &mut c, &["MULTI"]);
+        run_as(&db, &mut c, &["MSET", "a", "1", "b", "2"]);
+        run_as(&db, &mut c, &["SETEX", "k", "10", "v"]);
+        run_as(&db, &mut c, &["GET", "a"]);
+        run_as(&db, &mut c, &["GET", "b"]);
+        run_as(&db, &mut c, &["LPUSH", "str", "1"]);
+        if exclusive {
+            run_as(&db, &mut c, &["DBSIZE"]);
+        }
+        // Queued only: nothing ran yet.
+        assert_eq!(calls_of(&db, "mset"), (0, 0, 0));
+        run_as(&db, &mut c, &["EXEC"]);
+        assert_eq!(calls_of(&db, "mset"), (1, 0, 0));
+        assert_eq!(calls_of(&db, "setex"), (1, 0, 0), "under its own name");
+        assert_eq!(calls_of(&db, "set"), (0, 0, 0));
+        assert_eq!(calls_of(&db, "get"), (2, 0, 0));
+        assert_eq!(calls_of(&db, "lpush"), (1, 0, 1));
+        assert_eq!(calls_of(&db, "dbsize"), (u64::from(exclusive), 0, 0));
+        assert_eq!(calls_of(&db, "exec"), (1, 0, 0));
+        assert_eq!(error_counts(&db), "WRONGTYPE:count=1");
+    }
+}
+
+/// A transaction given up by `EXEC` failed; the command refused while
+/// queuing was rejected, and isn't in the slow log (logging it used to
+/// drop the connection).
+#[test]
+fn a_command_refused_inside_multi() {
+    let db = Db::new();
+    let (mut c, _inbox) = Client::new(db.hub().clone());
+    run(&db, &["CONFIG", "SET", "slowlog-log-slower-than", "0"]);
+    run_as(&db, &mut c, &["MULTI"]);
+    run_as(&db, &mut c, &["GET"]);
+    run(&db, &["SLOWLOG", "RESET"]);
+    run_as(&db, &mut c, &["EXEC"]);
+    assert_eq!(calls_of(&db, "get"), (0, 1, 0));
+    assert_eq!(calls_of(&db, "exec"), (1, 0, 1));
+    assert_eq!(error_counts(&db), "ERR:count=1 EXECABORT:count=1");
+}
+
+/// Commands a script calls are counted, and their errors once, whether
+/// the script fails with one, catches it or replies with it.
+#[test]
+fn commands_inside_scripts_are_counted() {
+    let count = |script: &str, keys: &[&str]| {
+        let db = Db::new();
+        run(&db, &["SET", "str", "x"]);
+        run(&db, &["CONFIG", "RESETSTAT"]);
+        let n = keys.len().to_string();
+        let mut cmd = vec!["EVAL", script, &n];
+        cmd.extend(keys);
+        run(&db, &cmd);
+        db
+    };
+    let db = count(
+        "redis.call('SETEX', 'k', 10, 'v') return redis.call('GET', 'k')",
+        &["k"],
+    );
+    assert_eq!(calls_of(&db, "setex"), (1, 0, 0));
+    assert_eq!(calls_of(&db, "get"), (1, 0, 0));
+    assert_eq!(calls_of(&db, "eval"), (1, 0, 0));
+
+    for (script, eval_failed) in [
+        ("return redis.call('LPUSH', 'str', 1)", 1),
+        ("return redis.pcall('LPUSH', 'str', 1)", 1),
+        ("redis.pcall('LPUSH', 'str', 1) return 1", 0),
+    ] {
+        let db = count(script, &["str"]);
+        assert_eq!(calls_of(&db, "lpush"), (1, 0, 1), "{script}");
+        assert_eq!(calls_of(&db, "eval"), (1, 0, eval_failed), "{script}");
+        assert_eq!(error_counts(&db), "WRONGTYPE:count=1", "{script}");
+    }
+
+    // Refused before it ran.
+    let db = count("return redis.pcall('GET')", &[]);
+    assert_eq!(calls_of(&db, "get"), (0, 1, 0));
+    assert_eq!(error_counts(&db), "ERR:count=1");
+    // The script's own error.
+    let db = count("return redis.error_reply('MY error')", &[]);
+    assert_eq!(error_counts(&db), "MY:count=1");
+
+    // Starting over on the exclusive path counts the SET once.
+    let db = count(
+        "redis.call('SET', 'a', 1) redis.call('DBSIZE') return 1",
+        &["a"],
+    );
+    assert_eq!(calls_of(&db, "set"), (1, 0, 0));
+    assert_eq!(calls_of(&db, "dbsize"), (1, 0, 0));
 }
 
 #[test]

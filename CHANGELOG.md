@@ -12,9 +12,17 @@ All notable changes to NameoKV. The format follows
 - An upgrade in place carries the Lua script cache over, so `EVALSHA` doesn't
   answer `NOSCRIPT` afterwards. Both versions must have this: the upgrade from
   0.3.0 still starts with an empty cache.
+- `redis.error_reply('MY error')` in a script replies `MY error`, as Redis does:
+  only a message of one word gets `ERR` in front.
 
 ### Fixed
 
+- `INFO commandstats`, `errorstats`, `total_commands_processed` and the slow
+  log left out the commands run by `EXEC` and by scripts. They count now as in
+  Redis, each under its own name. A failed `EXEC` counts as failed, not as
+  rejected.
+- With `slowlog-log-slower-than 0`, a command refused inside `MULTI` closed the
+  connection. Refused commands aren't in the slow log any more.
 - `CLIENT UNPAUSE` (or a `CLIENT PAUSE` in another mode) during an upgrade in
   place lifted the pause that holds writes while the data goes over: a write
   let through then was acknowledged and missing in the new process.
