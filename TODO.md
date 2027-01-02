@@ -1193,9 +1193,13 @@ server kept its keys; then the rest, neo last.
   `INFO commandstats`. Fixed 2027-01-02, compared with Redis 8.6.2, with
   what turned up on the way: `redis.error_reply`'s `ERR`, and a dropped
   connection with `slowlog-log-slower-than 0`.
-- [ ] What counting costs, on hizir: on the laptop one connection's `SET`s in
-  `EXEC` are ~8% slower and a script with 4 calls ~6% (`GET` the same).
-- [ ] A soak of that code before the tag; `afd4d16`'s doesn't cover it.
+- [x] What counting costs, on hizir 2027-01-02 (one pipelining connection,
+  5 runs each, `afd4d16` against `9e7ab9e`): `SET`s in `EXEC` 3.67 -> 3.42M/s
+  (-7%), a script with 4 calls 310 -> 296k/s (-4%). Commands outside both
+  always paid it. Kept.
+- [ ] 48-hour soak of `9e7ab9e` (release run 53304096908), an upgrade in
+  place every 6 hours, before the tag (`afd4d16`'s doesn't cover the
+  counting). Started 2027-01-02 (`soak-2027-01-02-133608.log`).
 - [ ] Not explained: one 292 ms `GET` of a small key on tto-b, 2026-12-31
   21:25:57 UTC, during a background save (1.35 GB, 1,039 ms); and `GET`s of
   ipaddress.world's 7 MB value that took up to 259 ms (29 ms when tried).
